@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      # rust-toolchain.toml pins the version; this action honours it.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # The engine and the mock server carry the logic worth linting hard;
+      # the Tauri shell needs its system deps to even compile, so it is
+      # covered by the build job below instead.
+      - name: Clippy
+        run: cargo clippy -p edge-core -p edge-mockoai --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test -p edge-core -p edge-mockoai
+
+  frontend:
+    name: Frontend
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .mise.toml
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+  app:
+    name: App build
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .mise.toml
+          cache: npm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - run: npm ci
+
+      # Proves the desktop shell compiles and bundles on a clean machine.
+      # Signing and notarization are exercised by release.yml.
+      - name: Build app
+        run: npm run tauri build -- --debug --no-bundle

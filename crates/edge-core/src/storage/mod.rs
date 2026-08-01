@@ -7,8 +7,10 @@
 
 pub mod index;
 pub mod paths;
+pub mod profiles;
 pub mod replay;
 pub mod sessions;
+pub mod settings;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

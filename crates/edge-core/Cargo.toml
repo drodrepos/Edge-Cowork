@@ -9,6 +9,7 @@ async-trait.workspace = true
 eventsource-stream.workspace = true
 futures-util.workspace = true
 globset.workspace = true
+keyring.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true

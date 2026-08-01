@@ -8,5 +8,6 @@ pub mod permission;
 pub mod protocol;
 pub mod provider;
 pub mod sandbox;
+pub mod secrets;
 pub mod storage;
 pub mod tools;

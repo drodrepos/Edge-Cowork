@@ -1,0 +1,247 @@
+.ec-task {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  background: var(--bg-surface);
+}
+
+.ec-task__drag {
+  height: 38px;
+  flex-shrink: 0;
+}
+
+.ec-task__scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* A readable measure, centred, with air on both sides. */
+.ec-task__column {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: var(--s4) var(--s5) var(--s6);
+}
+
+.ec-msg {
+  margin-bottom: var(--s5);
+}
+
+.ec-msg--user {
+  max-width: 80%;
+  margin-left: auto;
+  padding: 8px 12px;
+  border-radius: var(--r-artifact);
+  background: var(--bg-raised);
+  font-size: 14px;
+  white-space: pre-wrap;
+}
+
+/* Assistant prose is the content, not a bubble. */
+.ec-msg--assistant {
+  font-size: 15px;
+  line-height: 1.62;
+}
+
+.ec-msg__note {
+  display: inline-block;
+  margin-top: var(--s2);
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.ec-prose > :first-child {
+  margin-top: 0;
+}
+.ec-prose > :last-child {
+  margin-bottom: 0;
+}
+.ec-prose p {
+  margin: 0 0 var(--s3);
+}
+.ec-prose h1,
+.ec-prose h2,
+.ec-prose h3 {
+  margin: var(--s5) 0 var(--s2);
+  font-size: 15px;
+  font-weight: 600;
+}
+.ec-prose ul,
+.ec-prose ol {
+  margin: 0 0 var(--s3);
+  padding-left: var(--s5);
+}
+.ec-prose li {
+  margin-bottom: var(--s1);
+}
+.ec-prose code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+.ec-prose pre {
+  margin: 0 0 var(--s3);
+  padding: var(--s3);
+  overflow-x: auto;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-chip);
+  background: var(--bg-raised);
+}
+.ec-prose pre code {
+  padding: 0;
+  background: none;
+}
+.ec-prose table {
+  width: 100%;
+  margin-bottom: var(--s3);
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.ec-prose th,
+.ec-prose td {
+  padding: 6px 8px;
+  border: 1px solid var(--border-hairline);
+  text-align: left;
+}
+.ec-prose a {
+  color: var(--text-primary);
+}
+
+.ec-actions {
+  margin: 0 0 var(--s3);
+  padding: 0;
+  list-style: none;
+}
+.ec-actions__row {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding: 3px 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+.ec-actions__dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-pill);
+  color: var(--accent-fg);
+}
+.ec-actions__dot.is-done {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.ec-actions__label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ec-task__working,
+.ec-task__receipt {
+  margin: 0 0 var(--s4);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.ec-task__error {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 var(--s4);
+  padding: 8px 10px;
+  border-radius: var(--r-chip);
+  background: var(--danger-bg);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.ec-task__setup {
+  color: var(--text-secondary);
+  font-size: 12px;
+  text-decoration: underline;
+}
+
+/* ------------------------------------------------------------- composer */
+
+.ec-composer {
+  flex-shrink: 0;
+  padding: 0 var(--s5) var(--s5);
+}
+.ec-composer__column {
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+/* Underline, not a box — the signature input treatment. */
+.ec-composer__input {
+  width: 100%;
+  min-height: 30px;
+  max-height: 220px;
+  padding: 6px 2px;
+  border: none;
+  border-bottom: 1px solid var(--border-hairline);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+  resize: none;
+  field-sizing: content;
+}
+.ec-composer__input::placeholder {
+  color: var(--text-tertiary);
+}
+.ec-composer__input:focus {
+  border-bottom-color: var(--accent);
+}
+
+.ec-composer__footer {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  padding-top: var(--s2);
+}
+.ec-composer__spacer {
+  flex: 1;
+}
+
+.ec-composer__model {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--r-chip);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.ec-composer__model:hover {
+  color: var(--text-primary);
+}
+
+.ec-composer__send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+.ec-composer__send:disabled {
+  background: var(--bg-raised);
+  color: var(--text-tertiary);
+}
+.ec-composer__send.is-stop {
+  background: var(--accent);
+}

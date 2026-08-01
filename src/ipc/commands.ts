@@ -1,0 +1,95 @@
+/**
+ * Typed wrappers over the Tauri commands. Everything the UI does to the
+ * backend goes through this file — no bare `invoke` calls elsewhere.
+ */
+
+import { Channel, invoke } from "@tauri-apps/api/core";
+import type {
+  AgentEvent,
+  Appearance,
+  AppSettings,
+  Bootstrap,
+  DiscoveredEndpoint,
+  ModelConfig,
+  Profile,
+  SessionEntry,
+  SessionMeta,
+} from "./types";
+
+export const getBootstrap = () => invoke<Bootstrap>("get_bootstrap");
+
+export const setAppearance = (appearance: Appearance) =>
+  invoke<void>("set_appearance", { appearance });
+
+// -- sessions
+
+export const listSessions = () => invoke<SessionMeta[]>("list_sessions");
+
+export const createSession = (title?: string) =>
+  invoke<SessionMeta>("create_session", { title: title ?? null });
+
+export const renameSession = (sessionId: string, title: string) =>
+  invoke<SessionMeta>("rename_session", { sessionId, title });
+
+export const deleteSession = (sessionId: string) =>
+  invoke<void>("delete_session", { sessionId });
+
+export const getTranscript = (sessionId: string) =>
+  invoke<SessionEntry[]>("get_transcript", { sessionId });
+
+// -- runs
+
+export const sendMessage = (sessionId: string, content: string) =>
+  invoke<void>("send_message", { sessionId, content });
+
+/**
+ * Drive the session, streaming engine events into `onEvent`. Resolves with
+ * the status the session settled on (idle, or parked awaiting input).
+ */
+export function runTurn(
+  sessionId: string,
+  onEvent: (event: AgentEvent) => void,
+): Promise<string> {
+  const channel = new Channel<AgentEvent>();
+  channel.onmessage = onEvent;
+  return invoke<string>("run_turn", { sessionId, onEvent: channel });
+}
+
+export const stopTask = (sessionId: string) =>
+  invoke<boolean>("stop_task", { sessionId });
+
+// -- profiles
+
+export const listProfiles = () => invoke<Profile[]>("list_profiles");
+
+export const saveProfile = (profile: Profile) =>
+  invoke<Profile[]>("save_profile", { profile });
+
+export const deleteProfile = (profileId: string) =>
+  invoke<Profile[]>("delete_profile", { profileId });
+
+export const setActiveProfile = (profileId: string) =>
+  invoke<void>("set_active_profile", { profileId });
+
+// -- settings and models
+
+export const getSettings = () => invoke<AppSettings>("get_settings");
+
+export const saveModelConfig = (config: ModelConfig) =>
+  invoke<AppSettings>("save_model_config", { config });
+
+export const deleteModelConfig = (configId: string) =>
+  invoke<AppSettings>("delete_model_config", { configId });
+
+export const setActiveModel = (configId: string) =>
+  invoke<void>("set_active_model", { configId });
+
+/** Pass null to clear the stored key. */
+export const setModelApiKey = (configId: string, apiKey: string | null) =>
+  invoke<AppSettings>("set_model_api_key", { configId, apiKey });
+
+export const detectLocalServers = () =>
+  invoke<DiscoveredEndpoint[]>("detect_local_servers");
+
+export const addCustomEndpoint = (baseUrl: string) =>
+  invoke<string[]>("add_custom_endpoint", { baseUrl });

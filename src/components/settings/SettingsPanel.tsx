@@ -1,0 +1,436 @@
+import { useState } from "react";
+import { Cloud, Monitor, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import * as api from "@/ipc/commands";
+import type { Appearance, DiscoveredEndpoint, ModelConfig } from "@/ipc/types";
+import { useAppStore } from "@/stores/appStore";
+import {
+  Button,
+  Field,
+  IconButton,
+  SegmentedControl,
+} from "@/components/ui/primitives";
+import "./SettingsPanel.css";
+
+type Pane = "models" | "profiles" | "appearance";
+
+export function SettingsPanel({ onClose }: { onClose: () => void }) {
+  const [pane, setPane] = useState<Pane>("models");
+  const appVersion = useAppStore((s) => s.appVersion);
+
+  return (
+    <div className="ec-settings" role="dialog" aria-label="Settings">
+      <header className="ec-settings__bar" data-tauri-drag-region>
+        <span className="ec-settings__title">Settings</span>
+        <IconButton icon={X} label="Close settings" onClick={onClose} />
+      </header>
+
+      <div className="ec-settings__body">
+        <nav className="ec-settings__nav">
+          {(
+            [
+              ["models", "Models"],
+              ["profiles", "Profiles"],
+              ["appearance", "Appearance"],
+            ] as [Pane, string][]
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              className={`ec-settings__navitem${pane === value ? " is-active" : ""}`}
+              onClick={() => setPane(value)}
+            >
+              {label}
+            </button>
+          ))}
+          <span className="ec-settings__version">Edge Cowork v{appVersion}</span>
+        </nav>
+
+        <div className="ec-settings__pane">
+          {pane === "models" ? <ModelsPane /> : null}
+          {pane === "profiles" ? <ProfilesPane /> : null}
+          {pane === "appearance" ? <AppearancePane /> : null}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ----------------------------------------------------------------- models
+
+function ModelsPane() {
+  const settings = useAppStore((s) => s.settings);
+  const saveModel = useAppStore((s) => s.saveModel);
+  const deleteModel = useAppStore((s) => s.deleteModel);
+  const setActiveModel = useAppStore((s) => s.setActiveModel);
+  const setModelApiKey = useAppStore((s) => s.setModelApiKey);
+
+  const [found, setFound] = useState<DiscoveredEndpoint[] | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [editing, setEditing] = useState<ModelConfig | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const scan = async () => {
+    setScanning(true);
+    setError(null);
+    try {
+      setFound(await api.detectLocalServers());
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const addLocal = async (endpoint: DiscoveredEndpoint, modelId: string) => {
+    await saveModel({
+      id: crypto.randomUUID(),
+      label: modelId,
+      kind: "local",
+      base_url: endpoint.base_url,
+      model: modelId,
+      has_api_key: false,
+      context_window: 32768,
+      temperature: 0.7,
+      search_mode: "none",
+    });
+  };
+
+  const configs = settings?.model_configs ?? [];
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">On this Mac</h2>
+      <p className="ec-settings__lede">
+        Edge Cowork looks for model servers running on your computer. Start
+        one, then scan to pick up the models it offers.
+      </p>
+      <Button variant="outline" icon={RefreshCw} onClick={scan} disabled={scanning}>
+        {scanning ? "Scanning…" : "Scan for local models"}
+      </Button>
+
+      {found?.length === 0 ? (
+        <p className="ec-settings__note">
+          No local model servers responded. You can still add a cloud model
+          below.
+        </p>
+      ) : null}
+
+      {found?.map((endpoint) => (
+        <div key={endpoint.base_url} className="ec-settings__found">
+          <span className="ec-settings__foundurl mono">{endpoint.base_url}</span>
+          {endpoint.model_ids.map((id) => (
+            <button
+              key={id}
+              className="ec-settings__founditem"
+              onClick={() => void addLocal(endpoint, id)}
+            >
+              <Plus size={13} strokeWidth={1.75} />
+              {id}
+            </button>
+          ))}
+        </div>
+      ))}
+
+      <h2 className="ec-settings__h2">Your models</h2>
+      {configs.length === 0 ? (
+        <p className="ec-settings__note">Nothing configured yet.</p>
+      ) : (
+        <ul className="ec-settings__models">
+          {configs.map((config) => (
+            <li key={config.id} className="ec-model">
+              <button
+                className="ec-model__pick"
+                onClick={() => void setActiveModel(config.id)}
+                aria-pressed={settings?.active_model_id === config.id}
+              >
+                <span className="ec-model__icon">
+                  {config.kind === "cloud" ? (
+                    <Cloud size={14} strokeWidth={1.75} />
+                  ) : (
+                    <Monitor size={14} strokeWidth={1.75} />
+                  )}
+                </span>
+                <span className="ec-model__text">
+                  <span className="ec-model__label">{config.label}</span>
+                  <span className="ec-model__sub">
+                    {config.kind === "cloud" ? "Cloud" : "On this Mac"} ·{" "}
+                    {config.model}
+                  </span>
+                </span>
+                {settings?.active_model_id === config.id ? (
+                  <span className="ec-model__active">In use</span>
+                ) : null}
+              </button>
+              <Button onClick={() => setEditing(config)}>Edit</Button>
+              <IconButton
+                icon={Trash2}
+                label={`Delete ${config.label}`}
+                onClick={() => void deleteModel(config.id)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <Button
+        variant="outline"
+        icon={Plus}
+        onClick={() =>
+          setEditing({
+            id: crypto.randomUUID(),
+            label: "",
+            kind: "cloud",
+            base_url: "",
+            model: "",
+            has_api_key: false,
+            context_window: 32768,
+            temperature: 0.7,
+            search_mode: "none",
+          })
+        }
+      >
+        Add a cloud model
+      </Button>
+
+      {error ? <p className="ec-settings__error">{error}</p> : null}
+
+      {editing ? (
+        <ModelEditor
+          config={editing}
+          onCancel={() => setEditing(null)}
+          onSave={async (config, apiKey) => {
+            await saveModel(config);
+            if (apiKey !== undefined) await setModelApiKey(config.id, apiKey);
+            setEditing(null);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function ModelEditor({
+  config,
+  onSave,
+  onCancel,
+}: {
+  config: ModelConfig;
+  onSave: (config: ModelConfig, apiKey?: string | null) => Promise<void>;
+  onCancel: () => void;
+}) {
+  const [draft, setDraft] = useState(config);
+  const [apiKey, setApiKey] = useState("");
+  const [touched, setTouched] = useState(false);
+
+  const valid = draft.label.trim() && draft.base_url.trim() && draft.model.trim();
+
+  return (
+    <div className="ec-editor">
+      <h3 className="ec-editor__title">
+        {config.label ? `Edit ${config.label}` : "Add a model"}
+      </h3>
+
+      <Field label="Name">
+        <input
+          className="ec-input"
+          value={draft.label}
+          placeholder="What you'll see in the picker"
+          onChange={(e) => setDraft({ ...draft, label: e.target.value })}
+        />
+      </Field>
+
+      <Field
+        label="Base URL"
+        hint="The address of an OpenAI-compatible endpoint, including the version path — for example https://example.com/v1"
+      >
+        <input
+          className="ec-input mono"
+          value={draft.base_url}
+          placeholder="https://…/v1"
+          onChange={(e) => setDraft({ ...draft, base_url: e.target.value })}
+        />
+      </Field>
+
+      <Field label="Model" hint="The model name the provider expects on the wire.">
+        <input
+          className="ec-input mono"
+          value={draft.model}
+          onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+        />
+      </Field>
+
+      <Field
+        label="API key"
+        hint={
+          draft.has_api_key && !touched
+            ? "A key is saved in your Mac's keychain. Type here to replace it."
+            : "Stored in your Mac's keychain, never in Edge Cowork's files."
+        }
+      >
+        <input
+          className="ec-input"
+          type="password"
+          value={apiKey}
+          placeholder={draft.has_api_key && !touched ? "•••• saved" : ""}
+          onChange={(e) => {
+            setApiKey(e.target.value);
+            setTouched(true);
+          }}
+        />
+      </Field>
+
+      <Field
+        label="Context window"
+        hint="How much conversation and file content the model can consider at once. Larger remembers more but uses more memory. Match what your model actually supports."
+      >
+        <input
+          className="ec-input"
+          type="number"
+          min={2048}
+          step={1024}
+          value={draft.context_window}
+          onChange={(e) =>
+            setDraft({ ...draft, context_window: Number(e.target.value) || 0 })
+          }
+        />
+      </Field>
+
+      <Field
+        label={`Temperature — ${draft.temperature.toFixed(1)}`}
+        hint="Lower is more predictable and precise; higher is more varied and creative. 0.7 suits most work."
+      >
+        <input
+          type="range"
+          min={0}
+          max={2}
+          step={0.1}
+          value={draft.temperature}
+          onChange={(e) =>
+            setDraft({ ...draft, temperature: Number(e.target.value) })
+          }
+        />
+      </Field>
+
+      <div className="ec-editor__actions">
+        <Button onClick={onCancel}>Cancel</Button>
+        <Button
+          variant="filled"
+          disabled={!valid}
+          onClick={() =>
+            void onSave(draft, touched ? apiKey || null : undefined)
+          }
+        >
+          Save
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+// --------------------------------------------------------------- profiles
+
+function ProfilesPane() {
+  const profiles = useAppStore((s) => s.profiles);
+  const activeProfileId = useAppStore((s) => s.activeProfileId);
+  const saveProfile = useAppStore((s) => s.saveProfile);
+  const setActiveProfile = useAppStore((s) => s.setActiveProfile);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [draft, setDraft] = useState("");
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">Profiles</h2>
+      <p className="ec-settings__lede">
+        Each profile carries its own instructions — what you want the
+        assistant to know, and how you want it to respond.
+      </p>
+
+      <ul className="ec-settings__models">
+        {profiles.map((profile) => (
+          <li key={profile.id} className="ec-model">
+            <button
+              className="ec-model__pick"
+              onClick={() => void setActiveProfile(profile.id)}
+              aria-pressed={activeProfileId === profile.id}
+            >
+              <span className="ec-model__text">
+                <span className="ec-model__label">{profile.name}</span>
+                <span className="ec-model__sub">
+                  {profile.instructions
+                    ? `${profile.instructions.slice(0, 60)}${profile.instructions.length > 60 ? "…" : ""}`
+                    : "No instructions yet"}
+                </span>
+              </span>
+              {activeProfileId === profile.id ? (
+                <span className="ec-model__active">Active</span>
+              ) : null}
+            </button>
+            <Button
+              onClick={() => {
+                setEditingId(profile.id);
+                setDraft(profile.instructions);
+              }}
+            >
+              Edit
+            </Button>
+          </li>
+        ))}
+      </ul>
+
+      {editingId ? (
+        <div className="ec-editor">
+          <Field
+            label="Custom instructions"
+            hint="Added at the start of every task run under this profile."
+          >
+            <textarea
+              className="ec-input"
+              rows={6}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+            />
+          </Field>
+          <div className="ec-editor__actions">
+            <Button onClick={() => setEditingId(null)}>Cancel</Button>
+            <Button
+              variant="filled"
+              onClick={async () => {
+                const profile = profiles.find((p) => p.id === editingId);
+                if (profile) {
+                  await saveProfile({ ...profile, instructions: draft });
+                }
+                setEditingId(null);
+              }}
+            >
+              Save
+            </Button>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}
+
+// ------------------------------------------------------------- appearance
+
+function AppearancePane() {
+  const settings = useAppStore((s) => s.settings);
+  const setAppearance = useAppStore((s) => s.setAppearance);
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">Appearance</h2>
+      <p className="ec-settings__lede">
+        The window and the app icon both follow this setting.
+      </p>
+      <SegmentedControl<Appearance>
+        value={settings?.appearance ?? "system"}
+        options={[
+          { value: "light", label: "Light" },
+          { value: "dark", label: "Dark" },
+          { value: "system", label: "System" },
+        ]}
+        onChange={(value) => void setAppearance(value)}
+      />
+    </>
+  );
+}

@@ -1,0 +1,31 @@
+.ec-app {
+  display: flex;
+  height: 100%;
+  background: var(--bg-surface);
+}
+
+.ec-app__main {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
+.ec-boot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s2);
+  height: 100%;
+  padding: var(--s6);
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.ec-boot__detail {
+  max-width: 520px;
+  color: var(--text-tertiary);
+  user-select: text;
+}
