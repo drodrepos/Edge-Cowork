@@ -1,0 +1,27 @@
+[package]
+name = "edge-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+eventsource-stream.workspace = true
+futures-util.workspace = true
+globset.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+trash.workspace = true
+ulid.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+edge-mockoai = { path = "../edge-mockoai" }
+tempfile.workspace = true

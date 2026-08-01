@@ -1,0 +1,154 @@
+//! The tool layer: trait, registry, and the built-in tool set.
+//!
+//! Execution discipline: a tool NEVER touches a path that didn't come out of
+//! [`PathGuard`]; tool failures become structured error results the model
+//! can read — they never abort the run.
+
+pub mod fs;
+pub mod interaction;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::permission::RiskTier;
+use crate::protocol::ToolDef;
+use crate::sandbox::{PathGuard, SandboxError, Trasher};
+
+#[derive(Debug, Error)]
+pub enum ToolError {
+    #[error("invalid arguments: {0}")]
+    InvalidArgs(String),
+    #[error(transparent)]
+    Sandbox(#[from] SandboxError),
+    #[error("io error: {0}")]
+    Io(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl ToolError {
+    /// Shape a failure as the JSON tool result the model sees.
+    pub fn to_result_value(&self) -> Value {
+        let kind = match self {
+            ToolError::InvalidArgs(_) => "invalid_arguments",
+            ToolError::Sandbox(_) => "outside_working_folders",
+            ToolError::Io(_) => "io_error",
+            ToolError::Failed(_) => "failed",
+        };
+        serde_json::json!({"error": {"type": kind, "message": self.to_string()}})
+    }
+}
+
+/// Shared context handed to every tool execution.
+pub struct ToolCtx {
+    pub guard: PathGuard,
+    pub trasher: Arc<dyn Trasher>,
+}
+
+#[async_trait]
+pub trait Tool: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn def(&self) -> ToolDef;
+    /// The tool's baseline risk tier.
+    fn tier(&self) -> RiskTier;
+    /// The tier for one specific call. A few tools are riskier with certain
+    /// arguments (a `move_path` that replaces an existing file destroys data
+    /// and so must be gated like a deletion); the gate and the approval card
+    /// both use this, never the baseline.
+    fn tier_for(&self, _args: &Value) -> RiskTier {
+        self.tier()
+    }
+    /// Raw path-like argument values, for permission-scope matching and the
+    /// approval card. Best effort; unresolved paths just don't match scoped
+    /// remember-rules (safe default: approval required).
+    fn arg_paths(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
+    /// One human line for the approval card ("Edit budget.xlsx").
+    fn summarize(&self, args: &Value) -> String;
+    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError>;
+}
+
+#[derive(Default)]
+pub struct ToolRegistry {
+    tools: HashMap<&'static str, Arc<dyn Tool>>,
+    order: Vec<&'static str>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The M1 core set: fs tools + the harness-intercepted interaction defs.
+    pub fn standard() -> Self {
+        let mut r = Self::new();
+        r.register(Arc::new(fs::ReadFile));
+        r.register(Arc::new(fs::WriteFile));
+        r.register(Arc::new(fs::EditFile));
+        r.register(Arc::new(fs::ListDir));
+        r.register(Arc::new(fs::GlobFiles));
+        r.register(Arc::new(fs::SearchFiles));
+        r.register(Arc::new(fs::MovePath));
+        r.register(Arc::new(fs::DeletePath));
+        r.register(Arc::new(interaction::AskUser));
+        r.register(Arc::new(interaction::UpdatePlan));
+        r
+    }
+
+    pub fn register(&mut self, tool: Arc<dyn Tool>) {
+        let name = tool.name();
+        if self.tools.insert(name, tool).is_none() {
+            self.order.push(name);
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
+    }
+
+    /// Definitions in registration order (stable prompt/tool-array layout).
+    pub fn defs(&self) -> Vec<ToolDef> {
+        self.order
+            .iter()
+            .filter_map(|n| self.tools.get(n))
+            .map(|t| t.def())
+            .collect()
+    }
+
+    pub fn names(&self) -> Vec<&'static str> {
+        self.order.clone()
+    }
+}
+
+/// Argument-extraction helpers shared by tool impls.
+pub(crate) fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ToolError::InvalidArgs(format!("'{key}' (string) is required")))
+}
+
+pub(crate) fn opt_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
+}
+
+pub(crate) fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
+    args.get(key).and_then(Value::as_bool).unwrap_or(default)
+}
+
+pub(crate) fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+/// Short display name for a path (approval card copy).
+pub(crate) fn display_name(path: &str) -> &str {
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(path)
+}

@@ -1,0 +1,72 @@
+//! Local model discovery: probe well-known localhost runtimes (and custom
+//! endpoints) via `GET {base}/models`, OpenAI list format.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use crate::provider::ProviderError;
+
+/// Well-known local runtime ports probed by default: Ollama and the common
+/// desktop runtime at :1234. Custom endpoints (llama.cpp, vLLM, anything)
+/// are added by the user in Settings.
+pub const KNOWN_LOCAL_BASES: [&str; 2] = ["http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1"];
+
+pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Deserialize)]
+struct ModelsResponse {
+    #[serde(default)]
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelEntry {
+    id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiscoveredEndpoint {
+    pub base_url: String,
+    pub model_ids: Vec<String>,
+}
+
+/// List models at one endpoint. `base_url` includes the version segment
+/// (`.../v1`).
+pub async fn list_models(base_url: &str) -> Result<Vec<String>, ProviderError> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(TOTAL_TIMEOUT)
+        .build()?;
+    let base = base_url.trim_end_matches('/');
+    let response = client.get(format!("{base}/models")).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ProviderError::Api {
+            status: status.as_u16(),
+            body: response.text().await.unwrap_or_default(),
+        });
+    }
+    let parsed: ModelsResponse = response.json().await?;
+    Ok(parsed.data.into_iter().map(|m| m.id).collect())
+}
+
+/// Probe a set of base URLs in parallel; unreachable endpoints are simply
+/// absent from the result (that's the normal case, not an error).
+pub async fn probe(bases: &[String]) -> Vec<DiscoveredEndpoint> {
+    let futures = bases.iter().map(|base| async move {
+        match list_models(base).await {
+            Ok(model_ids) if !model_ids.is_empty() => Some(DiscoveredEndpoint {
+                base_url: base.clone(),
+                model_ids,
+            }),
+            _ => None,
+        }
+    });
+    futures_util::future::join_all(futures)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}

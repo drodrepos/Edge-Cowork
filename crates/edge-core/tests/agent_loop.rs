@@ -1,0 +1,1116 @@
+//! Integration: the full agent loop against the scriptable mock server —
+//! multi-tool turns, approval parking, denial, ask_user, queued messages,
+//! cancellation, and park/resume across a simulated app restart.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use edge_core::agent::events::AgentEvent;
+use edge_core::agent::runtime::{RuntimeConfig, SessionRuntime};
+use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
+use edge_core::protocol::ToolCall;
+use edge_core::provider::openai_compat::OpenAiCompat;
+use edge_core::sandbox::{PathGuard, Trasher};
+use edge_core::storage::paths::DataRoot;
+use edge_core::storage::sessions::{
+    ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, ToolResultStatus,
+};
+use edge_core::tools::{ToolCtx, ToolRegistry};
+use edge_mockoai::{MockServer, MockTurn};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+/// Test trasher: renames into a graveyard dir (integration tests can't see
+/// the crate-internal cfg(test) mock).
+struct GraveyardTrasher(PathBuf);
+
+impl Trasher for GraveyardTrasher {
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        let dest = self.0.join(path.file_name().ok_or("no name")?);
+        std::fs::rename(path, dest).map_err(|e| e.to_string())
+    }
+}
+
+struct Harness {
+    grant: TempDir,
+    _data: TempDir,
+    _graveyard: TempDir,
+    store: SessionStore,
+    session_id: String,
+    rt: SessionRuntime,
+    events: mpsc::UnboundedReceiver<AgentEvent>,
+    server: MockServer,
+}
+
+impl Harness {
+    /// Build the harness with a script that may reference the grant dir —
+    /// the closure receives the actual granted path.
+    async fn start_scripted<F>(mode: PermissionMode, script: F) -> Self
+    where
+        F: FnOnce(&Path) -> Vec<MockTurn>,
+    {
+        let grant = TempDir::new().unwrap();
+        let data = TempDir::new().unwrap();
+        let graveyard = TempDir::new().unwrap();
+
+        let turns = script(grant.path());
+        let server = MockServer::start(turns).await;
+        let store = SessionStore::new(DataRoot::at(data.path().into()));
+        let meta = store
+            .create("test task", "profile-1", mode, "mock-model", None)
+            .unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        let rt = SessionRuntime::new(
+            meta.clone(),
+            store.clone(),
+            Arc::new(OpenAiCompat::new(server.base_url.clone(), None)),
+            Arc::new(ToolRegistry::standard()),
+            ToolCtx {
+                guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
+                trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+            },
+            PermissionGate::new(mode),
+            RuntimeConfig {
+                model: "mock-model".into(),
+                temperature: None,
+            },
+            tx,
+        );
+
+        Self {
+            grant,
+            _data: data,
+            _graveyard: graveyard,
+            store,
+            session_id: meta.id,
+            rt,
+            events: rx,
+            server,
+        }
+    }
+
+    async fn start(turns: Vec<MockTurn>, mode: PermissionMode) -> Self {
+        Self::start_scripted(mode, |_| turns).await
+    }
+
+    /// Rebuild the runtime from disk, as after an app restart.
+    fn reload(&mut self, mode: PermissionMode) {
+        let graveyard = TempDir::new().unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.rt = SessionRuntime::load(
+            &self.session_id,
+            self.store.clone(),
+            Arc::new(OpenAiCompat::new(self.server.base_url.clone(), None)),
+            Arc::new(ToolRegistry::standard()),
+            ToolCtx {
+                guard: PathGuard::new([self.grant.path().to_path_buf()]).unwrap(),
+                trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+            },
+            PermissionGate::new(mode),
+            RuntimeConfig {
+                model: "mock-model".into(),
+                temperature: None,
+            },
+            tx,
+        )
+        .unwrap();
+        self._graveyard = graveyard;
+        self.events = rx;
+    }
+
+    fn grant_path(&self, rel: &str) -> String {
+        self.grant.path().join(rel).to_string_lossy().into_owned()
+    }
+
+    fn entries(&self) -> Vec<SessionEntry> {
+        self.store.entries(&self.session_id).unwrap()
+    }
+
+    fn drain_events(&mut self) -> Vec<AgentEvent> {
+        let mut out = Vec::new();
+        while let Ok(e) = self.events.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    /// The mock server rejects histories a real provider would reject; any
+    /// rejection means we built an invalid wire history.
+    async fn assert_no_rejections(&self) {
+        let rejections = self.server.rejections().await;
+        assert!(
+            rejections.is_empty(),
+            "server rejected the request history: {rejections:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn multi_tool_turn_executes_reads_automatically() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::two_tool_calls(
+                (
+                    "c1",
+                    "read_file",
+                    &json!({"path": g.join("a.txt").to_string_lossy()}),
+                ),
+                ("c2", "list_dir", &json!({"path": g.to_string_lossy()})),
+            ),
+            MockTurn::text("Both done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.txt"), "alpha").unwrap();
+
+    h.rt.send_message("look around").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    let entries = h.entries();
+    let tool_oks = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                SessionEntry::Tool {
+                    status: ToolResultStatus::Ok,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        tool_oks, 2,
+        "both read-tier calls executed without approval"
+    );
+
+    // Second model request carried both tool results back.
+    let requests = h.server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let roles: Vec<&str> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles.iter().filter(|r| **r == "tool").count(), 2);
+
+    let events = h.drain_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolStarted { .. }))
+            .count(),
+        2
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TurnFinished {
+            action_count: 2,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn write_parks_for_approval_then_executes_in_decision_order() {
+    let target_rel = "out/report.md";
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("out/report.md").to_string_lossy(), "content": "# Report\nBody."}),
+            ),
+            MockTurn::text("Saved the report."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write the report").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::AwaitingApproval);
+    assert!(
+        !h.grant.path().join(target_rel).exists(),
+        "nothing written before approval"
+    );
+
+    let events = h.drain_events();
+    let req = events.iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            tier,
+            destructive,
+            can_remember,
+            summary,
+            ..
+        } => Some((*tier, *destructive, *can_remember, summary.clone())),
+        _ => None,
+    });
+    let (tier, destructive, can_remember, summary) = req.expect("permission request emitted");
+    assert_eq!(tier, RiskTier::Write);
+    assert!(!destructive);
+    assert!(can_remember);
+    assert!(summary.contains("report.md"));
+
+    let status = h.rt.resolve_approval(true, None, false).await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join(target_rel)).unwrap(),
+        "# Report\nBody."
+    );
+
+    // Decision-before-execution ordering in the log.
+    let entries = h.entries();
+    let decision_pos = entries
+        .iter()
+        .position(|e| matches!(e, SessionEntry::ApprovalDecision { .. }))
+        .unwrap();
+    let result_pos = entries
+        .iter()
+        .position(|e| matches!(e, SessionEntry::Tool { call_id, .. } if call_id == "w1"))
+        .unwrap();
+    assert!(decision_pos < result_pos);
+}
+
+#[tokio::test]
+async fn denial_with_message_reaches_the_model() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("draft.md").to_string_lossy(), "content": "x"}),
+            ),
+            MockTurn::text("Understood, I'll hold off."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write something").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    let status =
+        h.rt.resolve_approval(false, Some("Put it in notes.md instead".into()), false)
+            .await
+            .unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert!(!h.grant.path().join("draft.md").exists());
+
+    // The denied result is in the log…
+    assert!(h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::Tool {
+            status: ToolResultStatus::Denied,
+            ..
+        }
+    )));
+    // …and the model actually saw the denial text in the follow-up request.
+    let requests = h.server.requests().await;
+    let follow_up = requests[1]["messages"].as_array().unwrap();
+    let tool_msg = follow_up.iter().find(|m| m["role"] == "tool").unwrap();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("denied_by_user"));
+    assert!(content.contains("notes.md instead"));
+}
+
+#[tokio::test]
+async fn ask_user_parks_and_answers_flow_back() {
+    let questions = json!({
+        "questions": [{
+            "question": "How long should the summary be?",
+            "header": "Length",
+            "options": [
+                {"label": "One page (Recommended)", "description": "Key points only"},
+                {"label": "Detailed", "description": "Full write-up"}
+            ]
+        }]
+    });
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::text("One page it is."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    h.rt.send_message("summarize my notes").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::AwaitingAnswer);
+    assert!(
+        h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AskUser { .. }))
+    );
+
+    let answers = json!({"How long should the summary be?": "One page (Recommended)"});
+    let status = h.rt.answer_question(Some(answers.clone())).await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    // The answer landed as the ask_user call's tool result…
+    assert!(h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::Tool { call_id, result, .. }
+            if call_id == "q1" && result["answers"] == answers
+    )));
+    // …and reached the model.
+    let requests = h.server.requests().await;
+    let content = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(content.contains("One page"));
+}
+
+#[tokio::test]
+async fn message_sent_while_parked_is_queued_and_joins_next_turn() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("doc.md").to_string_lossy(), "content": "hello"}),
+            ),
+            MockTurn::text("Done, with the title."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write doc.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // User keeps typing while the approval card is up.
+    h.rt.send_message("also add a title at the top").unwrap();
+    assert!(h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::User { queued: true, content, .. } if content.contains("title")
+    )));
+
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    let requests = h.server.requests().await;
+    let last = requests.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let users: Vec<&str> = last
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert!(
+        users.iter().any(|u| u.contains("add a title")),
+        "queued message joined the turn"
+    );
+    // …and it did not wedge itself between the tool call and its result.
+    h.assert_no_rejections().await;
+}
+
+#[tokio::test]
+async fn cancellation_persists_partial_output_as_interrupted() {
+    let h = Harness::start(
+        vec![MockTurn::slow_text(
+            "this reply takes a while to stream",
+            100,
+        )],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    let mut h = h;
+
+    h.rt.send_message("go").unwrap();
+    let token = h.rt.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        token.cancel();
+    });
+
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    let entries = h.entries();
+    let interrupted = entries.iter().any(|e| {
+        matches!(
+            e,
+            SessionEntry::Assistant {
+                interrupted: true,
+                stop: None,
+                ..
+            }
+        )
+    });
+    assert!(
+        interrupted,
+        "partial assistant entry persisted as interrupted: {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn park_survives_restart_and_resumes_to_completion() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("kept.md").to_string_lossy(), "content": "still here"}),
+            ),
+            MockTurn::text("Wrote it after the restart."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write kept.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let requests_before = h
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, SessionEntry::ApprovalRequest { .. }))
+        .count();
+    assert_eq!(requests_before, 1);
+
+    // "Quit the app": drop the runtime, rebuild purely from disk.
+    h.reload(PermissionMode::AskToMakeChanges);
+    let status = h.rt.resume().await.unwrap();
+    assert_eq!(status, SessionStatus::AwaitingApproval);
+
+    // The card re-renders from the log — no duplicate request entry.
+    assert!(
+        h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. }))
+    );
+    let requests_after = h
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, SessionEntry::ApprovalRequest { .. }))
+        .count();
+    assert_eq!(requests_after, 1);
+
+    let status = h.rt.resolve_approval(true, None, false).await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("kept.md")).unwrap(),
+        "still here"
+    );
+}
+
+/// Crash window, read tier: decision=approved persisted, no result, tool is
+/// read-only → re-runs silently on resume.
+#[tokio::test]
+async fn crash_window_read_reruns_silently() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Read it — the file says alpha.")],
+        PermissionMode::AskEveryTime,
+    )
+    .await;
+    std::fs::write(h.grant.path().join("a.txt"), "alpha").unwrap();
+
+    // Manufacture the pre-crash log by hand.
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: json!({"path": h.grant_path("a.txt")}),
+    };
+    let sid = h.session_id.clone();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "read a.txt".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![call],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(edge_core::protocol::StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalRequest {
+                id: "r1".into(),
+                call_id: "c1".into(),
+                tool: "read_file".into(),
+                summary: "Read a.txt".into(),
+                risk: RiskTier::Read,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalDecision {
+                request_id: "r1".into(),
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            },
+        )
+        .unwrap();
+    // CRASH here: no tool result.
+
+    h.reload(PermissionMode::AskEveryTime);
+    let status = h.rt.resume().await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    // The read ran without any new PermissionRequest event.
+    let events = h.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. }))
+    );
+    let entries = h.entries();
+    assert!(entries.iter().any(|e| matches!(
+        e,
+        SessionEntry::Tool { call_id, status: ToolResultStatus::Ok, .. } if call_id == "c1"
+    )));
+    // Exactly one decision entry — the replayed one was honored, not rewritten.
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::ApprovalDecision { .. }))
+            .count(),
+        1
+    );
+}
+
+/// Crash window, write tier: decision=approved persisted, no result → the
+/// user is asked again rather than silently re-running a write.
+#[tokio::test]
+async fn crash_window_write_reasks_the_user() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Wrote it.")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "write_file".into(),
+        arguments: json!({"path": h.grant_path("w.md"), "content": "body"}),
+    };
+    let sid = h.session_id.clone();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "write w.md".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![call],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(edge_core::protocol::StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalRequest {
+                id: "r1".into(),
+                call_id: "c1".into(),
+                tool: "write_file".into(),
+                summary: "Write w.md".into(),
+                risk: RiskTier::Write,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalDecision {
+                request_id: "r1".into(),
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            },
+        )
+        .unwrap();
+    // CRASH: outcome unknown for a write.
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    let status = h.rt.resume().await.unwrap();
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "write must be re-confirmed"
+    );
+    assert!(
+        h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. }))
+    );
+    assert!(!h.grant.path().join("w.md").exists());
+
+    // User confirms; the file lands and the run completes.
+    let status = h.rt.resolve_approval(true, None, false).await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert!(h.grant.path().join("w.md").exists());
+}
+
+/// Crash window, denied: the denial was decided but its result entry never
+/// landed → resume completes the record and moves on.
+#[tokio::test]
+async fn crash_window_denied_completes_the_record() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Okay, skipping that.")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "write_file".into(),
+        arguments: json!({"path": h.grant_path("no.md"), "content": "x"}),
+    };
+    let sid = h.session_id.clone();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "write no.md".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![call],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(edge_core::protocol::StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalRequest {
+                id: "r1".into(),
+                call_id: "c1".into(),
+                tool: "write_file".into(),
+                summary: "Write no.md".into(),
+                risk: RiskTier::Write,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalDecision {
+                request_id: "r1".into(),
+                decision: ApprovalOutcome::Denied,
+                message: Some("don't".into()),
+                remember: false,
+            },
+        )
+        .unwrap();
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    let status = h.rt.resume().await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert!(!h.grant.path().join("no.md").exists());
+    assert!(h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::Tool { call_id, status: ToolResultStatus::Denied, .. } if call_id == "c1"
+    )));
+}
+
+#[tokio::test]
+async fn update_plan_renders_progress_and_never_parks() {
+    let plan = json!({
+        "steps": [
+            {"title": "Read the folder", "status": "active"},
+            {"title": "Write the summary", "status": "pending"},
+            {"title": "Verify the output", "status": "pending"}
+        ],
+        "note": "Starting with a scan"
+    });
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("p1", "update_plan", &plan),
+            MockTurn::text("Plan set."),
+        ],
+        PermissionMode::AskEveryTime,
+    )
+    .await;
+
+    h.rt.send_message("start planning").unwrap();
+    // Even in ask-every-time mode, plan updates never require approval.
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    let events = h.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Progress { steps, .. } if steps.len() == 3
+    )));
+    assert!(h.rt.plan().is_some());
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. }))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regressions for the defects found in review
+// ---------------------------------------------------------------------------
+
+/// A Stop ends only the run it interrupted. Reusing a fired CancellationToken
+/// made every later turn abort before reading a single event.
+#[tokio::test]
+async fn session_still_works_after_a_stop() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::slow_text("this one gets interrupted", 100),
+            MockTurn::text("Second answer, delivered in full."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    h.rt.send_message("first").unwrap();
+    let token = h.rt.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        token.cancel();
+    });
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    // The next message must actually reach the model and produce a reply.
+    h.rt.send_message("second").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    let replied = h.entries().iter().any(|e| {
+        matches!(
+            e,
+            SessionEntry::Assistant { content: Some(c), interrupted: false, .. }
+                if c.contains("Second answer")
+        )
+    });
+    assert!(replied, "the turn after a stop must complete normally");
+    h.assert_no_rejections().await;
+}
+
+/// An interrupted turn persists an assistant entry with no content and no
+/// tool calls; it must still serialize as a valid assistant message.
+#[tokio::test]
+async fn empty_interrupted_entry_does_not_poison_later_turns() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::slow_text("never arrives", 400),
+            MockTurn::text("Fresh start."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    h.rt.send_message("go").unwrap();
+    let token = h.rt.cancel_token();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        token.cancel();
+    });
+    h.rt.run_until_blocked().await.unwrap();
+
+    // An entry with neither content nor tool_calls is now in the log.
+    assert!(h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::Assistant { content, tool_calls, .. }
+            if content.is_none() && tool_calls.is_empty()
+    )));
+
+    h.rt.send_message("try again").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    h.assert_no_rejections().await;
+}
+
+/// A crash between two auto-approved calls must not orphan the second one:
+/// its tool_call_id would stay unanswered in every later request.
+#[tokio::test]
+async fn crash_between_calls_finishes_the_orphaned_call() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Both accounted for.")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    std::fs::write(h.grant.path().join("a.txt"), "alpha").unwrap();
+
+    let sid = h.session_id.clone();
+    let c1 = ToolCall {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: json!({"path": h.grant_path("a.txt")}),
+    };
+    let c2 = ToolCall {
+        id: "c2".into(),
+        name: "list_dir".into(),
+        arguments: json!({"path": h.grant_path("")}),
+    };
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "look".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![c1, c2],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(edge_core::protocol::StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Tool {
+                call_id: "c1".into(),
+                name: "read_file".into(),
+                status: ToolResultStatus::Ok,
+                result: json!({"content": "alpha"}),
+            },
+        )
+        .unwrap();
+    // CRASH: c2 was never dispatched.
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.resume().await.unwrap(), SessionStatus::Idle);
+
+    assert!(
+        h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, .. } if call_id == "c2"
+        )),
+        "the orphaned call must be executed, not dropped"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// "Always allow" is persisted in the log so it can be rebuilt; it must
+/// survive a restart, and it must cover only the folder the user approved.
+#[tokio::test]
+async fn remembered_approval_survives_restart_and_stays_scoped() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("reports/one.md").to_string_lossy(), "content": "1"}),
+            ),
+            MockTurn::tool_call(
+                "w2",
+                "write_file",
+                &json!({"path": g.join("reports/two.md").to_string_lossy(), "content": "2"}),
+            ),
+            MockTurn::tool_call(
+                "w3",
+                "write_file",
+                &json!({"path": g.join("elsewhere/three.md").to_string_lossy(), "content": "3"}),
+            ),
+            MockTurn::text("All done."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write the reports").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // Approve with "always allow" — the card was about reports/one.md.
+    let status = h.rt.resolve_approval(true, None, true).await.unwrap();
+    // The second write is in the same folder, so it runs unprompted; the
+    // third is in a different folder and must still ask.
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "out-of-scope write must re-ask"
+    );
+    assert!(
+        h.grant.path().join("reports/two.md").exists(),
+        "in-scope write ran unprompted"
+    );
+    assert!(!h.grant.path().join("elsewhere/three.md").exists());
+
+    // Settle the out-of-scope request so the log has no pending interaction.
+    h.rt.resolve_approval(false, Some("not that folder".into()), false)
+        .await
+        .unwrap();
+
+    // "Quit and reopen": a fresh runtime with a fresh, empty gate. The grant
+    // has to come back from the log, so an in-scope write still runs
+    // unprompted rather than parking for approval again.
+    let four = h.grant_path("reports/four.md");
+    let sid = h.session_id.clone();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Assistant {
+                id: "a9".into(),
+                ts: 9,
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "w4".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": four, "content": "4"}),
+                }],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(edge_core::protocol::StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    h.rt.resume().await.unwrap();
+    assert!(
+        std::path::Path::new(&four).exists(),
+        "the remembered grant must survive a restart for the folder it covered"
+    );
+    assert!(
+        !h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. })),
+        "an in-scope write must not re-prompt after restart"
+    );
+}
+
+/// A provider that is simply down must not strand the session showing
+/// Running — it reports the failure and returns to Idle so the user can retry.
+#[tokio::test]
+async fn unreachable_provider_reports_and_returns_to_idle() {
+    let grant = TempDir::new().unwrap();
+    let data = TempDir::new().unwrap();
+    let graveyard = TempDir::new().unwrap();
+    let store = SessionStore::new(DataRoot::at(data.path().into()));
+    let meta = store
+        .create(
+            "offline",
+            "p",
+            PermissionMode::AskToMakeChanges,
+            "mock-model",
+            None,
+        )
+        .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    let mut rt = SessionRuntime::new(
+        meta.clone(),
+        store.clone(),
+        // Nothing is listening here.
+        Arc::new(OpenAiCompat::new("http://127.0.0.1:1/v1", None)),
+        Arc::new(ToolRegistry::standard()),
+        ToolCtx {
+            guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
+            trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+        },
+        PermissionGate::new(PermissionMode::AskToMakeChanges),
+        RuntimeConfig {
+            model: "mock-model".into(),
+            temperature: None,
+        },
+        tx,
+    );
+
+    rt.send_message("are you there?").unwrap();
+    assert_eq!(rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(
+        store.load_meta(&meta.id).unwrap().status,
+        SessionStatus::Idle
+    );
+
+    let mut events = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        events.push(e);
+    }
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Error {
+                recoverable: true,
+                ..
+            }
+        )),
+        "the failure must be reported to the user: {events:?}"
+    );
+
+    // And the session is usable again: the next message is not marked queued.
+    rt.send_message("retry").unwrap();
+    assert!(store.entries(&meta.id).unwrap().iter().any(|e| matches!(
+        e,
+        SessionEntry::User { content, queued: false, .. } if content == "retry"
+    )));
+}

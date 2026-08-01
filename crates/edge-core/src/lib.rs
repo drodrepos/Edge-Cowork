@@ -1,0 +1,12 @@
+//! edge-core: the Edge Cowork agent engine.
+//!
+//! Zero UI/Tauri dependencies. Everything here is driven by the desktop shell
+//! (or by tests) through [`agent::SessionRuntime`] and the storage layer.
+
+pub mod agent;
+pub mod permission;
+pub mod protocol;
+pub mod provider;
+pub mod sandbox;
+pub mod storage;
+pub mod tools;

@@ -1,0 +1,644 @@
+//! Session persistence: meta.json + append-only session.jsonl, plus
+//! branching (copy-up-to-entry with a parent link).
+
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::permission::{PermissionMode, RiskTier};
+use crate::protocol::{StopReason, ToolCall, Usage};
+use crate::storage::paths::DataRoot;
+use crate::storage::{new_id, now_ms};
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("corrupt session log at line {line}: {source}")]
+    Corrupt {
+        line: usize,
+        source: serde_json::Error,
+    },
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("session {0} not found")]
+    NotFound(String),
+    #[error("entry {0} not found in session")]
+    EntryNotFound(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    Idle,
+    Running,
+    AwaitingApproval,
+    AwaitingAnswer,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionMeta {
+    pub id: String,
+    pub title: String,
+    pub profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    /// The entry id in the parent session this branch was cut at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_entry_id: Option<String>,
+    pub status: SessionStatus,
+    pub permission_mode: PermissionMode,
+    /// Display label of the model config used (not a secret).
+    pub model_label: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultStatus {
+    Ok,
+    Denied,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOutcome {
+    Approved,
+    Denied,
+}
+
+/// One line of `session.jsonl`. Every state transition in a session is an
+/// appended entry; runtime state is always reconstructible by replay.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum SessionEntry {
+    User {
+        id: String,
+        ts: u64,
+        content: String,
+        /// True if this message was sent while a run was in flight (UI
+        /// renders it as queued); replay treats it like any other user turn.
+        #[serde(default)]
+        queued: bool,
+    },
+    Assistant {
+        id: String,
+        ts: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_calls: Vec<ToolCall>,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop: Option<StopReason>,
+        #[serde(default)]
+        interrupted: bool,
+    },
+    Tool {
+        call_id: String,
+        name: String,
+        status: ToolResultStatus,
+        result: serde_json::Value,
+    },
+    ApprovalRequest {
+        id: String,
+        call_id: String,
+        tool: String,
+        summary: String,
+        risk: RiskTier,
+    },
+    /// Written BEFORE the approved tool executes (decision-before-execution:
+    /// a decision with no following Tool entry means "unknown outcome" and
+    /// is reconciled on resume).
+    ApprovalDecision {
+        request_id: String,
+        decision: ApprovalOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default)]
+        remember: bool,
+    },
+    Event {
+        kind: String,
+        data: serde_json::Value,
+    },
+}
+
+impl SessionEntry {
+    /// The id of this entry, for entries that carry one (branch targets).
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            SessionEntry::User { id, .. } | SessionEntry::Assistant { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+}
+
+/// Filesystem store for sessions under a [`DataRoot`].
+#[derive(Debug, Clone)]
+pub struct SessionStore {
+    root: DataRoot,
+}
+
+impl SessionStore {
+    pub fn new(root: DataRoot) -> Self {
+        Self { root }
+    }
+
+    pub fn data_root(&self) -> &DataRoot {
+        &self.root
+    }
+
+    fn meta_path(&self, id: &str) -> PathBuf {
+        self.root.session_dir(id).join("meta.json")
+    }
+
+    fn log_path(&self, id: &str) -> PathBuf {
+        self.root.session_dir(id).join("session.jsonl")
+    }
+
+    pub fn create(
+        &self,
+        title: &str,
+        profile_id: &str,
+        permission_mode: PermissionMode,
+        model_label: &str,
+        project_id: Option<String>,
+    ) -> Result<SessionMeta, StorageError> {
+        let meta = SessionMeta {
+            id: new_id(),
+            title: title.to_string(),
+            profile_id: profile_id.to_string(),
+            project_id,
+            parent_session_id: None,
+            branch_entry_id: None,
+            status: SessionStatus::Idle,
+            permission_mode,
+            model_label: model_label.to_string(),
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        let dir = self.root.session_dir(&meta.id);
+        fs::create_dir_all(&dir)?;
+        self.save_meta(&meta)?;
+        fs::write(self.log_path(&meta.id), b"")?;
+        Ok(meta)
+    }
+
+    pub fn save_meta(&self, meta: &SessionMeta) -> Result<(), StorageError> {
+        let mut m = meta.clone();
+        m.updated_at = now_ms();
+        let tmp = self.meta_path(&meta.id).with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(&m)?)?;
+        fs::rename(&tmp, self.meta_path(&meta.id))?;
+        Ok(())
+    }
+
+    pub fn load_meta(&self, id: &str) -> Result<SessionMeta, StorageError> {
+        let path = self.meta_path(id);
+        let bytes = fs::read(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    pub fn list(&self) -> Result<Vec<SessionMeta>, StorageError> {
+        let dir = self.root.sessions_dir();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir()
+                && let Ok(meta) = self.load_meta(&entry.file_name().to_string_lossy())
+            {
+                out.push(meta);
+            }
+        }
+        out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+        Ok(out)
+    }
+
+    /// Append one entry — a single buffered write of `json + \n`, flushed.
+    ///
+    /// If a crash left an unterminated fragment at the tail, it is discarded
+    /// first. That fragment is an entry that never landed durably; appending
+    /// onto it would fuse the two into one unparseable line, silently losing
+    /// the new entry and eventually making the whole log unreadable.
+    pub fn append(&self, id: &str, entry: &SessionEntry) -> Result<(), StorageError> {
+        self.discard_torn_tail(id)?;
+        let mut line = serde_json::to_vec(entry)?;
+        line.push(b'\n');
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(self.log_path(id))
+            .map_err(|_| StorageError::NotFound(id.to_string()))?;
+        f.write_all(&line)?;
+        f.flush()?;
+        Ok(())
+    }
+
+    /// Truncate back to the last complete line if the log does not end in a
+    /// newline. Mirrors what [`SessionStore::entries`] does in memory, so
+    /// disk and the read path agree.
+    fn discard_torn_tail(&self, id: &str) -> Result<(), StorageError> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.log_path(id))
+            .map_err(|_| StorageError::NotFound(id.to_string()))?;
+        let len = f.metadata()?.len();
+        if len == 0 {
+            return Ok(());
+        }
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        f.read_exact(&mut last)?;
+        if last[0] == b'\n' {
+            return Ok(());
+        }
+        let mut raw = Vec::new();
+        f.seek(SeekFrom::Start(0))?;
+        f.read_to_end(&mut raw)?;
+        let keep = raw.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        tracing::warn!(
+            session = id,
+            dropped_bytes = raw.len() - keep,
+            "discarding torn final log line before append"
+        );
+        f.set_len(keep as u64)?;
+        f.sync_data()?;
+        Ok(())
+    }
+
+    /// Read the full log. A torn FINAL line (crash mid-append) is dropped;
+    /// corruption anywhere else is an error — that log needs attention, not
+    /// silent repair.
+    pub fn entries(&self, id: &str) -> Result<Vec<SessionEntry>, StorageError> {
+        let path = self.log_path(id);
+        let raw = fs::read_to_string(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut out = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<SessionEntry>(line) {
+                Ok(e) => out.push(e),
+                Err(_) if i == lines.len() - 1 => {
+                    tracing::warn!(session = id, "dropping torn final log line");
+                    break;
+                }
+                Err(source) => {
+                    return Err(StorageError::Corrupt {
+                        line: i + 1,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn rename(&self, id: &str, title: &str) -> Result<SessionMeta, StorageError> {
+        let mut meta = self.load_meta(id)?;
+        meta.title = title.to_string();
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
+
+    pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<SessionMeta, StorageError> {
+        let mut meta = self.load_meta(id)?;
+        meta.status = status;
+        self.save_meta(&meta)?;
+        Ok(meta)
+    }
+
+    /// Delete the session directory from disk (the sidebar delete).
+    pub fn delete(&self, id: &str) -> Result<(), StorageError> {
+        let dir = self.root.session_dir(id);
+        if !dir.exists() {
+            return Err(StorageError::NotFound(id.to_string()));
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    /// Branch: copy history up to and including `entry_id` into a new
+    /// session that records its parent. If the branch point is an assistant
+    /// entry with tool calls, the bookkeeping entries that belong to those
+    /// calls (tool results, approval request/decision) are carried along so
+    /// the copied log replays to a valid wire history.
+    pub fn branch(
+        &self,
+        parent_id: &str,
+        entry_id: &str,
+        title: &str,
+    ) -> Result<SessionMeta, StorageError> {
+        let parent_meta = self.load_meta(parent_id)?;
+        let entries = self.entries(parent_id)?;
+
+        let cut = entries
+            .iter()
+            .position(|e| e.id() == Some(entry_id))
+            .ok_or_else(|| StorageError::EntryNotFound(entry_id.to_string()))?;
+
+        let mut copied: Vec<&SessionEntry> = entries[..=cut].iter().collect();
+
+        // Carry trailing bookkeeping tied to the branch-point entry's calls.
+        if let SessionEntry::Assistant { tool_calls, .. } = &entries[cut] {
+            let call_ids: Vec<&str> = tool_calls.iter().map(|c| c.id.as_str()).collect();
+            if !call_ids.is_empty() {
+                for e in &entries[cut + 1..] {
+                    let belongs = match e {
+                        SessionEntry::Tool { call_id, .. } => call_ids.contains(&call_id.as_str()),
+                        SessionEntry::ApprovalRequest { call_id, .. } => {
+                            call_ids.contains(&call_id.as_str())
+                        }
+                        SessionEntry::ApprovalDecision { .. } => true, // follows its request
+                        _ => false,
+                    };
+                    if belongs {
+                        copied.push(e);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let meta = SessionMeta {
+            id: new_id(),
+            title: title.to_string(),
+            profile_id: parent_meta.profile_id.clone(),
+            project_id: parent_meta.project_id.clone(),
+            parent_session_id: Some(parent_id.to_string()),
+            branch_entry_id: Some(entry_id.to_string()),
+            status: SessionStatus::Idle,
+            permission_mode: parent_meta.permission_mode,
+            model_label: parent_meta.model_label.clone(),
+            created_at: now_ms(),
+            updated_at: now_ms(),
+        };
+        let dir = self.root.session_dir(&meta.id);
+        fs::create_dir_all(&dir)?;
+        self.save_meta(&meta)?;
+
+        let mut buf = Vec::new();
+        for e in copied {
+            buf.extend(serde_json::to_vec(e)?);
+            buf.push(b'\n');
+        }
+        fs::write(self.log_path(&meta.id), buf)?;
+        Ok(meta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    fn store() -> (TempDir, SessionStore) {
+        let tmp = TempDir::new().unwrap();
+        let s = SessionStore::new(DataRoot::at(tmp.path().into()));
+        (tmp, s)
+    }
+
+    fn sample_entries() -> Vec<SessionEntry> {
+        vec![
+            SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "organize my folder".into(),
+                queued: false,
+            },
+            SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "call_1".into(),
+                    name: "list_dir".into(),
+                    arguments: json!({"path": "/g"}),
+                }],
+                model: "mock-model".into(),
+                usage: Some(Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                }),
+                stop: Some(StopReason::ToolCalls),
+                interrupted: false,
+            },
+            SessionEntry::ApprovalRequest {
+                id: "apr1".into(),
+                call_id: "call_1".into(),
+                tool: "list_dir".into(),
+                summary: "List /g".into(),
+                risk: RiskTier::Read,
+            },
+            SessionEntry::ApprovalDecision {
+                request_id: "apr1".into(),
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            },
+            SessionEntry::Tool {
+                call_id: "call_1".into(),
+                name: "list_dir".into(),
+                status: ToolResultStatus::Ok,
+                result: json!({"entries": ["a.txt"]}),
+            },
+            SessionEntry::Assistant {
+                id: "a2".into(),
+                ts: 3,
+                content: Some("Done — one file found.".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(StopReason::EndTurn),
+                interrupted: false,
+            },
+            SessionEntry::Event {
+                kind: "title_set".into(),
+                data: json!({"title": "Organize folder"}),
+            },
+        ]
+    }
+
+    #[test]
+    fn entries_round_trip_all_variants() {
+        let (_g, s) = store();
+        let meta = s
+            .create(
+                "t",
+                "profile-1",
+                PermissionMode::AskEveryTime,
+                "mock-model",
+                None,
+            )
+            .unwrap();
+        for e in sample_entries() {
+            s.append(&meta.id, &e).unwrap();
+        }
+        let back = s.entries(&meta.id).unwrap();
+        assert_eq!(back, sample_entries());
+    }
+
+    #[test]
+    fn torn_final_line_is_dropped_but_middle_corruption_errors() {
+        let (_g, s) = store();
+        let meta = s
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries().into_iter().take(2) {
+            s.append(&meta.id, &e).unwrap();
+        }
+        // Simulate a crash mid-append: torn, unterminated JSON at the tail.
+        let log = s.data_root().session_dir(&meta.id).join("session.jsonl");
+        let mut raw = std::fs::read_to_string(&log).unwrap();
+        raw.push_str("{\"t\":\"assistant\",\"id\":\"a9\",\"ts\":9,\"mo");
+        std::fs::write(&log, &raw).unwrap();
+        let back = s.entries(&meta.id).unwrap();
+        assert_eq!(back.len(), 2);
+
+        // Corruption in the middle is a hard error.
+        let mut lines: Vec<String> = raw.lines().map(String::from).collect();
+        lines[0] = "{broken".into();
+        lines.push("".into());
+        std::fs::write(&log, lines.join("\n")).unwrap();
+        assert!(matches!(
+            s.entries(&meta.id),
+            Err(StorageError::Corrupt { line: 1, .. })
+        ));
+    }
+
+    /// A crash leaves a torn tail line; the next append must not fuse onto
+    /// it, or that entry is silently lost and the log later unreadable.
+    #[test]
+    fn append_after_a_torn_line_does_not_fuse_entries() {
+        let (_g, s) = store();
+        let meta = s
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries().into_iter().take(2) {
+            s.append(&meta.id, &e).unwrap();
+        }
+
+        // Simulate the crash: an unterminated fragment at the tail.
+        let log = s.data_root().session_dir(&meta.id).join("session.jsonl");
+        let mut raw = std::fs::read_to_string(&log).unwrap();
+        raw.push_str("{\"t\":\"assistant\",\"id\":\"a9\",\"ts\":9,\"mo");
+        std::fs::write(&log, &raw).unwrap();
+
+        // The next append repairs the newline first.
+        let follow_up = SessionEntry::User {
+            id: "u2".into(),
+            ts: 10,
+            content: "still here".into(),
+            queued: false,
+        };
+        s.append(&meta.id, &follow_up).unwrap();
+
+        let back = s.entries(&meta.id).unwrap();
+        assert_eq!(back.len(), 3, "torn fragment dropped, new entry intact");
+        assert_eq!(back.last().unwrap(), &follow_up);
+
+        // And the log stays readable as more entries arrive.
+        s.append(&meta.id, &sample_entries()[5]).unwrap();
+        assert_eq!(s.entries(&meta.id).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn create_list_rename_delete() {
+        let (_g, s) = store();
+        let m1 = s
+            .create("first", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        let _m2 = s
+            .create("second", "p", PermissionMode::AskToMakeChanges, "m", None)
+            .unwrap();
+        assert_eq!(s.list().unwrap().len(), 2);
+
+        let renamed = s.rename(&m1.id, "renamed").unwrap();
+        assert_eq!(renamed.title, "renamed");
+        assert_eq!(s.load_meta(&m1.id).unwrap().title, "renamed");
+
+        s.delete(&m1.id).unwrap();
+        assert_eq!(s.list().unwrap().len(), 1);
+        assert!(matches!(
+            s.load_meta(&m1.id),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(matches!(s.delete(&m1.id), Err(StorageError::NotFound(_))));
+    }
+
+    #[test]
+    fn branch_at_text_response_copies_prefix_and_links_parent() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries() {
+            s.append(&parent.id, &e).unwrap();
+        }
+        let branch = s.branch(&parent.id, "a2", "parent — branch").unwrap();
+        assert_eq!(
+            branch.parent_session_id.as_deref(),
+            Some(parent.id.as_str())
+        );
+        assert_eq!(branch.branch_entry_id.as_deref(), Some("a2"));
+        assert_eq!(branch.profile_id, parent.profile_id);
+
+        let copied = s.entries(&branch.id).unwrap();
+        // Everything up to and including a2, but not the trailing Event.
+        assert_eq!(copied.len(), 6);
+        assert_eq!(copied.last().unwrap().id(), Some("a2"));
+
+        // Parent untouched.
+        assert_eq!(s.entries(&parent.id).unwrap().len(), 7);
+    }
+
+    #[test]
+    fn branch_at_tool_calling_response_carries_call_bookkeeping() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries() {
+            s.append(&parent.id, &e).unwrap();
+        }
+        // Branch at a1 (the assistant entry that called list_dir): the
+        // approval request/decision and tool result for call_1 must ride
+        // along so replay yields a valid wire history.
+        let branch = s.branch(&parent.id, "a1", "b").unwrap();
+        let copied = s.entries(&branch.id).unwrap();
+        assert_eq!(copied.len(), 5); // u1, a1, apr, decision, tool result
+        assert!(
+            matches!(copied.last().unwrap(), SessionEntry::Tool { call_id, .. } if call_id == "call_1")
+        );
+    }
+
+    #[test]
+    fn branch_at_unknown_entry_errors() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        assert!(matches!(
+            s.branch(&parent.id, "nope", "b"),
+            Err(StorageError::EntryNotFound(_))
+        ));
+    }
+}

@@ -1,0 +1,809 @@
+//! The session runtime: drives model turns, gates every tool call, parks on
+//! approvals/questions, and survives restarts by rebuilding itself from the
+//! session log.
+//!
+//! Ordering invariant (the crash-window contract): an approval decision is
+//! persisted BEFORE the approved tool executes. On resume, a decision with
+//! no following tool result means "outcome unknown" — read-tier calls re-run
+//! silently; anything else re-asks the user.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use thiserror::Error;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::events::AgentEvent;
+use crate::agent::prompt::{self, PromptEnv};
+use crate::permission::{GateDecision, PermissionGate, RiskTier};
+use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, StopReason, ToolCall, Usage};
+use crate::provider::Provider;
+use crate::storage::replay::{self, PendingInteraction, ReplayState};
+use crate::storage::sessions::{
+    ApprovalOutcome, SessionEntry, SessionMeta, SessionStatus, SessionStore, StorageError,
+    ToolResultStatus,
+};
+use crate::storage::{new_id, now_ms};
+use crate::tools::interaction::{ASK_USER, AskUserArgs, PlanArgs, UPDATE_PLAN};
+use crate::tools::{Tool, ToolCtx, ToolRegistry};
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    #[error("provider error: {0}")]
+    Provider(String),
+    #[error("invalid state: {0}")]
+    InvalidState(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub model: String,
+    pub temperature: Option<f64>,
+}
+
+#[derive(Debug, Clone)]
+enum Pending {
+    Approval {
+        request_id: String,
+        call: ToolCall,
+        remaining: Vec<ToolCall>,
+        /// Set on resume when a decision was already persisted but the
+        /// outcome is unknown (the crash window).
+        prior_decision: Option<ApprovalOutcome>,
+    },
+    Question {
+        call: ToolCall,
+        remaining: Vec<ToolCall>,
+    },
+}
+
+enum DispatchOutcome {
+    AllDone,
+    Parked(SessionStatus),
+}
+
+pub struct SessionRuntime {
+    meta: SessionMeta,
+    store: SessionStore,
+    provider: Arc<dyn Provider>,
+    registry: Arc<ToolRegistry>,
+    ctx: ToolCtx,
+    gate: PermissionGate,
+    config: RuntimeConfig,
+    events: UnboundedSender<AgentEvent>,
+    cancel: CancellationToken,
+    status: SessionStatus,
+    pending: Option<Pending>,
+    /// Calls that were dispatched but never executed before a crash, picked
+    /// up on resume so their tool_call_ids do not stay unanswered.
+    orphaned_calls: Vec<ToolCall>,
+    plan: Option<PlanArgs>,
+    run_start: Option<Instant>,
+    run_actions: u32,
+}
+
+/// Deepest directory containing both paths.
+fn common_ancestor(a: &Path, b: &Path) -> PathBuf {
+    let mut shared = PathBuf::new();
+    for (x, y) in a.components().zip(b.components()) {
+        if x != y {
+            break;
+        }
+        shared.push(x);
+    }
+    shared
+}
+
+impl SessionRuntime {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        meta: SessionMeta,
+        store: SessionStore,
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        ctx: ToolCtx,
+        gate: PermissionGate,
+        config: RuntimeConfig,
+        events: UnboundedSender<AgentEvent>,
+    ) -> Self {
+        Self {
+            meta,
+            store,
+            provider,
+            registry,
+            ctx,
+            gate,
+            config,
+            events,
+            cancel: CancellationToken::new(),
+            status: SessionStatus::Idle,
+            pending: None,
+            orphaned_calls: Vec::new(),
+            plan: None,
+            run_start: None,
+            run_actions: 0,
+        }
+    }
+
+    /// Rebuild a runtime from disk. All parked state comes from replay; the
+    /// in-memory object holds nothing the log doesn't.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load(
+        session_id: &str,
+        store: SessionStore,
+        provider: Arc<dyn Provider>,
+        registry: Arc<ToolRegistry>,
+        ctx: ToolCtx,
+        gate: PermissionGate,
+        config: RuntimeConfig,
+        events: UnboundedSender<AgentEvent>,
+    ) -> Result<Self, RuntimeError> {
+        let meta = store.load_meta(session_id)?;
+        let entries = store.entries(session_id)?;
+        let replayed = replay::replay(&entries);
+
+        let (pending, status) = match replayed.pending.clone() {
+            Some(PendingInteraction::Approval(a)) => (
+                Some(Pending::Approval {
+                    request_id: a.request_id,
+                    call: a.call,
+                    remaining: replayed.unresolved_calls.clone(),
+                    prior_decision: a.decided.map(|d| d.decision),
+                }),
+                SessionStatus::AwaitingApproval,
+            ),
+            Some(PendingInteraction::Question { call }) => (
+                Some(Pending::Question {
+                    call,
+                    remaining: replayed.unresolved_calls.clone(),
+                }),
+                SessionStatus::AwaitingAnswer,
+            ),
+            None => {
+                // A meta stuck at Running means we crashed mid-stream.
+                let status = if meta.status == SessionStatus::Running {
+                    SessionStatus::Interrupted
+                } else {
+                    SessionStatus::Idle
+                };
+                (None, status)
+            }
+        };
+
+        let mut rt = Self::new(meta, store, provider, registry, ctx, gate, config, events);
+        rt.status = status;
+        rt.pending = pending;
+        // Calls dispatched but never executed before a crash. When something
+        // is parked they follow it; otherwise they are what resume() picks up
+        // — dropping them would leave their tool_call_ids unanswered forever.
+        rt.orphaned_calls = if rt.pending.is_some() {
+            Vec::new()
+        } else {
+            replayed.unresolved_calls.clone()
+        };
+        // "Always allow" is recorded in the log precisely so it can be
+        // rebuilt; replay it into the fresh gate.
+        for call in &replayed.remembered_calls {
+            if let Some(tool) = rt.registry.get(&call.name) {
+                let scope = rt.remember_scope(tool.as_ref(), &call.arguments);
+                let _ = rt
+                    .gate
+                    .remember(tool.name(), tool.tier_for(&call.arguments), scope);
+            }
+        }
+        Ok(rt)
+    }
+
+    /// The folder an "always allow" rule should cover: the directory holding
+    /// the approved paths (their common parent when a call touches several).
+    /// `None` means the rule stays unscoped, which the gate treats as
+    /// matching any path — so we only fall back to that when a call exposes
+    /// no paths at all.
+    fn remember_scope(&self, tool: &dyn Tool, args: &Value) -> Option<PathBuf> {
+        let resolved: Vec<PathBuf> = tool
+            .arg_paths(args)
+            .iter()
+            .filter_map(|raw| {
+                self.ctx
+                    .guard
+                    .resolve(raw)
+                    .or_else(|_| self.ctx.guard.resolve_entry(raw))
+                    .ok()
+            })
+            .collect();
+        let mut dirs = resolved
+            .iter()
+            .map(|p| p.parent().unwrap_or(p).to_path_buf());
+        let first = dirs.next()?;
+        Some(dirs.fold(first, |acc, d| common_ancestor(&acc, &d)))
+    }
+
+    pub fn status(&self) -> SessionStatus {
+        self.status
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.meta.id
+    }
+
+    pub fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    pub fn plan(&self) -> Option<&PlanArgs> {
+        self.plan.as_ref()
+    }
+
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.events.send(event);
+    }
+
+    fn set_status(&mut self, status: SessionStatus) -> Result<(), RuntimeError> {
+        self.status = status;
+        self.meta = self.store.set_status(&self.meta.id, status)?;
+        self.emit(AgentEvent::TaskState { state: status });
+        Ok(())
+    }
+
+    /// Append a user message. Queued if a run is in flight or parked; the
+    /// message joins the next model turn either way (the log tail IS the
+    /// queue — it survives restarts).
+    pub fn send_message(&mut self, content: &str) -> Result<(), RuntimeError> {
+        let queued = self.status != SessionStatus::Idle;
+        self.store.append(
+            &self.meta.id,
+            &SessionEntry::User {
+                id: new_id(),
+                ts: now_ms(),
+                content: content.to_string(),
+                queued,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Drive the loop until the session is idle or parked on an interaction.
+    pub async fn run_until_blocked(&mut self) -> Result<SessionStatus, RuntimeError> {
+        if self.pending.is_some() {
+            return Ok(self.status);
+        }
+        if self.run_start.is_none() {
+            self.run_start = Some(Instant::now());
+            self.run_actions = 0;
+        }
+        // A Stop only ends the run it interrupted; the next one starts with a
+        // live token, or every later turn would abort before reading a byte.
+        if self.cancel.is_cancelled() {
+            self.cancel = CancellationToken::new();
+        }
+
+        // Finish anything a crash left dispatched-but-unexecuted before
+        // asking the model for more.
+        if !self.orphaned_calls.is_empty() {
+            let orphaned = std::mem::take(&mut self.orphaned_calls);
+            if let DispatchOutcome::Parked(status) = self.dispatch_calls(orphaned).await? {
+                return Ok(status);
+            }
+        }
+
+        loop {
+            let entries = self.store.entries(&self.meta.id)?;
+            let replayed = replay::replay(&entries);
+
+            // Anything left for the model to react to? (User input or fresh
+            // tool results — i.e. the last wire message isn't the model's.)
+            let needs_turn = matches!(
+                replayed.messages.last().map(|m| m.role),
+                Some(crate::protocol::Role::User) | Some(crate::protocol::Role::Tool)
+            );
+            if !needs_turn {
+                return self.finish_run();
+            }
+
+            match self.stream_one_turn(&replayed).await? {
+                TurnResult::Text => continue, // loop re-checks; will go idle
+                TurnResult::Calls(calls) => match self.dispatch_calls(calls).await? {
+                    DispatchOutcome::AllDone => continue,
+                    DispatchOutcome::Parked(status) => return Ok(status),
+                },
+                TurnResult::Stopped(status) => return Ok(status),
+            }
+        }
+    }
+
+    fn finish_run(&mut self) -> Result<SessionStatus, RuntimeError> {
+        self.set_status(SessionStatus::Idle)?;
+        if let Some(start) = self.run_start.take() {
+            self.emit(AgentEvent::TurnFinished {
+                duration_ms: start.elapsed().as_millis() as u64,
+                action_count: self.run_actions,
+            });
+        }
+        Ok(SessionStatus::Idle)
+    }
+
+    async fn stream_one_turn(
+        &mut self,
+        replayed: &ReplayState,
+    ) -> Result<TurnResult, RuntimeError> {
+        let system = prompt::assemble(&PromptEnv {
+            model_label: &self.config.model,
+            folders: self
+                .ctx
+                .guard
+                .roots()
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            permission_mode: self.gate.mode(),
+        });
+        let mut messages = vec![ChatMessage::system(system)];
+        messages.extend(replayed.messages.clone());
+
+        let request = ChatRequest {
+            model: self.config.model.clone(),
+            messages,
+            tools: self.registry.defs(),
+            temperature: self.config.temperature,
+            context_window: None,
+        };
+
+        self.set_status(SessionStatus::Running)?;
+        self.emit(AgentEvent::TurnStarted { turn_id: new_id() });
+
+        // Opening the stream is itself interruptible: a local runtime can sit
+        // on an accepted connection for minutes while it loads a model, and
+        // Stop has to work during that window too.
+        let cancel = self.cancel.clone();
+        let opened = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = self.finish_run();
+                return Ok(TurnResult::Stopped(SessionStatus::Idle));
+            }
+            opened = self.provider.chat_stream(&request) => opened,
+        };
+        let mut stream = match opened {
+            Ok(s) => s,
+            Err(e) => {
+                // Never strand the session showing Running: report the
+                // failure and return to Idle so the user can retry.
+                self.emit(AgentEvent::Error {
+                    message: e.to_string(),
+                    recoverable: true,
+                });
+                let _ = self.finish_run();
+                return Ok(TurnResult::Stopped(SessionStatus::Idle));
+            }
+        };
+
+        let mut text = String::new();
+        let mut calls: Vec<ToolCall> = Vec::new();
+        let mut usage: Option<Usage> = None;
+        let stop: StopReason;
+        let cancel = self.cancel.clone();
+
+        use futures_util::StreamExt;
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => {
+                    // Partial output is persisted and marked interrupted;
+                    // the session returns to Idle so the user can redirect.
+                    self.persist_assistant(&text, &[], usage, None, true)?;
+                    let _ = self.finish_run();
+                    return Ok(TurnResult::Stopped(SessionStatus::Idle));
+                }
+                ev = stream.next() => match ev {
+                    Some(ProviderEvent::TextDelta(t)) => {
+                        text.push_str(&t);
+                        self.emit(AgentEvent::TextDelta { delta: t });
+                    }
+                    Some(ProviderEvent::ToolCallReady(c)) => calls.push(c),
+                    Some(ProviderEvent::Usage(u)) => usage = Some(u),
+                    Some(ProviderEvent::Done(s)) => { stop = s; break; }
+                    Some(ProviderEvent::Error(message)) => {
+                        self.persist_assistant(&text, &[], usage, None, true)?;
+                        self.emit(AgentEvent::Error { message, recoverable: true });
+                        let _ = self.finish_run();
+                        return Ok(TurnResult::Stopped(SessionStatus::Idle));
+                    }
+                    None => {
+                        self.persist_assistant(&text, &[], usage, None, true)?;
+                        self.emit(AgentEvent::Error {
+                            message: "model stream ended unexpectedly".into(),
+                            recoverable: true,
+                        });
+                        let _ = self.finish_run();
+                        return Ok(TurnResult::Stopped(SessionStatus::Idle));
+                    }
+                }
+            }
+        }
+
+        self.persist_assistant(&text, &calls, usage, Some(stop), false)?;
+
+        if calls.is_empty() {
+            Ok(TurnResult::Text)
+        } else {
+            Ok(TurnResult::Calls(calls))
+        }
+    }
+
+    fn persist_assistant(
+        &mut self,
+        text: &str,
+        calls: &[ToolCall],
+        usage: Option<Usage>,
+        stop: Option<StopReason>,
+        interrupted: bool,
+    ) -> Result<(), RuntimeError> {
+        self.store.append(
+            &self.meta.id,
+            &SessionEntry::Assistant {
+                id: new_id(),
+                ts: now_ms(),
+                content: if text.is_empty() {
+                    None
+                } else {
+                    Some(text.to_string())
+                },
+                tool_calls: calls.to_vec(),
+                model: self.config.model.clone(),
+                usage,
+                stop,
+                interrupted,
+            },
+        )?;
+        Ok(())
+    }
+
+    async fn dispatch_calls(
+        &mut self,
+        calls: Vec<ToolCall>,
+    ) -> Result<DispatchOutcome, RuntimeError> {
+        let mut queue = std::collections::VecDeque::from(calls);
+        while let Some(call) = queue.pop_front() {
+            // -- intercepted: update_plan mutates plan state, never parks
+            if call.name == UPDATE_PLAN {
+                match PlanArgs::parse(&call.arguments) {
+                    Ok(plan) => {
+                        self.emit(AgentEvent::Progress {
+                            steps: plan.steps.clone(),
+                            note: plan.note.clone(),
+                        });
+                        self.plan = Some(plan);
+                        self.record_tool_result(
+                            &call.id,
+                            &call.name,
+                            ToolResultStatus::Ok,
+                            json!({"ok": true}),
+                        )?;
+                    }
+                    Err(e) => {
+                        self.record_tool_result(
+                            &call.id,
+                            &call.name,
+                            ToolResultStatus::Error,
+                            e.to_result_value(),
+                        )?;
+                    }
+                }
+                continue;
+            }
+
+            // -- intercepted: ask_user parks the run
+            if call.name == ASK_USER {
+                match AskUserArgs::parse(&call.arguments) {
+                    Ok(questions) => {
+                        self.pending = Some(Pending::Question {
+                            call: call.clone(),
+                            remaining: queue.into_iter().collect(),
+                        });
+                        self.set_status(SessionStatus::AwaitingAnswer)?;
+                        self.emit(AgentEvent::AskUser {
+                            call_id: call.id.clone(),
+                            questions,
+                        });
+                        return Ok(DispatchOutcome::Parked(SessionStatus::AwaitingAnswer));
+                    }
+                    Err(e) => {
+                        self.record_tool_result(
+                            &call.id,
+                            &call.name,
+                            ToolResultStatus::Error,
+                            e.to_result_value(),
+                        )?;
+                        continue;
+                    }
+                }
+            }
+
+            let Some(tool) = self.registry.get(&call.name) else {
+                self.record_tool_result(
+                    &call.id,
+                    &call.name,
+                    ToolResultStatus::Error,
+                    json!({"error": {"type": "unknown_tool", "message": format!("no tool named '{}'", call.name)}}),
+                )?;
+                continue;
+            };
+
+            // Resolve path args for scope matching; failures just mean the
+            // gate sees fewer paths (safe: scoped rules won't match).
+            let paths: Vec<PathBuf> = tool
+                .arg_paths(&call.arguments)
+                .iter()
+                .filter_map(|raw| {
+                    self.ctx
+                        .guard
+                        .resolve(raw)
+                        .or_else(|_| self.ctx.guard.resolve_entry(raw))
+                        .ok()
+                })
+                .collect();
+
+            // Per-call tier: some tools are riskier with certain arguments.
+            let tier = tool.tier_for(&call.arguments);
+            match self.gate.check(tool.name(), tier, &paths) {
+                GateDecision::Allow => {
+                    self.execute_and_record(tool, &call).await?;
+                }
+                GateDecision::RequireApproval => {
+                    let request_id = new_id();
+                    let summary = tool.summarize(&call.arguments);
+                    self.store.append(
+                        &self.meta.id,
+                        &SessionEntry::ApprovalRequest {
+                            id: request_id.clone(),
+                            call_id: call.id.clone(),
+                            tool: call.name.clone(),
+                            summary: summary.clone(),
+                            risk: tier,
+                        },
+                    )?;
+                    self.emit(AgentEvent::PermissionRequest {
+                        request_id: request_id.clone(),
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        tier,
+                        summary,
+                        args: call.arguments.clone(),
+                        destructive: tier == RiskTier::Delete,
+                        can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell),
+                    });
+                    self.pending = Some(Pending::Approval {
+                        request_id,
+                        call: call.clone(),
+                        remaining: queue.into_iter().collect(),
+                        prior_decision: None,
+                    });
+                    self.set_status(SessionStatus::AwaitingApproval)?;
+                    return Ok(DispatchOutcome::Parked(SessionStatus::AwaitingApproval));
+                }
+            }
+        }
+        Ok(DispatchOutcome::AllDone)
+    }
+
+    async fn execute_and_record(
+        &mut self,
+        tool: Arc<dyn Tool>,
+        call: &ToolCall,
+    ) -> Result<(), RuntimeError> {
+        self.emit(AgentEvent::ToolStarted {
+            call_id: call.id.clone(),
+            tool: call.name.clone(),
+            summary: tool.summarize(&call.arguments),
+        });
+        let (status, result) = match tool.execute(call.arguments.clone(), &self.ctx).await {
+            Ok(v) => (ToolResultStatus::Ok, v),
+            Err(e) => (ToolResultStatus::Error, e.to_result_value()),
+        };
+        self.run_actions += 1;
+        self.record_tool_result(&call.id, &call.name, status, result)?;
+        self.emit(AgentEvent::ToolFinished {
+            call_id: call.id.clone(),
+            status,
+            summary: tool.summarize(&call.arguments),
+        });
+        Ok(())
+    }
+
+    fn record_tool_result(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        status: ToolResultStatus,
+        result: Value,
+    ) -> Result<(), RuntimeError> {
+        self.store.append(
+            &self.meta.id,
+            &SessionEntry::Tool {
+                call_id: call_id.to_string(),
+                name: name.to_string(),
+                status,
+                result,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Resolve a parked approval. Persists the decision FIRST, then executes
+    /// (or records the denial), then continues the run.
+    pub async fn resolve_approval(
+        &mut self,
+        approved: bool,
+        message: Option<String>,
+        remember: bool,
+    ) -> Result<SessionStatus, RuntimeError> {
+        let Some(Pending::Approval {
+            request_id,
+            call,
+            remaining,
+            prior_decision,
+        }) = self.pending.take()
+        else {
+            return Err(RuntimeError::InvalidState("no approval is pending".into()));
+        };
+
+        // Crash-window replays skip re-writing a decision that's already on
+        // disk with the same outcome.
+        let already_decided = matches!(
+            (&prior_decision, approved),
+            (Some(ApprovalOutcome::Approved), true) | (Some(ApprovalOutcome::Denied), false)
+        );
+        if !already_decided {
+            self.store.append(
+                &self.meta.id,
+                &SessionEntry::ApprovalDecision {
+                    request_id,
+                    decision: if approved {
+                        ApprovalOutcome::Approved
+                    } else {
+                        ApprovalOutcome::Denied
+                    },
+                    message: message.clone(),
+                    remember,
+                },
+            )?;
+        }
+
+        let tool = self.registry.get(&call.name);
+        if approved {
+            if remember && let Some(t) = &tool {
+                // Scope the rule to the folder the user actually saw on the
+                // card; an unscoped rule would silently cover every granted
+                // folder.
+                let scope = self.remember_scope(t.as_ref(), &call.arguments);
+                let _ = self
+                    .gate
+                    .remember(t.name(), t.tier_for(&call.arguments), scope);
+            }
+            match tool {
+                Some(t) => self.execute_and_record(t, &call).await?,
+                None => self.record_tool_result(
+                    &call.id,
+                    &call.name,
+                    ToolResultStatus::Error,
+                    json!({"error": {"type": "unknown_tool", "message": "tool disappeared"}}),
+                )?,
+            }
+        } else {
+            let msg = message.unwrap_or_else(|| "The user declined this action.".to_string());
+            self.record_tool_result(
+                &call.id,
+                &call.name,
+                ToolResultStatus::Denied,
+                json!({"error": {"type": "denied_by_user", "message": msg}}),
+            )?;
+            self.emit(AgentEvent::ToolFinished {
+                call_id: call.id.clone(),
+                status: ToolResultStatus::Denied,
+                summary: call.name.clone(),
+            });
+        }
+
+        match self.dispatch_calls(remaining.clone()).await? {
+            DispatchOutcome::Parked(status) => Ok(status),
+            DispatchOutcome::AllDone => self.run_until_blocked().await,
+        }
+    }
+
+    /// Answer (or skip) a parked ask_user question set.
+    pub async fn answer_question(
+        &mut self,
+        answers: Option<Value>,
+    ) -> Result<SessionStatus, RuntimeError> {
+        let Some(Pending::Question { call, remaining }) = self.pending.take() else {
+            return Err(RuntimeError::InvalidState("no question is pending".into()));
+        };
+        let result = match answers {
+            Some(a) => json!({"answers": a}),
+            None => {
+                json!({"skipped": true, "note": "The user skipped these questions. Proceed with sensible defaults."})
+            }
+        };
+        self.record_tool_result(&call.id, &call.name, ToolResultStatus::Ok, result)?;
+
+        match self.dispatch_calls(remaining.clone()).await? {
+            DispatchOutcome::Parked(status) => Ok(status),
+            DispatchOutcome::AllDone => self.run_until_blocked().await,
+        }
+    }
+
+    /// After [`SessionRuntime::load`], put the session back in motion:
+    /// re-emit the pending card, reconcile the crash window, or continue an
+    /// interrupted run.
+    pub async fn resume(&mut self) -> Result<SessionStatus, RuntimeError> {
+        match self.pending.clone() {
+            Some(Pending::Question { call, .. }) => {
+                if let Ok(questions) = AskUserArgs::parse(&call.arguments) {
+                    self.emit(AgentEvent::AskUser {
+                        call_id: call.id.clone(),
+                        questions,
+                    });
+                }
+                self.set_status(SessionStatus::AwaitingAnswer)?;
+                Ok(SessionStatus::AwaitingAnswer)
+            }
+            Some(Pending::Approval {
+                request_id,
+                call,
+                prior_decision,
+                ..
+            }) => {
+                let tier = self
+                    .registry
+                    .get(&call.name)
+                    .map(|t| t.tier())
+                    .unwrap_or(RiskTier::Write);
+                match prior_decision {
+                    // Approved read that never recorded a result: safe to
+                    // re-run without asking again.
+                    Some(ApprovalOutcome::Approved) if tier == RiskTier::Read => {
+                        self.resolve_approval(true, None, false).await
+                    }
+                    // Denied but the denial result never landed: complete it.
+                    Some(ApprovalOutcome::Denied) => {
+                        self.resolve_approval(false, None, false).await
+                    }
+                    // Approved write/delete/shell with unknown outcome, or
+                    // undecided: (re-)ask the user.
+                    _ => {
+                        if let Some(Pending::Approval { prior_decision, .. }) = &mut self.pending {
+                            *prior_decision = None; // a fresh decision will be recorded
+                        }
+                        let summary = self
+                            .registry
+                            .get(&call.name)
+                            .map(|t| t.summarize(&call.arguments))
+                            .unwrap_or_else(|| call.name.clone());
+                        self.emit(AgentEvent::PermissionRequest {
+                            request_id,
+                            call_id: call.id.clone(),
+                            tool: call.name.clone(),
+                            tier,
+                            summary,
+                            args: call.arguments.clone(),
+                            destructive: tier == RiskTier::Delete,
+                            can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell),
+                        });
+                        self.set_status(SessionStatus::AwaitingApproval)?;
+                        Ok(SessionStatus::AwaitingApproval)
+                    }
+                }
+            }
+            None => self.run_until_blocked().await,
+        }
+    }
+}
+
+enum TurnResult {
+    Text,
+    Calls(Vec<ToolCall>),
+    Stopped(SessionStatus),
+}
