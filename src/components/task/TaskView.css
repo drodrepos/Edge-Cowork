@@ -12,6 +12,8 @@
 }
 
 .ec-task__scroll {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
@@ -19,9 +21,24 @@
 
 /* A readable measure, centred, with air on both sides. */
 .ec-task__column {
+  width: 100%;
   max-width: 720px;
   margin: 0 auto;
   padding: var(--s4) var(--s5) var(--s6);
+}
+
+/* With nothing said yet, the greeting sits in the middle of the space
+   rather than clinging to the top of it. */
+.ec-task__column--empty {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 100%;
+}
+
+/* Same for the no-session state, which has no scroll column at all. */
+.ec-task > .ec-empty {
+  margin: auto;
 }
 
 .ec-msg {
@@ -138,6 +155,18 @@
   background: var(--accent);
   border-color: var(--accent);
 }
+.ec-actions__dot.is-failed {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.ec-actions__row.is-failed .ec-actions__label {
+  color: var(--text-secondary);
+}
+.ec-actions__note {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--danger);
+}
 .ec-actions__label {
   min-width: 0;
   overflow: hidden;
@@ -199,8 +228,12 @@
 .ec-composer__input::placeholder {
   color: var(--text-tertiary);
 }
-.ec-composer__input:focus {
+/* Focus darkens the rule. The global focus ring would draw a box around the
+   field and undo the point of an underline input. */
+.ec-composer__input:focus,
+.ec-composer__input:focus-visible {
   border-bottom-color: var(--accent);
+  box-shadow: none;
 }
 
 .ec-composer__footer {

@@ -7,6 +7,7 @@
 
 import { create } from "zustand";
 import * as api from "@/ipc/commands";
+import { useTaskStore } from "@/stores/taskStore";
 import type {
   Appearance,
   AppSettings,
@@ -86,6 +87,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   deleteSession: async (id) => {
     await api.deleteSession(id);
     set({ sessions: get().sessions.filter((s) => s.id !== id) });
+    // Deleting the session you are looking at has to close the view too,
+    // or the transcript stays on screen with a composer that writes to a
+    // session which no longer exists.
+    if (useTaskStore.getState().sessionId === id) {
+      useTaskStore.getState().clear();
+    }
   },
 
   setProfileFilter: (profileId) => set({ profileFilter: profileId }),

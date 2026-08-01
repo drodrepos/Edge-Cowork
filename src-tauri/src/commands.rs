@@ -12,7 +12,7 @@ use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::secrets::model_account;
 use edge_core::storage::profiles::Profile;
-use edge_core::storage::sessions::{SessionEntry, SessionMeta};
+use edge_core::storage::sessions::{SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use serde::Serialize;
@@ -105,14 +105,28 @@ pub fn get_transcript(
 
 // ------------------------------------------------------------------- runs
 
+/// Append a user message. Async so the append never blocks the UI thread,
+/// and deliberately does NOT build a runtime — replaying the log and reading
+/// the keychain just to write one line would freeze the window on every send.
 #[tauri::command]
-pub fn send_message(
+pub async fn send_message(
     state: State<'_, AppState>,
     session_id: String,
     content: String,
 ) -> AppResult<()> {
-    let mut runtime = build_runtime(&state, &session_id, None)?;
-    runtime.send_message(&content)?;
+    let queued = !matches!(
+        state.sessions.load_meta(&session_id)?.status,
+        SessionStatus::Idle
+    );
+    state.sessions.append(
+        &session_id,
+        &SessionEntry::User {
+            id: edge_core::storage::new_id(),
+            ts: edge_core::storage::now_ms(),
+            content,
+            queued,
+        },
+    )?;
     Ok(())
 }
 
@@ -124,29 +138,107 @@ pub async fn run_turn(
     session_id: String,
     on_event: Channel<AgentEvent>,
 ) -> AppResult<String> {
+    drive(&state, &session_id, on_event, Drive::Continue).await
+}
+
+/// Answer a parked approval card and carry the run on from there.
+#[tauri::command]
+pub async fn resolve_approval(
+    state: State<'_, AppState>,
+    session_id: String,
+    approved: bool,
+    message: Option<String>,
+    remember: bool,
+    on_event: Channel<AgentEvent>,
+) -> AppResult<String> {
+    drive(
+        &state,
+        &session_id,
+        on_event,
+        Drive::Approval {
+            approved,
+            message,
+            remember,
+        },
+    )
+    .await
+}
+
+/// Answer (or skip) a parked question card and carry the run on from there.
+/// `answers` maps each question's text to the chosen label or free text;
+/// `None` means the user skipped.
+#[tauri::command]
+pub async fn answer_question(
+    state: State<'_, AppState>,
+    session_id: String,
+    answers: Option<serde_json::Value>,
+    on_event: Channel<AgentEvent>,
+) -> AppResult<String> {
+    drive(&state, &session_id, on_event, Drive::Answer { answers }).await
+}
+
+/// How to get the session moving: continue from wherever it is, or first
+/// settle the interaction it is parked on.
+enum Drive {
+    Continue,
+    Approval {
+        approved: bool,
+        message: Option<String>,
+        remember: bool,
+    },
+    Answer {
+        answers: Option<serde_json::Value>,
+    },
+}
+
+/// The one place a run is started. Owns the run claim, the event forwarder,
+/// and the mapping from engine status to the string the frontend switches on.
+async fn drive(
+    state: &State<'_, AppState>,
+    session_id: &str,
+    on_event: Channel<AgentEvent>,
+    how: Drive,
+) -> AppResult<String> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-    let mut runtime = build_runtime(&state, &session_id, Some(tx))?;
+    let mut runtime = build_runtime(state, session_id, Some(tx))?;
 
-    state.register_run(&session_id, runtime.cancel_token())?;
+    // Claim the session before doing any work; a refusal here means another
+    // run is already live and this one must not touch the log.
+    let claim = state.register_run(session_id, runtime.cancel_token())?;
 
-    // Forward engine events to the frontend as they arrive rather than
-    // batching at the end — the transcript streams.
+    // Forward engine events as they arrive rather than batching at the end —
+    // the transcript streams.
     let forwarder = tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
             let _ = on_event.send(event);
         }
     });
 
-    let outcome = runtime.run_until_blocked().await;
-    state.finish_run(&session_id);
+    let outcome = match how {
+        Drive::Continue => runtime.resume().await,
+        Drive::Approval {
+            approved,
+            message,
+            remember,
+        } => runtime.resolve_approval(approved, message, remember).await,
+        Drive::Answer { answers } => runtime.answer_question(answers).await,
+    };
+
+    state.finish_run(&claim);
     drop(runtime); // closes the sender so the forwarder can finish
     let _ = forwarder.await;
 
     let status = outcome?;
-    Ok(serde_json::to_value(status)
+    Ok(status_name(status))
+}
+
+/// Serialize a status to the same snake_case string the frontend's
+/// SessionStatus union uses.
+fn status_name(status: SessionStatus) -> String {
+    serde_json::to_value(status)
         .ok()
         .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_else(|| "idle".into()))
+        .unwrap_or_else(|| "idle".into())
 }
 
 #[tauri::command]
@@ -283,8 +375,10 @@ pub fn set_active_model(state: State<'_, AppState>, config_id: String) -> AppRes
 
 /// Store (or clear) a model's API key. The key goes straight to the
 /// keychain; only the "a key exists" flag is written to settings.
+/// Async: a keychain write can raise an OS authorization prompt, and doing
+/// that on the UI thread freezes the window behind the dialog.
 #[tauri::command]
-pub fn set_model_api_key(
+pub async fn set_model_api_key(
     state: State<'_, AppState>,
     config_id: String,
     api_key: Option<String>,

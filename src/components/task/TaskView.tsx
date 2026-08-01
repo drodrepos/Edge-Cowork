@@ -5,31 +5,52 @@ import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { EmptyState } from "@/components/ui/primitives";
+import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import "./TaskView.css";
 
 export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
-  const { sessionId, items, streaming, liveActions, status, lastRun, error } =
-    useTaskStore();
+  const {
+    sessionId,
+    items,
+    streaming,
+    liveActions,
+    status,
+    lastRun,
+    error,
+    pendingApproval,
+    pendingQuestions,
+  } = useTaskStore();
   const send = useTaskStore((s) => s.send);
   const stop = useTaskStore((s) => s.stop);
+  const respondToApproval = useTaskStore((s) => s.respondToApproval);
+  const answer = useTaskStore((s) => s.answer);
   const settings = useAppStore((s) => s.settings);
   const model = activeModel(settings);
 
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
   const running = status === "running";
+  const parked = Boolean(pendingApproval || pendingQuestions);
 
   // Follow the output while it streams.
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [items.length, streaming, liveActions.length]);
+  }, [items.length, streaming, liveActions.length, pendingApproval, pendingQuestions]);
 
   const submit = async () => {
     const content = draft.trim();
-    if (!content || running || !sessionId) return;
-    setDraft("");
-    await send(content);
+    // The same guards the Send button enforces — the Enter path used to skip
+    // the model check and send into a void.
+    if (!content || running || parked || !sessionId || !model) return;
+    // Hold the text until the send is accepted, so a failure does not eat
+    // what the user typed.
+    try {
+      await send(content);
+      setDraft("");
+    } catch {
+      // send() has already surfaced the reason; the draft stays put.
+    }
   };
 
   if (!sessionId) {
@@ -45,7 +66,11 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
       <div className="ec-task__drag" data-tauri-drag-region />
 
       <div className="ec-task__scroll" ref={scrollRef}>
-        <div className="ec-task__column">
+        <div
+          className={`ec-task__column${
+            items.length === 0 && !streaming ? " ec-task__column--empty" : ""
+          }`}
+        >
           {items.length === 0 && !streaming ? (
             <EmptyState title="What should we work on?">
               {model ? null : (
@@ -81,6 +106,22 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
           )}
 
           {liveActions.length ? <ActionList actions={liveActions} /> : null}
+
+          {pendingApproval ? (
+            <ApprovalCard
+              request={pendingApproval}
+              onRespond={(approved, options) =>
+                void respondToApproval(approved, options)
+              }
+            />
+          ) : null}
+
+          {pendingQuestions ? (
+            <QuestionCard
+              request={pendingQuestions}
+              onAnswer={(answers) => void answer(answers)}
+            />
+          ) : null}
 
           {streaming ? (
             <div className="ec-msg ec-msg--assistant">
@@ -118,12 +159,16 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
         <div className="ec-composer__column">
           <textarea
             className="ec-composer__input selectable"
-            placeholder="Describe the task…"
+            placeholder={
+              parked ? "Answer above to continue…" : "Describe the task…"
+            }
             rows={1}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              // `isComposing` matters for IME input: Enter there confirms a
+              // candidate rather than meaning "send".
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void submit();
               }
@@ -152,9 +197,9 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
               <button
                 className="ec-composer__send"
                 onClick={() => void submit()}
-                disabled={!draft.trim() || !model}
+                disabled={!draft.trim() || !model || parked}
                 aria-label="Send"
-                title="Send"
+                title={parked ? "Answer the card above first" : "Send"}
               >
                 <ArrowUp size={16} strokeWidth={2} />
               </button>
@@ -173,17 +218,32 @@ function ActionList({
 }) {
   return (
     <ul className="ec-actions">
-      {actions.map((action) => (
-        <li key={action.callId} className="ec-actions__row">
-          <span
-            className={`ec-actions__dot${action.status ? " is-done" : ""}`}
-            aria-hidden
+      {actions.map((action) => {
+        // An action that failed or was refused must not look like one that
+        // succeeded — this is the app reporting what it did to real files.
+        const failed = action.status === "error";
+        const denied = action.status === "denied";
+        const done = action.status === "ok";
+        return (
+          <li
+            key={action.callId}
+            className={`ec-actions__row${failed ? " is-failed" : ""}`}
           >
-            {action.status ? <Check size={11} strokeWidth={2.5} /> : null}
-          </span>
-          <span className="ec-actions__label">{action.summary}</span>
-        </li>
-      ))}
+            <span
+              className={`ec-actions__dot${done ? " is-done" : ""}${
+                failed ? " is-failed" : ""
+              }`}
+              aria-hidden
+            >
+              {done ? <Check size={11} strokeWidth={2.5} /> : null}
+              {failed || denied ? <X size={11} strokeWidth={2.5} /> : null}
+            </span>
+            <span className="ec-actions__label">{action.summary}</span>
+            {failed ? <span className="ec-actions__note">failed</span> : null}
+            {denied ? <span className="ec-actions__note">not allowed</span> : null}
+          </li>
+        );
+      })}
     </ul>
   );
 }

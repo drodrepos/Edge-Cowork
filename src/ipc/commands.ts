@@ -55,6 +55,41 @@ export function runTurn(
   return invoke<string>("run_turn", { sessionId, onEvent: channel });
 }
 
+/** Answer a parked approval and continue the run. */
+export function resolveApproval(
+  sessionId: string,
+  decision: { approved: boolean; message?: string; remember?: boolean },
+  onEvent: (event: AgentEvent) => void,
+): Promise<string> {
+  const channel = new Channel<AgentEvent>();
+  channel.onmessage = onEvent;
+  return invoke<string>("resolve_approval", {
+    sessionId,
+    approved: decision.approved,
+    message: decision.message ?? null,
+    remember: decision.remember ?? false,
+    onEvent: channel,
+  });
+}
+
+/**
+ * Answer a parked question set and continue the run. Pass null to skip,
+ * which tells the model to proceed with sensible defaults.
+ */
+export function answerQuestion(
+  sessionId: string,
+  answers: Record<string, string> | null,
+  onEvent: (event: AgentEvent) => void,
+): Promise<string> {
+  const channel = new Channel<AgentEvent>();
+  channel.onmessage = onEvent;
+  return invoke<string>("answer_question", {
+    sessionId,
+    answers,
+    onEvent: channel,
+  });
+}
+
 export const stopTask = (sessionId: string) =>
   invoke<boolean>("stop_task", { sessionId });
 

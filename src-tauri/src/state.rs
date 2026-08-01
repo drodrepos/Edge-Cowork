@@ -6,6 +6,7 @@
 //! source of truth and re-reading it is what makes restart-resume correct.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use edge_core::secrets::{KeychainStore, SecretStore};
@@ -36,14 +37,27 @@ impl serde::Serialize for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Identifies one run so a finishing run can only release its own claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunId(u64);
+
+/// Proof that this run owns its session's slot in the run table.
+pub struct RunGuard {
+    session_id: String,
+    id: RunId,
+}
+
 pub struct AppState {
     pub root: DataRoot,
     pub sessions: SessionStore,
     pub secrets: Arc<dyn SecretStore>,
     settings: Mutex<AppSettings>,
     profiles: Mutex<Vec<Profile>>,
-    /// Cancellation handles for runs currently in flight, by session id.
-    running: Mutex<HashMap<String, CancellationToken>>,
+    /// Runs currently in flight, by session id, tagged so a late finisher
+    /// cannot evict a newer run's handle.
+    running: Mutex<HashMap<String, (RunId, CancellationToken)>>,
 }
 
 impl AppState {
@@ -81,8 +95,9 @@ impl AppState {
             .appearance)
     }
 
-    /// Mutate settings and persist in one step, so memory and disk cannot
-    /// drift apart.
+    /// Mutate settings and persist in one step. The change is applied to a
+    /// copy and only committed to the cache once the write succeeds, so a
+    /// failed save leaves memory and disk agreeing rather than diverging.
     pub fn update_settings<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut AppSettings) -> T,
@@ -91,8 +106,10 @@ impl AppState {
             .settings
             .lock()
             .map_err(|_| AppError::Message("settings lock poisoned".into()))?;
-        let out = f(&mut guard);
-        settings::save(&self.root, &guard)?;
+        let mut candidate = guard.clone();
+        let out = f(&mut candidate);
+        settings::save(&self.root, &candidate)?;
+        *guard = candidate;
         Ok(out)
     }
 
@@ -104,6 +121,7 @@ impl AppState {
             .clone())
     }
 
+    /// Same commit-after-write discipline as [`AppState::update_settings`].
     pub fn update_profiles<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut Vec<Profile>) -> T,
@@ -112,8 +130,10 @@ impl AppState {
             .profiles
             .lock()
             .map_err(|_| AppError::Message("profiles lock poisoned".into()))?;
-        let out = f(&mut guard);
-        profiles::save(&self.root, &guard)?;
+        let mut candidate = guard.clone();
+        let out = f(&mut candidate);
+        profiles::save(&self.root, &candidate)?;
+        *guard = candidate;
         Ok(out)
     }
 
@@ -128,17 +148,34 @@ impl AppState {
             .unwrap_or_default())
     }
 
-    pub fn register_run(&self, session_id: &str, token: CancellationToken) -> AppResult<()> {
-        self.running
+    /// Claim the right to run this session. Refuses when a run is already in
+    /// flight: two runtimes on one session would interleave writes into the
+    /// same log, and the second registration would orphan the first one's
+    /// stop handle, leaving Stop dead.
+    pub fn register_run(&self, session_id: &str, token: CancellationToken) -> AppResult<RunGuard> {
+        let mut guard = self
+            .running
             .lock()
-            .map_err(|_| AppError::Message("run table lock poisoned".into()))?
-            .insert(session_id.to_string(), token);
-        Ok(())
+            .map_err(|_| AppError::Message("run table lock poisoned".into()))?;
+        if guard.contains_key(session_id) {
+            return Err(AppError::Message(
+                "This task is already working. Wait for it to finish, or stop it first.".into(),
+            ));
+        }
+        let id = RunId(NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed));
+        guard.insert(session_id.to_string(), (id, token));
+        Ok(RunGuard {
+            session_id: session_id.to_string(),
+            id,
+        })
     }
 
-    pub fn finish_run(&self, session_id: &str) {
-        if let Ok(mut guard) = self.running.lock() {
-            guard.remove(session_id);
+    /// Release a run's claim, but only if it still owns the slot.
+    pub fn finish_run(&self, guard: &RunGuard) {
+        if let Ok(mut table) = self.running.lock()
+            && table.get(&guard.session_id).map(|(id, _)| *id) == Some(guard.id)
+        {
+            table.remove(&guard.session_id);
         }
     }
 
@@ -148,7 +185,7 @@ impl AppState {
             return false;
         };
         match guard.get(session_id) {
-            Some(token) => {
+            Some((_, token)) => {
                 token.cancel();
                 true
             }

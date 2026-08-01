@@ -41,6 +41,18 @@ jobs:
       - name: Test
         run: cargo test -p edge-core -p edge-mockoai
 
+      # keyring falls back to an in-memory mock when no platform backend
+      # feature is enabled — silently, and the app then loses every API key
+      # it claims to have saved. Fail the build instead.
+      - name: Guard against the mock keychain backend
+        run: |
+          if ! cargo tree -p keyring | grep -q security-framework; then
+            echo "::error::keyring is not built against the macOS Keychain."
+            echo "Add features = [\"apple-native\"] to the keyring dependency."
+            exit 1
+          fi
+          echo "keyring resolves the Apple backend."
+
   frontend:
     name: Frontend
     runs-on: macos-14
@@ -49,11 +61,13 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version-file: .mise.toml
+          # Keep in sync with .mise.toml; setup-node cannot read that format.
+          node-version: "24.18.0"
           cache: npm
 
       - run: npm ci
       - run: npm run typecheck
+      - run: npm test
       - run: npm run build
 
   app:
@@ -66,7 +80,8 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version-file: .mise.toml
+          # Keep in sync with .mise.toml; setup-node cannot read that format.
+          node-version: "24.18.0"
           cache: npm
 
       - uses: Swatinem/rust-cache@v2

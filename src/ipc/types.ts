@@ -140,6 +140,34 @@ export interface PlanStep {
   status: "pending" | "active" | "done";
 }
 
+export interface AskOption {
+  label: string;
+  description: string;
+}
+
+export interface AskQuestion {
+  question: string;
+  header: string;
+  options: AskOption[];
+  multi_select?: boolean;
+}
+
+export interface AskUserRequest {
+  questions: AskQuestion[];
+}
+
+/** A gated tool call waiting on the user's decision. */
+export interface PendingApproval {
+  requestId: string;
+  callId: string;
+  tool: string;
+  tier: RiskTier;
+  summary: string;
+  args: unknown;
+  destructive: boolean;
+  canRemember: boolean;
+}
+
 /** Streamed from the engine while a turn runs. */
 export type AgentEvent =
   | { type: "turnStarted"; turnId: string }
@@ -162,7 +190,7 @@ export type AgentEvent =
       destructive: boolean;
       canRemember: boolean;
     }
-  | { type: "askUser"; callId: string; questions: unknown }
+  | { type: "askUser"; callId: string; questions: AskUserRequest }
   | { type: "progress"; steps: PlanStep[]; note?: string }
   | { type: "taskState"; state: SessionStatus }
   | { type: "turnFinished"; durationMs: number; actionCount: number }

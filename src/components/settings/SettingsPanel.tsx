@@ -220,8 +220,16 @@ function ModelEditor({
   const [draft, setDraft] = useState(config);
   const [apiKey, setApiKey] = useState("");
   const [touched, setTouched] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
 
-  const valid = draft.label.trim() && draft.base_url.trim() && draft.model.trim();
+  // context_window crosses to Rust as a u32: a fractional or negative value
+  // fails deserialization rather than saving, so block it here where the
+  // user can see why.
+  const contextValid =
+    Number.isInteger(draft.context_window) && draft.context_window >= 1024;
+  const valid =
+    draft.label.trim() && draft.base_url.trim() && draft.model.trim() && contextValid;
 
   return (
     <div className="ec-editor">
@@ -280,16 +288,23 @@ function ModelEditor({
 
       <Field
         label="Context window"
-        hint="How much conversation and file content the model can consider at once. Larger remembers more but uses more memory. Match what your model actually supports."
+        hint={
+          contextValid
+            ? "How much conversation and file content the model can consider at once. Larger remembers more but uses more memory. Match what your model actually supports."
+            : "Enter a whole number of at least 1024."
+        }
       >
         <input
           className="ec-input"
           type="number"
-          min={2048}
+          min={1024}
           step={1024}
           value={draft.context_window}
           onChange={(e) =>
-            setDraft({ ...draft, context_window: Number(e.target.value) || 0 })
+            setDraft({
+              ...draft,
+              context_window: Math.floor(Number(e.target.value)) || 0,
+            })
           }
         />
       </Field>
@@ -310,16 +325,28 @@ function ModelEditor({
         />
       </Field>
 
+      {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
+
       <div className="ec-editor__actions">
         <Button onClick={onCancel}>Cancel</Button>
         <Button
           variant="filled"
-          disabled={!valid}
-          onClick={() =>
-            void onSave(draft, touched ? apiKey || null : undefined)
-          }
+          disabled={!valid || saving}
+          onClick={async () => {
+            setSaveError(null);
+            setSaving(true);
+            try {
+              await onSave(draft, touched ? apiKey || null : undefined);
+            } catch (e) {
+              // Swallowing this used to leave the dialog looking frozen —
+              // no save, no explanation.
+              setSaveError(String(e));
+            } finally {
+              setSaving(false);
+            }
+          }}
         >
-          Save
+          {saving ? "Saving…" : "Save"}
         </Button>
       </div>
     </div>

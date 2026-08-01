@@ -37,6 +37,8 @@ pub fn run() {
             commands::get_transcript,
             commands::send_message,
             commands::run_turn,
+            commands::resolve_approval,
+            commands::answer_question,
             commands::stop_task,
             commands::list_profiles,
             commands::save_profile,

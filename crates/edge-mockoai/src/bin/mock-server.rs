@@ -27,6 +27,12 @@ async fn main() {
         .unwrap_or(8765);
 
     let script = vec![
+        // A write-tier call, so the run parks on an approval card.
+        MockTurn::tool_call(
+            "call_write_1",
+            "write_file",
+            &serde_json::json!({"path": "/tmp/edge-mock-demo/notes.md", "content": "hello"}),
+        ),
         MockTurn::text("Hello — I'm the mock model. Everything here is scripted."),
         // ~15s of streaming: a real window to press Stop in.
         very_slow_text(

@@ -1,0 +1,222 @@
+/**
+ * The two things the agent can stop and wait for.
+ *
+ * They are deliberately different objects: an approval is an authorisation
+ * decision about an action the model wants to take, a question is the model
+ * gathering requirements. Same pause mechanism, different meaning, so they
+ * do not look alike.
+ */
+
+import { useState } from "react";
+import { AlertTriangle, ShieldQuestion, Trash2 } from "lucide-react";
+import type { AskUserRequest, PendingApproval } from "@/ipc/types";
+import "./InteractionCards.css";
+
+export function ApprovalCard({
+  request,
+  onRespond,
+}: {
+  request: PendingApproval;
+  onRespond: (
+    approved: boolean,
+    options?: { message?: string; remember?: boolean },
+  ) => void;
+}) {
+  const [denying, setDenying] = useState(false);
+  const [note, setNote] = useState("");
+
+  return (
+    <section
+      className={`ec-card ec-card--approval${request.destructive ? " is-destructive" : ""}`}
+      aria-label="Permission needed"
+    >
+      <header className="ec-card__head">
+        {request.destructive ? (
+          <Trash2 size={15} strokeWidth={1.75} />
+        ) : (
+          <ShieldQuestion size={15} strokeWidth={1.75} />
+        )}
+        <span className="ec-card__title">{request.summary}</span>
+      </header>
+
+      {request.destructive ? (
+        <p className="ec-card__warn">
+          <AlertTriangle size={13} strokeWidth={1.75} />
+          Items go to the Trash and can be restored.
+        </p>
+      ) : null}
+
+      <ArgsPreview args={request.args} />
+
+      {denying ? (
+        <div className="ec-card__deny">
+          <input
+            className="ec-input"
+            autoFocus
+            placeholder="What should it do instead? (optional)"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") onRespond(false, { message: note || undefined });
+              if (e.key === "Escape") setDenying(false);
+            }}
+          />
+          <div className="ec-card__actions">
+            <button className="ec-btn ec-btn--ghost" onClick={() => setDenying(false)}>
+              Back
+            </button>
+            <button
+              className="ec-btn ec-btn--outline"
+              onClick={() => onRespond(false, { message: note || undefined })}
+            >
+              Send response
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="ec-card__actions">
+          <button className="ec-btn ec-btn--ghost" onClick={() => setDenying(true)}>
+            Don't allow
+          </button>
+          {/* Deletions and shell commands are never rememberable. */}
+          {request.canRemember ? (
+            <button
+              className="ec-btn ec-btn--outline"
+              onClick={() => onRespond(true, { remember: true })}
+            >
+              Always allow
+            </button>
+          ) : null}
+          <button
+            className="ec-btn ec-btn--filled"
+            // Destructive actions do not get a default-focused Allow.
+            autoFocus={!request.destructive}
+            onClick={() => onRespond(true)}
+          >
+            Allow
+          </button>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function QuestionCard({
+  request,
+  onAnswer,
+}: {
+  request: AskUserRequest;
+  onAnswer: (answers: Record<string, string> | null) => void;
+}) {
+  const [chosen, setChosen] = useState<Record<string, string>>({});
+  const [writing, setWriting] = useState<string | null>(null);
+  const [freeText, setFreeText] = useState("");
+
+  const answered = request.questions.every((q) => chosen[q.question]);
+
+  return (
+    <section className="ec-card ec-card--question" aria-label="Question">
+      {request.questions.map((question) => (
+        <div key={question.question} className="ec-q">
+          <span className="ec-q__header">{question.header}</span>
+          <p className="ec-q__text">{question.question}</p>
+
+          <div className="ec-q__options">
+            {question.options.map((option, index) => (
+              <button
+                key={option.label}
+                className={`ec-q__option${
+                  chosen[question.question] === option.label ? " is-chosen" : ""
+                }`}
+                onClick={() => {
+                  setChosen({ ...chosen, [question.question]: option.label });
+                  setWriting(null);
+                }}
+              >
+                <span className="ec-q__num">{index + 1}</span>
+                <span className="ec-q__body">
+                  <span className="ec-q__label">{option.label}</span>
+                  <span className="ec-q__desc">{option.description}</span>
+                </span>
+              </button>
+            ))}
+
+            {/* The escape hatch: the model's options are rarely exhaustive. */}
+            {writing === question.question ? (
+              <input
+                className="ec-input"
+                autoFocus
+                placeholder="Answer in your own words…"
+                value={freeText}
+                onChange={(e) => setFreeText(e.target.value)}
+                onBlur={() => {
+                  if (freeText.trim()) {
+                    setChosen({ ...chosen, [question.question]: freeText.trim() });
+                  }
+                  setWriting(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.currentTarget.blur();
+                  if (e.key === "Escape") setWriting(null);
+                }}
+              />
+            ) : (
+              <button
+                className="ec-q__option ec-q__option--other"
+                onClick={() => {
+                  setFreeText(chosen[question.question] ?? "");
+                  setWriting(question.question);
+                }}
+              >
+                Something else…
+              </button>
+            )}
+          </div>
+        </div>
+      ))}
+
+      <div className="ec-card__actions">
+        <button className="ec-btn ec-btn--ghost" onClick={() => onAnswer(null)}>
+          Skip
+        </button>
+        <button
+          className="ec-btn ec-btn--filled"
+          disabled={!answered}
+          onClick={() => onAnswer(chosen)}
+        >
+          Continue
+        </button>
+      </div>
+    </section>
+  );
+}
+
+/** Show what the action will actually touch, when we can say usefully. */
+function ArgsPreview({ args }: { args: unknown }) {
+  if (!args || typeof args !== "object") return null;
+  const record = args as Record<string, unknown>;
+
+  const command = typeof record.command === "string" ? record.command : null;
+  if (command) {
+    return <pre className="ec-card__code selectable">{command}</pre>;
+  }
+
+  const paths = [record.path, record.source, record.destination]
+    .filter((v): v is string => typeof v === "string")
+    .concat(
+      Array.isArray(record.paths)
+        ? (record.paths.filter((p) => typeof p === "string") as string[])
+        : [],
+    );
+  if (!paths.length) return null;
+
+  return (
+    <ul className="ec-card__paths">
+      {paths.map((path) => (
+        <li key={path} className="mono selectable">
+          {path}
+        </li>
+      ))}
+    </ul>
+  );
+}

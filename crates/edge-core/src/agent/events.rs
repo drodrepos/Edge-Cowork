@@ -8,8 +8,16 @@ use crate::permission::RiskTier;
 use crate::storage::sessions::{SessionStatus, ToolResultStatus};
 use crate::tools::interaction::{AskUserArgs, PlanStep};
 
+/// Both rename attributes matter: `rename_all` renames the variants,
+/// `rename_all_fields` renames the payload fields. With only the first, the
+/// tag is camelCase while the fields stay snake_case, and every multi-word
+/// field silently reads as undefined in the frontend.
 #[derive(Debug, Clone, Serialize, PartialEq)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum AgentEvent {
     TurnStarted {
         turn_id: String,
@@ -60,3 +68,113 @@ pub enum AgentEvent {
 }
 
 pub type EventSink = tokio::sync::mpsc::UnboundedSender<AgentEvent>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::interaction::StepStatus;
+
+    /// The frontend reads these fields by name, so the wire shape is a
+    /// contract rather than an implementation detail. Renaming variants
+    /// without renaming their fields once left every multi-word field
+    /// undefined in the UI; these assertions make that impossible to repeat.
+    #[test]
+    fn every_variant_serializes_camel_case() {
+        let cases: Vec<(AgentEvent, &str)> = vec![
+            (
+                AgentEvent::TurnStarted {
+                    turn_id: "t1".into(),
+                },
+                r#"{"type":"turnStarted","turnId":"t1"}"#,
+            ),
+            (
+                AgentEvent::TextDelta { delta: "hi".into() },
+                r#"{"type":"textDelta","delta":"hi"}"#,
+            ),
+            (
+                AgentEvent::ToolStarted {
+                    call_id: "c1".into(),
+                    tool: "read_file".into(),
+                    summary: "Read a.txt".into(),
+                },
+                r#"{"type":"toolStarted","callId":"c1","tool":"read_file","summary":"Read a.txt"}"#,
+            ),
+            (
+                AgentEvent::ToolFinished {
+                    call_id: "c1".into(),
+                    status: ToolResultStatus::Ok,
+                    summary: "Read a.txt".into(),
+                },
+                r#"{"type":"toolFinished","callId":"c1","status":"ok","summary":"Read a.txt"}"#,
+            ),
+            (
+                AgentEvent::TaskState {
+                    state: SessionStatus::AwaitingApproval,
+                },
+                r#"{"type":"taskState","state":"awaiting_approval"}"#,
+            ),
+            (
+                AgentEvent::TurnFinished {
+                    duration_ms: 1234,
+                    action_count: 2,
+                },
+                r#"{"type":"turnFinished","durationMs":1234,"actionCount":2}"#,
+            ),
+            (
+                AgentEvent::Error {
+                    message: "nope".into(),
+                    recoverable: true,
+                },
+                r#"{"type":"error","message":"nope","recoverable":true}"#,
+            ),
+        ];
+        for (event, expected) in cases {
+            assert_eq!(serde_json::to_string(&event).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn permission_request_uses_camel_case_fields() {
+        let json = serde_json::to_string(&AgentEvent::PermissionRequest {
+            request_id: "r1".into(),
+            call_id: "c1".into(),
+            tool: "write_file".into(),
+            tier: RiskTier::Write,
+            summary: "Write a.txt".into(),
+            args: serde_json::json!({"path": "/g/a.txt"}),
+            destructive: false,
+            can_remember: true,
+        })
+        .unwrap();
+        for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {
+            assert!(
+                json.contains(&format!("\"{key}\"")),
+                "missing {key} in {json}"
+            );
+        }
+        assert!(!json.contains("request_id"), "snake_case leaked: {json}");
+    }
+
+    #[test]
+    fn ask_user_and_progress_serialize_for_their_widgets() {
+        let ask = serde_json::to_string(&AgentEvent::AskUser {
+            call_id: "q1".into(),
+            questions: AskUserArgs { questions: vec![] },
+        })
+        .unwrap();
+        assert!(ask.contains("\"callId\":\"q1\""), "got {ask}");
+
+        let progress = serde_json::to_string(&AgentEvent::Progress {
+            steps: vec![PlanStep {
+                title: "Read the folder".into(),
+                status: StepStatus::Active,
+            }],
+            note: Some("scanning".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            progress,
+            r#"{"type":"progress","steps":[{"title":"Read the folder","status":"active"}],"note":"scanning"}"#
+        );
+    }
+}
