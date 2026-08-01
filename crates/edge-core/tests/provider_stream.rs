@@ -12,7 +12,7 @@ fn request() -> ChatRequest {
     ChatRequest {
         model: "mock-model".into(),
         messages: vec![
-            ChatMessage::system("You are Edge."),
+            ChatMessage::system("You are the assistant in Edge Cowork."),
             ChatMessage::user("do the thing"),
         ],
         tools: vec![ToolDef {
