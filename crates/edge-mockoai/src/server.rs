@@ -102,6 +102,15 @@ pub struct MockServer {
 impl MockServer {
     /// Start on an ephemeral localhost port with the given script.
     pub async fn start(turns: Vec<MockTurn>) -> Self {
+        Self::bind(0, turns).await
+    }
+
+    /// Start on a fixed port — for driving a real app build against it.
+    pub async fn start_on(port: u16, turns: Vec<MockTurn>) -> Self {
+        Self::bind(port, turns).await
+    }
+
+    async fn bind(port: u16, turns: Vec<MockTurn>) -> Self {
         let state = Arc::new(ServerState {
             turns,
             counter: AtomicUsize::new(0),
@@ -114,7 +123,7 @@ impl MockServer {
             .route("/v1/models", get(models))
             .with_state(state.clone());
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
             .await
             .expect("bind mock server");
         let addr = listener.local_addr().expect("mock server addr");
