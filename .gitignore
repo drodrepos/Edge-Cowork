@@ -1,0 +1,208 @@
+# Icons/ is intentionally NOT ignored — it is committed.
+
+# ---------------------------------------------------------------------------
+# Secrets, environment files, signing material
+# ---------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.env.local
+secrets.*
+!secrets.example.*
+
+# Keys and certificates
+*.pem
+*.key
+*.p8
+*.p12
+*.pfx
+*.cer
+*.der
+*.crt
+*.keystore
+*.jks
+*.certSigningRequest
+
+# Apple code signing / provisioning
+*.mobileprovision
+*.provisionprofile
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# ---------------------------------------------------------------------------
+# OS junk
+# ---------------------------------------------------------------------------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+.AppleDouble
+.LSOverride
+Icon[\r]
+ehthumbs.db
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ---------------------------------------------------------------------------
+# Editors / tooling
+# ---------------------------------------------------------------------------
+.vscode/
+!.vscode/extensions.json
+.idea/
+.fleet/
+.zed/
+.history/
+*.swp
+*.swo
+*~
+.netrwhist
+tags
+.direnv/
+
+# ---------------------------------------------------------------------------
+# Python
+# ---------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+.python-version.local
+
+# Test / type / lint caches
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+.ruff_cache/
+.tox/
+.nox/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+*.cover
+nosetests.xml
+
+# Notebooks
+.ipynb_checkpoints/
+
+# ---------------------------------------------------------------------------
+# Node / JavaScript / TypeScript
+# ---------------------------------------------------------------------------
+node_modules/
+jspm_packages/
+.npm
+.yarn/cache
+.yarn/unplugged
+.yarn/build-state.yml
+.yarn/install-state.gz
+.pnp.*
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+.eslintcache
+.stylelintcache
+*.tsbuildinfo
+
+# Framework build output
+.next/
+.nuxt/
+.svelte-kit/
+.astro/
+.vercel/
+.netlify/
+.turbo/
+.parcel-cache/
+.cache/
+out/
+coverage/
+
+# ---------------------------------------------------------------------------
+# Rust / Tauri
+# ---------------------------------------------------------------------------
+target/
+**/*.rs.bk
+*.pdb
+
+# Tauri generated bundles / schemas
+src-tauri/target/
+src-tauri/gen/
+src-tauri/WixTools/
+
+# Cargo.lock is intentionally NOT ignored — committed for reproducible builds.
+
+# ---------------------------------------------------------------------------
+# Swift / SwiftPM
+# ---------------------------------------------------------------------------
+.build/
+.swiftpm/
+Packages/
+*.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+
+# Package.resolved is intentionally NOT ignored — committed to pin dependencies.
+
+# ---------------------------------------------------------------------------
+# Xcode (in case Xcode tooling is used indirectly)
+# ---------------------------------------------------------------------------
+DerivedData/
+build/Release/
+build/Debug/
+*.xcuserstate
+*.xcuserdatad/
+xcuserdata/
+*.moved-aside
+*.hmap
+*.xccheckout
+*.xcscmblueprint
+*.perspectivev3
+!default.perspectivev3
+
+# .xcodeproj / .xcworkspace are committed; only per-user state inside is ignored.
+*.xcodeproj/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# CocoaPods / Carthage (only if they ever get used)
+Pods/
+Carthage/Build/
+
+# ---------------------------------------------------------------------------
+# Misc build / log artifacts
+# ---------------------------------------------------------------------------
+*.log
+logs/
+tmp/
+.tmp/
