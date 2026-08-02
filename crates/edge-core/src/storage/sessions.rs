@@ -379,13 +379,17 @@ impl SessionStore {
     }
 
     /// Give an unnamed session a title derived from its first message. Does
-    /// nothing once the user has named it themselves.
+    /// nothing once the session has a title — whether the user chose it or
+    /// an earlier message supplied it. The flag is cleared here as well as
+    /// in `rename`, or every follow-up message would rename the task and a
+    /// long conversation would end up called "yes".
     pub fn auto_title(&self, id: &str, title: &str) -> Result<(), StorageError> {
         let mut meta = self.load_meta(id)?;
         if !meta.auto_titled || title.is_empty() {
             return Ok(());
         }
         meta.title = title.to_string();
+        meta.auto_titled = false;
         self.save_meta(&meta)
     }
 
@@ -743,6 +747,32 @@ mod tests {
         let after = store.load_meta(&meta.id).unwrap();
         assert_eq!(after.title, DEFAULT_TITLE);
         assert!(!after.auto_titled);
+    }
+
+    /// Auto-titling names a task from its *first* message. The flag was
+    /// never cleared, so every follow-up renamed it: a few turns in, the
+    /// sidebar was a column of "yes" and "ok".
+    #[test]
+    fn auto_title_only_fires_once() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(DataRoot::at(tmp.path().into()));
+        let meta = store
+            .create(DEFAULT_TITLE, "p1", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+
+        store
+            .auto_title(&meta.id, "Sort my downloads folder")
+            .unwrap();
+        store
+            .auto_title(&meta.id, "thanks, now do the desktop too")
+            .unwrap();
+        store.auto_title(&meta.id, "yes").unwrap();
+
+        assert_eq!(
+            store.load_meta(&meta.id).unwrap().title,
+            "Sort my downloads folder",
+            "only the first message names the task"
+        );
     }
 
     #[test]

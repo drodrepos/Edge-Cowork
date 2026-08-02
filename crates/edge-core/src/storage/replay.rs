@@ -61,7 +61,9 @@ pub struct ReplayState {
 /// later same-id call stand in for the one the user actually saw.
 struct Request {
     id: String,
-    call_id: String,
+    /// Position of the call in its turn — the only stable identity, since
+    /// ids repeat. `None` when the log names a call the turn never announced.
+    call_index: Option<usize>,
     summary: String,
     risk: RiskTier,
     call: Option<ToolCall>,
@@ -91,24 +93,27 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
 
     // State for the assistant turn being walked; reset at each assistant
     // entry so nothing leaks between turns.
+    //
+    // Identity within a turn is the call's *position*, never its id. A model
+    // may announce the same id twice in one turn, and every id-keyed set here
+    // previously collapsed those two calls into one: a single result marked
+    // both answered, the second was never re-dispatched, and a queued message
+    // was flushed into the middle of an unfinished tool sequence.
     let mut turn_calls: Vec<ToolCall> = Vec::new();
-    let mut turn_resulted: HashSet<String> = HashSet::new();
-    // Indices in `turn_calls` already claimed by an approval request, so
-    // two calls sharing an id in one turn map to distinct requests.
-    let mut consumed: HashSet<usize> = HashSet::new();
+    // Indices whose result has landed.
+    let mut resolved: HashSet<usize> = HashSet::new();
+    // Indices already claimed by an approval request.
+    let mut claimed: HashSet<usize> = HashSet::new();
 
-    // Calls announced by the current assistant message that have not yet
-    // produced a result. While any are outstanding, the wire protocol
-    // requires tool messages to follow the assistant message directly, so
-    // user messages that arrive in that window (typed while an approval card
-    // was up) are held back and flushed once the results have landed.
-    let mut outstanding: HashSet<String> = HashSet::new();
+    // A user message typed while calls are still outstanding is held back:
+    // the wire protocol requires every announced tool_call to be answered
+    // before another user turn appears.
     let mut deferred_users: Vec<String> = Vec::new();
 
     for entry in entries {
         match entry {
             SessionEntry::User { content, .. } => {
-                if outstanding.is_empty() {
+                if resolved.len() == turn_calls.len() {
                     messages.push(ChatMessage::user(content.clone()));
                 } else {
                     deferred_users.push(content.clone());
@@ -128,15 +133,10 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 messages.push(ChatMessage::assistant(content.clone(), tool_calls.clone()));
 
                 // Reset every per-turn derivation together.
-                outstanding.clear();
-                turn_resulted.clear();
-                consumed.clear();
+                resolved.clear();
+                claimed.clear();
                 turn_requests_from = requests.len();
                 turn_calls = tool_calls.clone();
-                for c in tool_calls {
-                    // Outstanding until a result follows *this* turn.
-                    outstanding.insert(c.id.clone());
-                }
                 has_user_tail = false;
             }
             SessionEntry::Tool {
@@ -152,9 +152,14 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     ToolResultStatus::Denied | ToolResultStatus::Error => result.to_string(),
                 };
                 messages.push(ChatMessage::tool_result(call_id.clone(), content));
-                turn_resulted.insert(call_id.clone());
-                outstanding.remove(call_id);
-                if outstanding.is_empty() {
+                // One result answers one call: the earliest still-unanswered
+                // call carrying this id.
+                if let Some(i) = (0..turn_calls.len())
+                    .find(|i| turn_calls[*i].id == *call_id && !resolved.contains(i))
+                {
+                    resolved.insert(i);
+                }
+                if resolved.len() == turn_calls.len() {
                     for c in deferred_users.drain(..) {
                         messages.push(ChatMessage::user(c));
                     }
@@ -163,32 +168,36 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
             SessionEntry::ApprovalRequest {
                 id,
                 call_id,
+                tool,
                 summary,
                 risk,
-                ..
             } => {
-                // Answered only by a result that comes *after* this request
-                // — even within a turn, should a model announce one id twice.
-                turn_resulted.remove(call_id);
-                // Snapshot the call this request is about. Calls are gated in
-                // announcement order, so the one being asked about is the
-                // first with this id that has not been consumed yet; taking
-                // any match would describe one call on the card and execute
-                // another.
-                let call = turn_calls
-                    .iter()
-                    .enumerate()
-                    .find(|(i, c)| &c.id == call_id && !consumed.contains(i))
-                    .map(|(i, c)| {
-                        consumed.insert(i);
-                        c.clone()
+                // Which announced call this card is about. Only some calls
+                // are gated, so "first one with this id" is wrong whenever an
+                // earlier same-id call ran unattended — the card would then
+                // describe one action and approving it would execute another.
+                // The log records the gated tool's name; match on it, and
+                // skip calls already answered or claimed by another request.
+                let free = |i: &usize| !resolved.contains(i) && !claimed.contains(i);
+                let index = (0..turn_calls.len())
+                    .find(|i| {
+                        turn_calls[*i].id == *call_id && turn_calls[*i].name == *tool && free(i)
+                    })
+                    // A log written before the tool name was recorded, or a
+                    // mismatch: fall back to position alone rather than
+                    // stranding the approval.
+                    .or_else(|| {
+                        (0..turn_calls.len()).find(|i| turn_calls[*i].id == *call_id && free(i))
                     });
+                if let Some(i) = index {
+                    claimed.insert(i);
+                }
                 requests.push(Request {
                     id: id.clone(),
-                    call_id: call_id.clone(),
+                    call_index: index,
                     summary: summary.clone(),
                     risk: *risk,
-                    call,
+                    call: index.map(|i| turn_calls[i].clone()),
                 });
             }
             SessionEntry::ApprovalDecision {
@@ -210,43 +219,46 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         }
     }
 
-    // Pending approval: the last request *of this turn* whose call has not
-    // produced a result since the request was made.
-    let pending_approval = requests[turn_requests_from..]
+    // Pending approval: the last request of this turn whose call still has
+    // no result.
+    let awaiting = requests[turn_requests_from..]
         .iter()
         .rev()
-        .find(|r| !turn_resulted.contains(&r.call_id))
-        .and_then(|r| {
-            r.call.clone().map(|call| {
-                PendingInteraction::Approval(PendingApproval {
-                    request_id: r.id.clone(),
-                    call,
-                    summary: r.summary.clone(),
-                    risk: r.risk,
-                    decided: decisions.get(&r.id).cloned(),
-                })
+        .find(|r| r.call_index.is_some_and(|i| !resolved.contains(&i)));
+    let pending_index = awaiting.and_then(|r| r.call_index);
+    let pending_approval = awaiting.and_then(|r| {
+        r.call.clone().map(|call| {
+            PendingInteraction::Approval(PendingApproval {
+                request_id: r.id.clone(),
+                call,
+                summary: r.summary.clone(),
+                risk: r.risk,
+                decided: decisions.get(&r.id).cloned(),
             })
-        });
+        })
+    });
 
     // Pending question: an ask_user call on this turn with no answer yet.
-    let pending_question = turn_calls
-        .iter()
-        .find(|c| c.name == ASK_USER_TOOL && !turn_resulted.contains(&c.id))
-        .map(|c| PendingInteraction::Question { call: c.clone() });
+    let question_index = (0..turn_calls.len())
+        .find(|i| turn_calls[*i].name == ASK_USER_TOOL && !resolved.contains(i));
+    let pending_question = question_index
+        .map(|i| PendingInteraction::Question {
+            call: turn_calls[i].clone(),
+        })
+        .filter(|_| pending_approval.is_none());
 
+    let blocked_index = if pending_approval.is_some() {
+        pending_index
+    } else {
+        question_index
+    };
     let pending = pending_approval.or(pending_question);
 
     // Remaining calls to process after the pending interaction (or after a
     // crash mid-dispatch), in original order.
-    let pending_call_id = match &pending {
-        Some(PendingInteraction::Approval(a)) => Some(a.call.id.as_str()),
-        Some(PendingInteraction::Question { call }) => Some(call.id.as_str()),
-        None => None,
-    };
-    let unresolved_calls = turn_calls
-        .iter()
-        .filter(|c| !turn_resulted.contains(&c.id) && Some(c.id.as_str()) != pending_call_id)
-        .cloned()
+    let unresolved_calls = (0..turn_calls.len())
+        .filter(|i| !resolved.contains(i) && Some(*i) != blocked_index)
+        .map(|i| turn_calls[i].clone())
         .collect();
 
     // Approvals the user chose to remember, so the gate survives a restart.
@@ -331,11 +343,17 @@ mod tests {
     }
 
     fn request(id: &str, call_id: &str) -> SessionEntry {
+        request_for(id, call_id, "write_file")
+    }
+
+    /// The log records which tool a request gated; scenarios with two calls
+    /// sharing an id need to say which one the card was about.
+    fn request_for(id: &str, call_id: &str, tool: &str) -> SessionEntry {
         SessionEntry::ApprovalRequest {
             id: id.into(),
             call_id: call_id.into(),
-            tool: "write_file".into(),
-            summary: "Write a.txt".into(),
+            tool: tool.into(),
+            summary: format!("Run {tool}"),
             risk: RiskTier::Write,
         }
     }
@@ -511,6 +529,89 @@ mod tests {
         );
     }
 
+    /// Only *some* calls are gated, so pairing a request with the first
+    /// unclaimed same-id call picks the wrong one whenever an earlier call
+    /// with that id ran unattended: the card then describes the gated action
+    /// while approving it executes the ungated one.
+    #[test]
+    fn a_request_pairs_with_the_call_that_was_actually_gated() {
+        let read = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "/Docs/a.md"}),
+        };
+        let write = ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: json!({"path": "/Desktop/x.md"}),
+        };
+        let entries = vec![
+            user("u1", "read then write"),
+            assistant_calls("a1", vec![read, write]),
+            // Only the write is gated; the read needed no request at all.
+            request("r1", "c1"),
+        ];
+        match replay(&entries).pending {
+            Some(PendingInteraction::Approval(a)) => {
+                assert_eq!(
+                    a.call.name, "write_file",
+                    "approving the card must execute the gated write, not the read"
+                );
+                assert_eq!(a.call.arguments["path"], "/Desktop/x.md");
+            }
+            other => panic!("expected the write to be pending, got {other:?}"),
+        }
+    }
+
+    /// One result must answer one call. Keyed by id, the first result marked
+    /// both same-id calls resolved, so the second was never re-dispatched and
+    /// its tool_call_id stayed unanswered — every later request rejected.
+    #[test]
+    fn one_result_resolves_only_one_of_two_same_id_calls() {
+        let entries = vec![
+            user("u1", "read then write"),
+            assistant_calls(
+                "a1",
+                vec![call("c1", "read_file"), call("c1", "write_file")],
+            ),
+            tool_ok("c1", "read_file"),
+        ];
+        let state = replay(&entries);
+        assert_eq!(
+            state
+                .unresolved_calls
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["write_file"],
+            "the unanswered second call must still be re-dispatchable"
+        );
+    }
+
+    /// A message typed while a card is up is held back until the turn's tool
+    /// results have all landed. Keyed by id, the first result emptied the
+    /// outstanding set and flushed it into the middle of the sequence, which
+    /// is invalid on the wire.
+    #[test]
+    fn a_queued_message_waits_for_every_call_in_the_turn() {
+        let entries = vec![
+            user("u1", "read then write"),
+            assistant_calls(
+                "a1",
+                vec![call("c1", "read_file"), call("c1", "write_file")],
+            ),
+            request("r1", "c1"),
+            user("u2", "typed while the card was up"),
+            tool_ok("c1", "read_file"),
+        ];
+        let roles: Vec<Role> = replay(&entries).messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant, Role::Tool],
+            "the queued message must not land before the turn's calls are answered"
+        );
+    }
+
     /// Two calls sharing an id *within one turn* must map to distinct
     /// requests. Taking any match by id meant the card described one action
     /// and approving it executed the other — the model then being told the
@@ -527,13 +628,14 @@ mod tests {
             name: "write_file".into(),
             arguments: json!({"path": "/Desktop/x.md"}),
         };
+        // "Ask every time": both calls are gated, so each gets its own
+        // request. The read is approved and runs; the write then parks.
         let entries = vec![
             user("u1", "do both"),
             assistant_calls("a1", vec![read, write]),
-            // The read ran unattended; the write parked for approval.
-            request("r1", "c1"),
+            request_for("r1", "c1", "read_file"),
             tool_ok("c1", "read_file"),
-            request("r2", "c1"),
+            request_for("r2", "c1", "write_file"),
         ];
         match replay(&entries).pending {
             Some(PendingInteraction::Approval(a)) => {

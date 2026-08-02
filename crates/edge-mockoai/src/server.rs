@@ -201,6 +201,23 @@ async fn chat_completions(
         )
             .into_response();
     }
+    // The standalone server is a debugging aid: show what the app actually
+    // put on the wire, so prompt assembly can be checked against a running
+    // app rather than only in tests. Tests use the non-looping mode and stay
+    // quiet.
+    if state.looping {
+        if let Some(system) = body["messages"]
+            .as_array()
+            .and_then(|m| m.first())
+            .filter(|m| m["role"] == "system")
+            .and_then(|m| m["content"].as_str())
+        {
+            println!(
+                "--- system prompt ({} chars) ---\n{system}\n---",
+                system.len()
+            );
+        }
+    }
     state.requests.lock().await.push(body);
     let n = state.counter.fetch_add(1, Ordering::SeqCst);
     let mut turn = state

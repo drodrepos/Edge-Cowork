@@ -12,6 +12,7 @@ export default function App() {
   const bootstrap = useAppStore((s) => s.bootstrap);
   const createSession = useAppStore((s) => s.createSession);
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
+  const setError = useAppStore((s) => s.setError);
   const openSession = useTaskStore((s) => s.open);
   const sessionId = useTaskStore((s) => s.sessionId);
   const [showSettings, setShowSettings] = useState(false);
@@ -62,14 +63,21 @@ export default function App() {
   }, [settings?.appearance]);
 
   const newTask = async () => {
-    const session = await createSession();
-    await openSession(session.id);
-    setShowSettings(false);
-    // Both filters have to go, or the task just created is missing from the
-    // list it was added to: the search box hides it by title, and a profile
-    // filter set to anything but the active profile hides it by owner.
-    clearSearch.current?.();
-    setProfileFilter(null);
+    try {
+      const session = await createSession();
+      await openSession(session.id);
+      setShowSettings(false);
+      // Both filters have to go, or the task just created is missing from
+      // the list it was added to: the search box hides it by title, and a
+      // profile filter set to anything but the active profile hides it by
+      // owner.
+      clearSearch.current?.();
+      setProfileFilter(null);
+    } catch (e) {
+      // Silently swallowing this left the button looking dead: no task, no
+      // message, nothing in the sidebar.
+      setError(`Could not start a new task: ${e}`);
+    }
   };
 
   if (bootError) {
@@ -103,7 +111,14 @@ export default function App() {
         registerClearSearch={registerClearSearch}
       />
       <main className="ec-app__main">
-        <TaskView onOpenSettings={() => setShowSettings(true)} />
+        {/* While Settings covers the task view, its controls leave the tab
+            order and the accessibility tree — otherwise Tab walks into a
+            composer the user cannot see and keystrokes land there. The
+            sidebar stays reachable on purpose, so this is not a modal. */}
+        <TaskView
+          inert={showSettings}
+          onOpenSettings={() => setShowSettings(true)}
+        />
         {showSettings ? (
           <SettingsPanel onClose={() => setShowSettings(false)} />
         ) : null}

@@ -86,7 +86,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
   refreshSessions: async () => {
     const startedAt = ++listEpoch;
     const sessions = await api.listSessions();
-    if (startedAt !== listEpoch) return;
+    // Stale snapshot (a local change landed mid-scan), or the list is held
+    // because a row is being edited. Either way, schedule a fresh read
+    // rather than dropping it: what the disk gained meanwhile would
+    // otherwise never appear. Checking the hold *here* rather than before
+    // the read is what makes it reliable — only applying the result
+    // re-sorts the DOM and blurs the editor.
+    if (startedAt !== listEpoch || listHeld()) {
+      scheduleRefresh();
+      return;
+    }
     set({ sessions });
   },
 
@@ -158,14 +167,21 @@ export const useAppStore = create<AppStore>((set, get) => ({
 let refreshing = false;
 let trailing = false;
 let held = false;
-function refreshSoon() {
-  // A refresh re-sorts the list, which moves rows in the DOM. If the user is
-  // editing one, that reorder blurs the input and the blur handler commits a
-  // half-typed title. Hold refreshes until the edit is over.
-  if (refreshing || held) {
-    trailing = true;
-    return;
-  }
+
+/** True while a row is being edited and the list must not re-sort. */
+export function listHeld() {
+  return held;
+}
+
+/** Ask for a refresh; it runs as soon as one is allowed. */
+function scheduleRefresh() {
+  trailing = true;
+  drainRefresh();
+}
+
+function drainRefresh() {
+  if (refreshing || held || !trailing) return;
+  trailing = false;
   refreshing = true;
   useAppStore
     .getState()
@@ -175,29 +191,33 @@ function refreshSoon() {
     })
     .finally(() => {
       refreshing = false;
-      if (trailing) {
-        trailing = false;
-        refreshSoon();
-      }
+      drainRefresh();
     });
 }
+
 useTaskStore.subscribe((state, prev) => {
   if (state.status === prev.status) return;
   if (!useAppStore.getState().ready) return;
-  refreshSoon();
+  scheduleRefresh();
 });
 
 /**
  * Suspend sidebar refreshes while the user is editing a row, then run any
- * refresh that was deferred. Held state is a UI concern, so it lives beside
- * the subscription rather than in the store.
+ * refresh that was deferred. A refresh re-sorts the list, which moves rows
+ * in the DOM, blurs the open editor, and makes its blur handler commit a
+ * half-typed title. Held state is a UI concern, so it lives beside the
+ * subscription rather than in the store.
  */
 export function holdSessionList(hold: boolean) {
   held = hold;
-  if (!hold && trailing) {
-    trailing = false;
-    refreshSoon();
-  }
+  if (!hold) drainRefresh();
+}
+
+/** Test seam: forget in-flight/deferred refresh state between cases. */
+export function resetSessionListScheduler() {
+  refreshing = false;
+  trailing = false;
+  held = false;
 }
 
 /** The model new tasks will use, if one is configured. */

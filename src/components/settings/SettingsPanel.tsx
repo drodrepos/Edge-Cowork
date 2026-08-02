@@ -40,9 +40,11 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
   const appVersion = useAppStore((s) => s.appVersion);
   const panelRef = useRef<HTMLDivElement>(null);
 
-  // Opening with ⌘, left focus in the composer underneath, so keystrokes
-  // kept landing in a control the panel had covered. Take focus on open and
-  // hand it back to whatever had it when the panel closes.
+  // Take focus on open — with ⌘, it otherwise stayed in the composer this
+  // panel covers, so keystrokes landed in a control the user could not see —
+  // and hand it back on close. The task view behind is marked `inert` by the
+  // app, which is what keeps Tab out of it; the sidebar stays reachable on
+  // purpose, so this is not a modal and must not behave like one.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     panelRef.current?.focus();
@@ -53,45 +55,45 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
     <div
       className="ec-settings"
       role="dialog"
-      aria-modal="true"
       aria-label="Settings"
       ref={panelRef}
       tabIndex={-1}
     >
-      <header className="ec-settings__bar" data-tauri-drag-region>
-        <span className="ec-settings__title">Settings</span>
-        <IconButton icon={X} label="Close settings" onClick={onClose} />
-      </header>
 
-      <div className="ec-settings__body">
-        <nav className="ec-settings__nav">
-          {(
-            [
-              ["models", "Models"],
-              ["profiles", "Profiles"],
-              ["appearance", "Appearance"],
-            ] as [Pane, string][]
-          ).map(([value, label]) => (
-            <button
-              key={value}
-              className={`ec-settings__navitem${pane === value ? " is-active" : ""}`}
-              onClick={() => setPane(value)}
-            >
-              {label}
-            </button>
-          ))}
-          {/* "1.0.0" reads as "v1.0"; a real patch (1.0.1) stays visible. */}
-          <span className="ec-settings__version">
-            Edge Cowork v{appVersion.replace(/\.0$/, "")}
-          </span>
-        </nav>
+        <header className="ec-settings__bar" data-tauri-drag-region>
+          <span className="ec-settings__title">Settings</span>
+          <IconButton icon={X} label="Close settings" onClick={onClose} />
+        </header>
 
-        <div className="ec-settings__pane">
-          {pane === "models" ? <ModelsPane /> : null}
-          {pane === "profiles" ? <ProfilesPane /> : null}
-          {pane === "appearance" ? <AppearancePane /> : null}
+        <div className="ec-settings__body">
+          <nav className="ec-settings__nav">
+            {(
+              [
+                ["models", "Models"],
+                ["profiles", "Profiles"],
+                ["appearance", "Appearance"],
+              ] as [Pane, string][]
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                className={`ec-settings__navitem${pane === value ? " is-active" : ""}`}
+                onClick={() => setPane(value)}
+              >
+                {label}
+              </button>
+            ))}
+            {/* "1.0.0" reads as "v1.0"; a real patch (1.0.1) stays visible. */}
+            <span className="ec-settings__version">
+              Edge Cowork v{appVersion.replace(/\.0$/, "")}
+            </span>
+          </nav>
+
+          <div className="ec-settings__pane">
+            {pane === "models" ? <ModelsPane /> : null}
+            {pane === "profiles" ? <ProfilesPane /> : null}
+            {pane === "appearance" ? <AppearancePane /> : null}
+          </div>
         </div>
-      </div>
     </div>
   );
 }

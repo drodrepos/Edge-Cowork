@@ -75,8 +75,12 @@ export function Sidebar({
 
   // While a row is being edited, a background refresh must not re-sort the
   // list out from under it: the reorder blurs the field and the blur commits.
+  // Only hold while actually renaming — an unconditional cleanup would
+  // release (and immediately run) a deferred refresh on the very render that
+  // opens the editor.
   useEffect(() => {
-    holdSessionList(renamingId !== null);
+    if (!renamingId) return;
+    holdSessionList(true);
     return () => holdSessionList(false);
   }, [renamingId]);
 

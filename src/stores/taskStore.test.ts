@@ -19,7 +19,7 @@ vi.mock("@/ipc/commands", () => ({
 }));
 
 import * as api from "@/ipc/commands";
-import { toItems, useTaskStore } from "./taskStore";
+import { mergeLiveActions, toItems, useTaskStore } from "./taskStore";
 
 // Flush streaming buffers synchronously so assertions do not race a frame.
 globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
@@ -184,6 +184,38 @@ describe("toItems", () => {
     expect(actions[1].note).toBe("couldn't read or write the file");
   });
 
+  it("gives a gated call's summary to that call, not an earlier namesake", () => {
+    // Only some calls are gated. Matching a summary by id alone let the
+    // completed ungated read wear the label written for the gated write.
+    const items = toItems([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          { id: "c1", name: "read_file", arguments: {} },
+          { id: "c1", name: "write_file", arguments: {} },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      {
+        t: "approval_request",
+        id: "r1",
+        call_id: "c1",
+        tool: "write_file",
+        summary: "Write report.md",
+        risk: "write",
+      },
+    ]);
+
+    const actions = items[0].actions ?? [];
+    expect(actions[0].summary).toBe("read_file");
+    expect(actions[1].summary).toBe("Write report.md");
+  });
+
   it("names every tool error, not just the sandbox one", () => {
     const items = toItems([
       {
@@ -235,6 +267,46 @@ describe("toItems", () => {
     ]);
     expect(items).toHaveLength(1);
     expect(items[0].kind).toBe("user");
+  });
+});
+
+describe("mergeLiveActions", () => {
+  const turn = (actions: { callId: string; summary: string; status?: string }[]) => [
+    { key: "a1", kind: "assistant" as const, text: "", actions },
+  ];
+
+  it("shows one row when a resumed run re-announces a logged call", () => {
+    // Approving a parked call re-emits toolStarted/toolFinished for a call
+    // the transcript already lists, so the same action was drawn twice —
+    // pending from the log, failed from the live feed.
+    const { items, live } = mergeLiveActions(
+      turn([{ callId: "c1", summary: "Write notes.md" }]),
+      [{ callId: "c1", summary: "Write notes.md", status: "error", note: "failed" }],
+    );
+
+    expect(items[0].actions).toHaveLength(1);
+    expect(items[0].actions?.[0]).toMatchObject({ status: "error", note: "failed" });
+    expect(live).toEqual([]);
+  });
+
+  it("keeps a genuinely new action as a live row", () => {
+    const { items, live } = mergeLiveActions(
+      turn([{ callId: "c1", summary: "Read a.txt", status: "ok" }]),
+      [{ callId: "c2", summary: "Write b.txt" }],
+    );
+
+    expect(items[0].actions?.[0].status).toBe("ok");
+    expect(live.map((a) => a.callId)).toEqual(["c2"]);
+  });
+
+  it("never overwrites an outcome the log already recorded", () => {
+    const { items, live } = mergeLiveActions(
+      turn([{ callId: "c1", summary: "Write notes.md", status: "denied" }]),
+      [{ callId: "c1", summary: "Write notes.md", status: "ok" }],
+    );
+
+    expect(items[0].actions?.[0].status).toBe("denied");
+    expect(live.map((a) => a.callId)).toEqual(["c1"]);
   });
 });
 
@@ -348,6 +420,37 @@ describe("open", () => {
     expect(state.status).toBe("awaiting_answer");
     expect(state.pendingQuestions?.questions[0].question).toBe("Which format?");
     expect(state.pendingApproval).toBeNull();
+  });
+
+  it("ignores a malformed question payload rather than rendering it", async () => {
+    // Rebuilding from the log skips the engine's validator, so a payload it
+    // would have rejected — here a question with one option and no text —
+    // must not become a card the user cannot meaningfully answer.
+    (api.getTranscript as Mock).mockResolvedValue([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          {
+            id: "q1",
+            name: "ask_user",
+            arguments: {
+              questions: [
+                { question: "", header: "", options: [{ label: "", description: "" }] },
+              ],
+            },
+          },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().pendingQuestions).toBeNull();
+    expect(useTaskStore.getState().status).toBe("idle");
   });
 
   it("treats an answered question as settled", async () => {

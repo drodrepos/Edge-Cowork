@@ -3,12 +3,20 @@ import { ArrowUp, Check, Cloud, Monitor, Square, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
-import { useTaskStore } from "@/stores/taskStore";
+import { mergeLiveActions, useTaskStore } from "@/stores/taskStore";
 import { EmptyState } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import "./TaskView.css";
 
-export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
+export function TaskView({
+  onOpenSettings,
+  inert = false,
+}: {
+  onOpenSettings: () => void;
+  /** Set while a panel covers this view: its controls must leave the tab
+      order rather than accepting keystrokes the user cannot see. */
+  inert?: boolean;
+}) {
   const {
     sessionId,
     items,
@@ -44,6 +52,9 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
   const followRef = useRef(true);
   const running = status === "running";
   const parked = Boolean(pendingApproval || pendingQuestions);
+  // A resumed run re-announces a call the transcript already lists; show one
+  // row for it, not two in disagreeing states.
+  const { items: shownItems, live: freshLive } = mergeLiveActions(items, liveActions);
 
   // Opening a task restores its own draft and starts at the bottom.
   useEffect(() => {
@@ -103,14 +114,14 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
 
   if (!sessionId) {
     return (
-      <section className="ec-task">
+      <section className="ec-task" inert={inert}>
         <EmptyState title="Select a task, or start a new one." />
       </section>
     );
   }
 
   return (
-    <section className="ec-task">
+    <section className="ec-task" inert={inert}>
       <div className="ec-task__drag" data-tauri-drag-region />
 
       <div
@@ -127,7 +138,7 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
             items.length === 0 && !streaming ? " ec-task__column--empty" : ""
           }`}
         >
-          {items.length === 0 && !streaming ? (
+          {shownItems.length === 0 && !streaming ? (
             <EmptyState title="What should we work on?">
               {model ? null : (
                 <button className="ec-task__setup" onClick={onOpenSettings}>
@@ -137,7 +148,7 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
             </EmptyState>
           ) : null}
 
-          {items.map((item) =>
+          {shownItems.map((item) =>
             item.kind === "user" ? (
               <div key={item.key} className="ec-msg ec-msg--user selectable">
                 {item.text}
@@ -161,7 +172,7 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
             ),
           )}
 
-          {liveActions.length ? <ActionList actions={liveActions} /> : null}
+          {freshLive.length ? <ActionList actions={freshLive} /> : null}
 
           {pendingApproval ? (
             <ApprovalCard

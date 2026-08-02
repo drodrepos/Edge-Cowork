@@ -22,7 +22,11 @@ vi.mock("@/ipc/commands", () => ({
 }));
 
 import * as api from "@/ipc/commands";
-import { useAppStore } from "./appStore";
+import {
+  holdSessionList,
+  resetSessionListScheduler,
+  useAppStore,
+} from "./appStore";
 import { useTaskStore } from "./taskStore";
 
 const meta = (id: string, title: string): SessionMeta => ({
@@ -42,6 +46,9 @@ const meta = (id: string, title: string): SessionMeta => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // The scheduler is module state: a case that leaves a scan in flight would
+  // otherwise block every later one.
+  resetSessionListScheduler();
   useTaskStore.getState().clear();
   useAppStore.setState({ ready: true, sessions: [] });
 });
@@ -99,6 +106,32 @@ describe("list ordering", () => {
     await scan;
 
     expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["B", "A"]);
+  });
+
+  it("does not re-sort the list while a row is being renamed", async () => {
+    // Applying a scan mid-rename moves the row's DOM node, which blurs the
+    // input and makes its blur handler commit a half-typed title.
+    let resolveScan!: (v: SessionMeta[]) => void;
+    (api.listSessions as Mock).mockImplementation(
+      () => new Promise<SessionMeta[]>((r) => (resolveScan = r)),
+    );
+
+    useAppStore.setState({ sessions: [meta("A", "a"), meta("B", "b")] });
+    const scan = useAppStore.getState().refreshSessions();
+
+    // The user starts renaming while that scan is in flight.
+    holdSessionList(true);
+    resolveScan([meta("B", "b"), meta("A", "a")]); // re-sorted on disk
+    await scan;
+
+    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["A", "B"]);
+
+    // Releasing the hold lets the deferred read through.
+    (api.listSessions as Mock).mockResolvedValue([meta("B", "b"), meta("A", "a")]);
+    holdSessionList(false);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["B", "A"]),
+    );
   });
 
   it("applies a scan when nothing has changed under it", async () => {

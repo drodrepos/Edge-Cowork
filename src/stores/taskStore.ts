@@ -21,6 +21,29 @@ import type {
 /** The interaction tool the loop intercepts; mirrors ASK_USER_TOOL in Rust. */
 const ASK_USER = "ask_user";
 
+/**
+ * Accept an ask_user payload only if it satisfies the same contract the
+ * engine's `AskUserArgs::validate` enforces (1-4 questions, non-empty text,
+ * 2-4 labelled options). Rebuilding a card from the log skips that gate, so
+ * it has to be re-applied here.
+ */
+function validQuestions(args: unknown): AskUserArgs | null {
+  const questions = (args as AskUserArgs | null)?.questions;
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 4) {
+    return null;
+  }
+  const ok = questions.every(
+    (q) =>
+      typeof q?.question === "string" &&
+      q.question.trim() !== "" &&
+      Array.isArray(q.options) &&
+      q.options.length >= 2 &&
+      q.options.length <= 4 &&
+      q.options.every((o) => typeof o?.label === "string" && o.label.trim() !== ""),
+  );
+  return ok ? { questions } : null;
+}
+
 /** What the transcript renders, derived from log entries plus live text. */
 export interface TranscriptItem {
   key: string;
@@ -370,10 +393,13 @@ function pendingFromLog(entries: SessionEntry[]): {
         (c) => c.name === ASK_USER && !resultedAfter.has(c.id),
       );
       if (!asked) return idle;
-      const questions = asked.arguments as AskUserArgs | null;
-      // A malformed args payload would render an empty card the user could
-      // never answer; treat it as nothing pending.
-      if (!questions?.questions?.length) return idle;
+      // These are raw model arguments straight from the log. The live path
+      // reaches this state only through the engine's validator, so apply the
+      // same shape rules here — an unvalidated payload renders a card with
+      // blank options, or one keyed by empty question text that the engine
+      // cannot match an answer back to.
+      const questions = validQuestions(asked.arguments);
+      if (!questions) return idle;
       return {
         pendingApproval: null,
         pendingQuestions: questions,
@@ -396,6 +422,41 @@ const ERROR_LABELS: Record<string, string> = {
   failed: "failed",
 };
 
+/**
+ * Reconcile the live action feed with what the transcript already shows.
+ *
+ * A run that resumes from an approval re-emits `toolStarted`/`toolFinished`
+ * for a call the log announced before it parked — so the same action was
+ * drawn twice mid-run: once pending from the transcript, once live with its
+ * outcome. Overlay the outcome onto the existing row, and keep only the
+ * genuinely new rows as live ones.
+ */
+export function mergeLiveActions(
+  items: TranscriptItem[],
+  live: TranscriptItem["actions"] = [],
+): { items: TranscriptItem[]; live: NonNullable<TranscriptItem["actions"]> } {
+  if (!live?.length) return { items, live: [] };
+
+  const byId = new Map(live.map((a) => [a.callId, a]));
+  const claimed = new Set<string>();
+  const merged = items.map((item) => {
+    if (!item.actions?.length) return item;
+    let changed = false;
+    const actions = item.actions.map((a) => {
+      const hit = byId.get(a.callId);
+      // Only fill in a row the log has not resolved yet; a recorded outcome
+      // always wins over a live one.
+      if (!hit || a.status) return a;
+      claimed.add(a.callId);
+      changed = true;
+      return { ...a, status: hit.status, note: hit.note };
+    });
+    return changed ? { ...item, actions } : item;
+  });
+
+  return { items: merged, live: live.filter((a) => !claimed.has(a.callId)) };
+}
+
 /** Fold log entries into renderable items, attaching tool runs to turns. */
 export function toItems(entries: SessionEntry[]): TranscriptItem[] {
   // Approval requests and results are logged *after* the assistant turn that
@@ -412,19 +473,29 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
 
   /** Requests and results belonging to the turn at `index`, in log order. */
   const collectTurn = (index: number) => {
-    const requests: { callId: string; summary: string }[] = [];
-    const results: { callId: string; status: string; note?: string }[] = [];
+    const requests: { callId: string; tool: string; summary: string }[] = [];
+    const results: {
+      callId: string;
+      name: string;
+      status: string;
+      note?: string;
+    }[] = [];
     for (let i = index + 1; i < entries.length; i += 1) {
       if (turnOf[i] !== turnOf[index]) break;
       const entry = entries[i];
       if (entry.t === "approval_request") {
-        requests.push({ callId: entry.call_id, summary: entry.summary });
+        requests.push({
+          callId: entry.call_id,
+          tool: entry.tool,
+          summary: entry.summary,
+        });
       }
       if (entry.t === "tool") {
         const errType = (entry.result as { error?: { type?: string } } | null)
           ?.error?.type;
         results.push({
           callId: entry.call_id,
+          name: entry.name,
           status: entry.status,
           note:
             entry.status === "error"
@@ -433,19 +504,46 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         });
       }
     }
-    // Consume the first unclaimed entry with a matching id, so duplicate ids
-    // in one turn map to distinct rows.
-    const takenReq = new Set<number>();
-    const takenRes = new Set<number>();
-    return (callId: string) => {
-      const r = requests.findIndex((x, i) => x.callId === callId && !takenReq.has(i));
-      if (r >= 0) takenReq.add(r);
-      const s = results.findIndex((x, i) => x.callId === callId && !takenRes.has(i));
-      if (s >= 0) takenRes.add(s);
-      return {
-        summary: r >= 0 ? requests[r].summary : undefined,
-        outcome: s >= 0 ? results[s] : undefined,
-      };
+    // Pair each announced call with its own request and result. Two passes:
+    // an exact (id, tool) match first, then id alone for anything still
+    // unpaired. Doing it in one greedy pass let the first call with a given
+    // id claim a label written for a different, later one — only some calls
+    // are gated, so an ungated read wore the gated write's summary.
+    return (calls: { id: string; name: string }[]) => {
+      const reqFor: number[] = calls.map(() => -1);
+      const resFor: number[] = calls.map(() => -1);
+      const takenReq = new Set<number>();
+      const takenRes = new Set<number>();
+
+      for (const exact of [true, false]) {
+        calls.forEach((c, i) => {
+          if (reqFor[i] < 0) {
+            const r = requests.findIndex(
+              (x, j) =>
+                x.callId === c.id && !takenReq.has(j) && (!exact || x.tool === c.name),
+            );
+            if (r >= 0) {
+              reqFor[i] = r;
+              takenReq.add(r);
+            }
+          }
+          if (resFor[i] < 0) {
+            const s = results.findIndex(
+              (x, j) =>
+                x.callId === c.id && !takenRes.has(j) && (!exact || x.name === c.name),
+            );
+            if (s >= 0) {
+              resFor[i] = s;
+              takenRes.add(s);
+            }
+          }
+        });
+      }
+
+      return calls.map((c, i) => ({
+        summary: reqFor[i] >= 0 ? requests[reqFor[i]].summary : c.name,
+        outcome: resFor[i] >= 0 ? results[resFor[i]] : undefined,
+      }));
     };
   };
 
@@ -456,16 +554,14 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         items.push({ key: entry.id, kind: "user", text: entry.content });
         break;
       case "assistant": {
-        const claim = collectTurn(index);
-        const actions = (entry.tool_calls ?? []).map((c) => {
-          const { summary, outcome } = claim(c.id);
-          return {
-            callId: c.id,
-            summary: summary ?? c.name,
-            status: outcome?.status,
-            note: outcome?.note,
-          };
-        });
+        const calls = entry.tool_calls ?? [];
+        const paired = collectTurn(index)(calls);
+        const actions = calls.map((c, i) => ({
+          callId: c.id,
+          summary: paired[i].summary,
+          status: paired[i].outcome?.status,
+          note: paired[i].outcome?.note,
+        }));
         const text = entry.content ?? "";
         // A turn with neither text nor calls is an interruption artefact;
         // an empty bubble would only confuse.

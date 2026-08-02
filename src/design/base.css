@@ -54,6 +54,19 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
+/* Announced to assistive tech, invisible on screen — for labels the visual
+   design already carries some other way. */
+.ec-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .selectable {
   user-select: text;
   cursor: auto;
