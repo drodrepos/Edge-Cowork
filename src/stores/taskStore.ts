@@ -12,11 +12,14 @@ import { create } from "zustand";
 import * as api from "@/ipc/commands";
 import type {
   AgentEvent,
-  AskUserRequest,
+  AskUserArgs,
   PendingApproval,
   SessionEntry,
   SessionStatus,
 } from "@/ipc/types";
+
+/** The interaction tool the loop intercepts; mirrors ASK_USER_TOOL in Rust. */
+const ASK_USER = "ask_user";
 
 /** What the transcript renders, derived from log entries plus live text. */
 export interface TranscriptItem {
@@ -24,7 +27,13 @@ export interface TranscriptItem {
   kind: "user" | "assistant";
   text: string;
   /** Tool activity lines grouped under an assistant turn. */
-  actions?: { callId: string; summary: string; status?: string }[];
+  actions?: {
+    callId: string;
+    summary: string;
+    status?: string;
+    /** Failure wording when we can say something better than "failed". */
+    note?: string;
+  }[];
   interrupted?: boolean;
 }
 
@@ -38,7 +47,7 @@ interface TaskStore {
   lastRun: { durationMs: number; actionCount: number } | null;
   /** Set while the run is parked waiting on the user. */
   pendingApproval: PendingApproval | null;
-  pendingQuestions: AskUserRequest | null;
+  pendingQuestions: AskUserArgs | null;
   error: string | null;
 
   open: (sessionId: string) => Promise<void>;
@@ -90,13 +99,27 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           ],
         });
         break;
-      case "toolFinished":
+      case "toolFinished": {
+        // Stamp the most recent *unfinished* row with this id. Matching every
+        // row instead made a reused call id flip an already-completed action
+        // to the new one's outcome — a finished read visibly turning red
+        // because a later write failed.
+        const actions = get().liveActions;
+        let target = -1;
+        for (let i = actions.length - 1; i >= 0; i -= 1) {
+          if (actions[i].callId === event.callId && actions[i].status === undefined) {
+            target = i;
+            break;
+          }
+        }
+        if (target < 0) break;
         set({
-          liveActions: get().liveActions.map((a) =>
-            a.callId === event.callId ? { ...a, status: event.status } : a,
+          liveActions: actions.map((a, i) =>
+            i === target ? { ...a, status: event.status } : a,
           ),
         });
         break;
+      }
       case "permissionRequest":
         set({
           pendingApproval: {
@@ -301,14 +324,28 @@ export const useTaskStore = create<TaskStore>((set, get) => {
  */
 function pendingFromLog(entries: SessionEntry[]): {
   pendingApproval: PendingApproval | null;
+  pendingQuestions: AskUserArgs | null;
   status: SessionStatus;
 } {
-  const resulted = new Set(
-    entries.filter((e) => e.t === "tool").map((e) => e.call_id),
-  );
+  const idle = {
+    pendingApproval: null,
+    pendingQuestions: null,
+    status: "idle" as SessionStatus,
+  };
+
+  // One backwards pass. A request or call is answered only by a result that
+  // follows it, so results seen so far while walking backwards are exactly
+  // the ones that came after — no rescanning, no per-probe copies.
+  const resultedAfter = new Set<string>();
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i];
-    if (entry.t === "approval_request" && !resulted.has(entry.call_id)) {
+
+    if (entry.t === "tool") {
+      resultedAfter.add(entry.call_id);
+      continue;
+    }
+
+    if (entry.t === "approval_request" && !resultedAfter.has(entry.call_id)) {
       return {
         pendingApproval: {
           requestId: entry.id,
@@ -320,37 +357,115 @@ function pendingFromLog(entries: SessionEntry[]): {
           destructive: entry.risk === "delete",
           canRemember: entry.risk !== "delete" && entry.risk !== "shell",
         },
+        pendingQuestions: null,
         status: "awaiting_approval",
       };
     }
+
+    // Only the last assistant turn can still be waiting on something: an
+    // unanswered call in an earlier turn would have made every later model
+    // request invalid.
+    if (entry.t === "assistant") {
+      const asked = (entry.tool_calls ?? []).find(
+        (c) => c.name === ASK_USER && !resultedAfter.has(c.id),
+      );
+      if (!asked) return idle;
+      const questions = asked.arguments as AskUserArgs | null;
+      // A malformed args payload would render an empty card the user could
+      // never answer; treat it as nothing pending.
+      if (!questions?.questions?.length) return idle;
+      return {
+        pendingApproval: null,
+        pendingQuestions: questions,
+        status: "awaiting_answer",
+      };
+    }
   }
-  return { pendingApproval: null, status: "idle" };
+  return idle;
 }
+
+/**
+ * How each tool error reads in the transcript. The engine's error types are
+ * a closed set; naming them all beats printing "failed" for three of the
+ * four and calling a policy refusal a malfunction.
+ */
+const ERROR_LABELS: Record<string, string> = {
+  outside_working_folders: "outside allowed folders",
+  invalid_arguments: "the request was malformed",
+  io_error: "couldn't read or write the file",
+  failed: "failed",
+};
 
 /** Fold log entries into renderable items, attaching tool runs to turns. */
 export function toItems(entries: SessionEntry[]): TranscriptItem[] {
-  // Approval requests are logged *after* the assistant turn that produced
-  // the call, so collect their summaries up front — otherwise every action
-  // row falls back to the bare tool name.
-  const summaries = new Map<string, string>();
-  const statuses = new Map<string, string>();
+  // Approval requests and results are logged *after* the assistant turn that
+  // announced the call, so each turn claims the entries between it and the
+  // next one. Within that window, calls are matched to their request and
+  // result *in order* rather than by id: models reuse ids, and a plain
+  // id→outcome map made one call inherit another's result.
+  let turn = -1;
+  const turnOf: number[] = [];
   for (const entry of entries) {
-    if (entry.t === "approval_request") summaries.set(entry.call_id, entry.summary);
-    if (entry.t === "tool") statuses.set(entry.call_id, entry.status);
+    if (entry.t === "assistant") turn += 1;
+    turnOf.push(turn);
   }
 
+  /** Requests and results belonging to the turn at `index`, in log order. */
+  const collectTurn = (index: number) => {
+    const requests: { callId: string; summary: string }[] = [];
+    const results: { callId: string; status: string; note?: string }[] = [];
+    for (let i = index + 1; i < entries.length; i += 1) {
+      if (turnOf[i] !== turnOf[index]) break;
+      const entry = entries[i];
+      if (entry.t === "approval_request") {
+        requests.push({ callId: entry.call_id, summary: entry.summary });
+      }
+      if (entry.t === "tool") {
+        const errType = (entry.result as { error?: { type?: string } } | null)
+          ?.error?.type;
+        results.push({
+          callId: entry.call_id,
+          status: entry.status,
+          note:
+            entry.status === "error"
+              ? (ERROR_LABELS[errType ?? ""] ?? ERROR_LABELS.failed)
+              : undefined,
+        });
+      }
+    }
+    // Consume the first unclaimed entry with a matching id, so duplicate ids
+    // in one turn map to distinct rows.
+    const takenReq = new Set<number>();
+    const takenRes = new Set<number>();
+    return (callId: string) => {
+      const r = requests.findIndex((x, i) => x.callId === callId && !takenReq.has(i));
+      if (r >= 0) takenReq.add(r);
+      const s = results.findIndex((x, i) => x.callId === callId && !takenRes.has(i));
+      if (s >= 0) takenRes.add(s);
+      return {
+        summary: r >= 0 ? requests[r].summary : undefined,
+        outcome: s >= 0 ? results[s] : undefined,
+      };
+    };
+  };
+
   const items: TranscriptItem[] = [];
-  for (const entry of entries) {
+  for (const [index, entry] of entries.entries()) {
     switch (entry.t) {
       case "user":
         items.push({ key: entry.id, kind: "user", text: entry.content });
         break;
       case "assistant": {
-        const actions = (entry.tool_calls ?? []).map((c) => ({
-          callId: c.id,
-          summary: summaries.get(c.id) ?? c.name,
-          status: statuses.get(c.id),
-        }));
+        const claim = collectTurn(index);
+        const actions = (entry.tool_calls ?? []).map((c) => {
+          const { summary, outcome } = claim(c.id);
+          return {
+            callId: c.id,
+            summary: summary ?? c.name,
+            status: outcome?.status,
+            note: outcome?.note,
+          };
+        });
         const text = entry.content ?? "";
         // A turn with neither text nor calls is an interruption artefact;
         // an empty bubble would only confuse.

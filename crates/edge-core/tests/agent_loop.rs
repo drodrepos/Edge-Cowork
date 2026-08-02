@@ -76,6 +76,7 @@ impl Harness {
             RuntimeConfig {
                 model: "mock-model".into(),
                 temperature: None,
+                profile_instructions: String::new(),
             },
             tx,
         );
@@ -98,6 +99,11 @@ impl Harness {
 
     /// Rebuild the runtime from disk, as after an app restart.
     fn reload(&mut self, mode: PermissionMode) {
+        self.reload_with_profile(mode, "");
+    }
+
+    /// Same, with the session's profile instructions in play.
+    fn reload_with_profile(&mut self, mode: PermissionMode, instructions: &str) {
         let graveyard = TempDir::new().unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         self.rt = SessionRuntime::load(
@@ -113,6 +119,7 @@ impl Harness {
             RuntimeConfig {
                 model: "mock-model".into(),
                 temperature: None,
+                profile_instructions: instructions.to_string(),
             },
             tx,
         )
@@ -216,6 +223,34 @@ async fn multi_tool_turn_executes_reads_automatically() {
     )));
 }
 
+/// Settings promises a profile's instructions are "added at the start of
+/// every task run under this profile". They were saved to disk and never
+/// sent — no code path read them. Assert against the actual wire request.
+#[tokio::test]
+async fn profile_instructions_reach_the_model() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Understood.")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.reload_with_profile(
+        PermissionMode::AskToMakeChanges,
+        "Always cite sources and prefer primary literature.",
+    );
+
+    h.rt.send_message("summarise this").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+
+    let requests = h.server.requests().await;
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(requests[0]["messages"][0]["role"], "system");
+    assert!(
+        system.contains("Always cite sources and prefer primary literature."),
+        "the profile's instructions never reached the model: {system}"
+    );
+    h.assert_no_rejections().await;
+}
+
 #[tokio::test]
 async fn write_parks_for_approval_then_executes_in_decision_order() {
     let target_rel = "out/report.md";
@@ -274,6 +309,48 @@ async fn write_parks_for_approval_then_executes_in_decision_order() {
         .position(|e| matches!(e, SessionEntry::Tool { call_id, .. } if call_id == "w1"))
         .unwrap();
     assert!(decision_pos < result_pos);
+}
+
+/// The app rebuilds the runtime for every IPC command, so an approval is
+/// resolved on a runtime whose run clock hasn't started yet. The action
+/// counter used to be zeroed when the loop started — erasing the approved
+/// call from the "Worked for … · N actions" receipt.
+#[tokio::test]
+async fn receipt_counts_work_done_on_the_resume_path() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("out/a.md").to_string_lossy(), "content": "a"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // Fresh runtime for the decision, exactly as the app resolves it.
+    h.reload(PermissionMode::AskToMakeChanges);
+    let status = h.rt.resolve_approval(true, None, false).await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    let events = h.drain_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::TurnFinished {
+                action_count: 1,
+                ..
+            }
+        )),
+        "the approved write must appear in the receipt"
+    );
 }
 
 #[tokio::test]
@@ -1081,6 +1158,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
         RuntimeConfig {
             model: "mock-model".into(),
             temperature: None,
+            profile_instructions: String::new(),
         },
         tx,
     );

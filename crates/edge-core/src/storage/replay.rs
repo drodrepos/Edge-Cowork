@@ -56,14 +56,46 @@ pub struct ReplayState {
     pub remembered_calls: Vec<ToolCall>,
 }
 
+/// One logged approval request, with the call it referred to captured at
+/// the moment it was made. Resolving the call by id afterwards is what let a
+/// later same-id call stand in for the one the user actually saw.
+struct Request {
+    id: String,
+    call_id: String,
+    summary: String,
+    risk: RiskTier,
+    call: Option<ToolCall>,
+}
+
+/// Rebuild wire history and pending state from a session log.
+///
+/// Every derivation here is **positional**: state is scoped to the assistant
+/// turn it belongs to, and nothing is resolved by searching the whole log for
+/// a matching tool-call id. Models reuse those ids across turns, so a global
+/// lookup lets an older call's result answer a newer call — which silently
+/// deadens sessions and rebuilds "always allow" rules from the wrong
+/// arguments.
+///
+/// Only the last assistant turn can carry unfinished work: an unanswered
+/// tool call earlier in the log would have made every later model request
+/// invalid, so no later assistant entry could exist.
 pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     let mut messages = Vec::new();
-    let mut calls_by_id: HashMap<String, ToolCall> = HashMap::new();
-    let mut resulted: HashSet<String> = HashSet::new();
-    let mut last_assistant_calls: Vec<ToolCall> = Vec::new();
-    let mut requests: Vec<(String, String, String, RiskTier)> = Vec::new(); // (id, call_id, summary, risk)
     let mut decisions: HashMap<String, DecidedUnexecuted> = HashMap::new();
     let mut has_user_tail = false;
+
+    // Every approval request in the log, in order. `turn_requests_from`
+    // marks where the current turn's requests begin.
+    let mut requests: Vec<Request> = Vec::new();
+    let mut turn_requests_from = 0usize;
+
+    // State for the assistant turn being walked; reset at each assistant
+    // entry so nothing leaks between turns.
+    let mut turn_calls: Vec<ToolCall> = Vec::new();
+    let mut turn_resulted: HashSet<String> = HashSet::new();
+    // Indices in `turn_calls` already claimed by an approval request, so
+    // two calls sharing an id in one turn map to distinct requests.
+    let mut consumed: HashSet<usize> = HashSet::new();
 
     // Calls announced by the current assistant message that have not yet
     // produced a result. While any are outstanding, the wire protocol
@@ -93,15 +125,18 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 for c in deferred_users.drain(..) {
                     messages.push(ChatMessage::user(c));
                 }
-                outstanding.clear();
                 messages.push(ChatMessage::assistant(content.clone(), tool_calls.clone()));
+
+                // Reset every per-turn derivation together.
+                outstanding.clear();
+                turn_resulted.clear();
+                consumed.clear();
+                turn_requests_from = requests.len();
+                turn_calls = tool_calls.clone();
                 for c in tool_calls {
-                    calls_by_id.insert(c.id.clone(), c.clone());
-                    if !resulted.contains(&c.id) {
-                        outstanding.insert(c.id.clone());
-                    }
+                    // Outstanding until a result follows *this* turn.
+                    outstanding.insert(c.id.clone());
                 }
-                last_assistant_calls = tool_calls.clone();
                 has_user_tail = false;
             }
             SessionEntry::Tool {
@@ -117,7 +152,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     ToolResultStatus::Denied | ToolResultStatus::Error => result.to_string(),
                 };
                 messages.push(ChatMessage::tool_result(call_id.clone(), content));
-                resulted.insert(call_id.clone());
+                turn_resulted.insert(call_id.clone());
                 outstanding.remove(call_id);
                 if outstanding.is_empty() {
                     for c in deferred_users.drain(..) {
@@ -132,7 +167,29 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 risk,
                 ..
             } => {
-                requests.push((id.clone(), call_id.clone(), summary.clone(), *risk));
+                // Answered only by a result that comes *after* this request
+                // — even within a turn, should a model announce one id twice.
+                turn_resulted.remove(call_id);
+                // Snapshot the call this request is about. Calls are gated in
+                // announcement order, so the one being asked about is the
+                // first with this id that has not been consumed yet; taking
+                // any match would describe one call on the card and execute
+                // another.
+                let call = turn_calls
+                    .iter()
+                    .enumerate()
+                    .find(|(i, c)| &c.id == call_id && !consumed.contains(i))
+                    .map(|(i, c)| {
+                        consumed.insert(i);
+                        c.clone()
+                    });
+                requests.push(Request {
+                    id: id.clone(),
+                    call_id: call_id.clone(),
+                    summary: summary.clone(),
+                    risk: *risk,
+                    call,
+                });
             }
             SessionEntry::ApprovalDecision {
                 request_id,
@@ -153,28 +210,28 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         }
     }
 
-    // Pending approval: the last request whose call never produced a result.
-    let pending_approval = requests
+    // Pending approval: the last request *of this turn* whose call has not
+    // produced a result since the request was made.
+    let pending_approval = requests[turn_requests_from..]
         .iter()
         .rev()
-        .find(|(_, call_id, _, _)| !resulted.contains(call_id))
-        .and_then(|(id, call_id, summary, risk)| {
-            calls_by_id.get(call_id).map(|call| {
+        .find(|r| !turn_resulted.contains(&r.call_id))
+        .and_then(|r| {
+            r.call.clone().map(|call| {
                 PendingInteraction::Approval(PendingApproval {
-                    request_id: id.clone(),
-                    call: call.clone(),
-                    summary: summary.clone(),
-                    risk: *risk,
-                    decided: decisions.get(id).cloned(),
+                    request_id: r.id.clone(),
+                    call,
+                    summary: r.summary.clone(),
+                    risk: r.risk,
+                    decided: decisions.get(&r.id).cloned(),
                 })
             })
         });
 
-    // Pending question: an ask_user call on the last assistant entry with no
-    // recorded answer.
-    let pending_question = last_assistant_calls
+    // Pending question: an ask_user call on this turn with no answer yet.
+    let pending_question = turn_calls
         .iter()
-        .find(|c| c.name == ASK_USER_TOOL && !resulted.contains(&c.id))
+        .find(|c| c.name == ASK_USER_TOOL && !turn_resulted.contains(&c.id))
         .map(|c| PendingInteraction::Question { call: c.clone() });
 
     let pending = pending_approval.or(pending_question);
@@ -186,19 +243,20 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         Some(PendingInteraction::Question { call }) => Some(call.id.as_str()),
         None => None,
     };
-    let unresolved_calls = last_assistant_calls
+    let unresolved_calls = turn_calls
         .iter()
-        .filter(|c| !resulted.contains(&c.id) && Some(c.id.as_str()) != pending_call_id)
+        .filter(|c| !turn_resulted.contains(&c.id) && Some(c.id.as_str()) != pending_call_id)
         .cloned()
         .collect();
 
     // Approvals the user chose to remember, so the gate survives a restart.
+    // Each rule is rebuilt from the call captured with its own request.
     let remembered_calls = requests
         .iter()
-        .filter_map(|(req_id, call_id, _, _)| {
-            let decided = decisions.get(req_id)?;
+        .filter_map(|r| {
+            let decided = decisions.get(&r.id)?;
             (decided.remember && decided.decision == ApprovalOutcome::Approved)
-                .then(|| calls_by_id.get(call_id).cloned())
+                .then(|| r.call.clone())
                 .flatten()
         })
         .collect();
@@ -339,6 +397,171 @@ mod tests {
                 assert_eq!(d.decision, ApprovalOutcome::Approved);
             }
             other => panic!("expected decided-but-unexecuted approval, got {other:?}"),
+        }
+    }
+
+    /// Models reuse tool-call ids across turns. When they do, an older
+    /// call's result must not answer a newer approval request: the card
+    /// disappeared while the engine still held an undecided request, so
+    /// answering it failed and the task could never be resumed.
+    #[test]
+    fn a_reused_call_id_does_not_resolve_the_next_request() {
+        let entries = vec![
+            user("u1", "write it"),
+            assistant_calls("a1", vec![call("c1", "write_file")]),
+            request("r1", "c1"),
+            SessionEntry::ApprovalDecision {
+                request_id: "r1".into(),
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            },
+            tool_ok("c1", "write_file"),
+            // Second turn, same call id as the first.
+            user("u2", "again"),
+            assistant_calls("a2", vec![call("c1", "write_file")]),
+            request("r2", "c1"),
+        ];
+        let state = replay(&entries);
+        match state.pending.expect("second request must still be pending") {
+            PendingInteraction::Approval(a) => {
+                assert_eq!(a.request_id, "r2");
+                assert!(a.decided.is_none());
+            }
+            other => panic!("expected pending approval, got {other:?}"),
+        }
+    }
+
+    /// A crash before a re-announced call's result must leave that call
+    /// re-dispatchable. Resolving through the whole log instead treated the
+    /// earlier call's result as this one's: nothing re-ran, the wire history
+    /// kept an unanswered tool_call forever, and every later message was
+    /// deferred out of the request — a session that accepts input and never
+    /// replies.
+    #[test]
+    fn a_reused_call_id_is_still_unresolved_after_a_crash() {
+        let entries = vec![
+            user("u1", "read a"),
+            assistant_calls("a1", vec![call("c1", "read_file")]),
+            tool_ok("c1", "read_file"),
+            user("u2", "read b"),
+            // Same id, no result: quit/crash before it landed.
+            assistant_calls("a2", vec![call("c1", "read_file")]),
+        ];
+        let state = replay(&entries);
+        assert_eq!(
+            state
+                .unresolved_calls
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c1"],
+            "the re-announced call must be re-dispatched"
+        );
+
+        // And a message typed after the crash must not be stranded: once the
+        // orphan is re-run the user's turn has to reach the model.
+        let mut with_message = entries.clone();
+        with_message.push(tool_ok("c1", "read_file"));
+        with_message.push(user("u3", "anything"));
+        let state = replay(&with_message);
+        assert_eq!(
+            state.messages.last().map(|m| m.role),
+            Some(Role::User),
+            "the new message must be in the wire history, not deferred"
+        );
+    }
+
+    /// The gate is rebuilt from the log at startup. Looking the call up by
+    /// id afterwards let a later same-id call supply the arguments, so an
+    /// "always allow" rule could end up scoped to a folder the user never
+    /// approved.
+    #[test]
+    fn remembered_rule_uses_the_call_the_user_approved() {
+        let approved = ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: json!({"path": "/Docs/notes.md"}),
+        };
+        let later_same_id = ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: json!({"path": "/Desktop/x.md"}),
+        };
+        let entries = vec![
+            user("u1", "write it"),
+            assistant_calls("a1", vec![approved.clone()]),
+            request("r1", "c1"),
+            SessionEntry::ApprovalDecision {
+                request_id: "r1".into(),
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: true,
+            },
+            tool_ok("c1", "write_file"),
+            user("u2", "and again"),
+            assistant_calls("a2", vec![later_same_id]),
+            tool_ok("c1", "write_file"),
+        ];
+        let state = replay(&entries);
+        assert_eq!(state.remembered_calls.len(), 1);
+        assert_eq!(
+            state.remembered_calls[0].arguments["path"], "/Docs/notes.md",
+            "the rule must come from the approved call, not a later namesake"
+        );
+    }
+
+    /// Two calls sharing an id *within one turn* must map to distinct
+    /// requests. Taking any match by id meant the card described one action
+    /// and approving it executed the other — the model then being told the
+    /// action it never ran had succeeded.
+    #[test]
+    fn duplicate_ids_in_one_turn_pair_with_their_own_requests() {
+        let read = ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "/Docs/a.md"}),
+        };
+        let write = ToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: json!({"path": "/Desktop/x.md"}),
+        };
+        let entries = vec![
+            user("u1", "do both"),
+            assistant_calls("a1", vec![read, write]),
+            // The read ran unattended; the write parked for approval.
+            request("r1", "c1"),
+            tool_ok("c1", "read_file"),
+            request("r2", "c1"),
+        ];
+        match replay(&entries).pending {
+            Some(PendingInteraction::Approval(a)) => {
+                assert_eq!(a.request_id, "r2");
+                assert_eq!(
+                    a.call.name, "write_file",
+                    "the parked call must be the write the second request was about"
+                );
+                assert_eq!(a.call.arguments["path"], "/Desktop/x.md");
+            }
+            other => panic!("expected the write to be pending, got {other:?}"),
+        }
+    }
+
+    /// Same class, question side: a parked ask_user whose id repeats an
+    /// answered one must still restore its card.
+    #[test]
+    fn a_reused_ask_user_id_still_parks_for_an_answer() {
+        let entries = vec![
+            user("u1", "help"),
+            assistant_calls("a1", vec![call("c1", ASK_USER_TOOL)]),
+            tool_ok("c1", ASK_USER_TOOL),
+            user("u2", "more help"),
+            assistant_calls("a2", vec![call("c1", ASK_USER_TOOL)]),
+        ];
+        match replay(&entries).pending {
+            Some(PendingInteraction::Question { call }) => assert_eq!(call.id, "c1"),
+            other => panic!("expected a pending question, got {other:?}"),
         }
     }
 

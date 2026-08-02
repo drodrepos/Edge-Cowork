@@ -1,10 +1,17 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Cloud, Monitor, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import { pushEscapeLayer } from "@/lib/escapeStack";
 import * as api from "@/ipc/commands";
-import type { Appearance, DiscoveredEndpoint, ModelConfig } from "@/ipc/types";
+import type {
+  Appearance,
+  DiscoveredEndpoint,
+  ModelConfig,
+  Profile,
+} from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
 import {
   Button,
+  ConfirmDialog,
   Field,
   IconButton,
   SegmentedControl,
@@ -13,12 +20,44 @@ import "./SettingsPanel.css";
 
 type Pane = "models" | "profiles" | "appearance";
 
+/**
+ * Claim Escape while an editor is open, so it closes just that editor and
+ * the panel (with the draft inside it) survives. Registering rather than
+ * handling the key on an element matters: nothing here autofocuses, so
+ * focus is usually on a sibling button or on the body.
+ */
+function useEscapeLayer(open: boolean, close: () => void) {
+  const latest = useRef(close);
+  latest.current = close;
+  useEffect(() => {
+    if (!open) return;
+    return pushEscapeLayer(() => latest.current());
+  }, [open]);
+}
+
 export function SettingsPanel({ onClose }: { onClose: () => void }) {
   const [pane, setPane] = useState<Pane>("models");
   const appVersion = useAppStore((s) => s.appVersion);
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  // Opening with ⌘, left focus in the composer underneath, so keystrokes
+  // kept landing in a control the panel had covered. Take focus on open and
+  // hand it back to whatever had it when the panel closes.
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    panelRef.current?.focus();
+    return () => previous?.focus?.();
+  }, []);
 
   return (
-    <div className="ec-settings" role="dialog" aria-label="Settings">
+    <div
+      className="ec-settings"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Settings"
+      ref={panelRef}
+      tabIndex={-1}
+    >
       <header className="ec-settings__bar" data-tauri-drag-region>
         <span className="ec-settings__title">Settings</span>
         <IconButton icon={X} label="Close settings" onClick={onClose} />
@@ -41,7 +80,10 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
               {label}
             </button>
           ))}
-          <span className="ec-settings__version">Edge Cowork v{appVersion}</span>
+          {/* "1.0.0" reads as "v1.0"; a real patch (1.0.1) stays visible. */}
+          <span className="ec-settings__version">
+            Edge Cowork v{appVersion.replace(/\.0$/, "")}
+          </span>
         </nav>
 
         <div className="ec-settings__pane">
@@ -66,6 +108,9 @@ function ModelsPane() {
   const [found, setFound] = useState<DiscoveredEndpoint[] | null>(null);
   const [scanning, setScanning] = useState(false);
   const [editing, setEditing] = useState<ModelConfig | null>(null);
+  // Deleting a config also deletes its key from the keychain — confirmed,
+  // never one accidental click.
+  const [confirmDelete, setConfirmDelete] = useState<ModelConfig | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const scan = async () => {
@@ -163,13 +208,30 @@ function ModelsPane() {
               <Button onClick={() => setEditing(config)}>Edit</Button>
               <IconButton
                 icon={Trash2}
-                label={`Delete ${config.label}`}
-                onClick={() => void deleteModel(config.id)}
+                label={`Remove ${config.label}`}
+                onClick={() => setConfirmDelete(config)}
               />
             </li>
           ))}
         </ul>
       )}
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title="Remove this model?"
+        body={`“${confirmDelete?.label ?? ""}” will be removed from Edge Cowork.${
+          confirmDelete?.has_api_key
+            ? " Its API key will also be deleted from your Mac’s keychain."
+            : ""
+        }`}
+        confirmLabel="Remove"
+        onCancel={() => setConfirmDelete(null)}
+        onConfirm={() => {
+          const target = confirmDelete;
+          setConfirmDelete(null);
+          if (target) void deleteModel(target.id);
+        }}
+      />
 
       <Button
         variant="outline"
@@ -231,6 +293,10 @@ function ModelEditor({
   const valid =
     draft.label.trim() && draft.base_url.trim() && draft.model.trim() && contextValid;
 
+  // Escape closes this editor and stops there — the panel behind it (and
+  // this draft) survives the keypress.
+  useEscapeLayer(true, onCancel);
+
   return (
     <div className="ec-editor">
       <h3 className="ec-editor__title">
@@ -271,7 +337,9 @@ function ModelEditor({
         hint={
           draft.has_api_key && !touched
             ? "A key is saved in your Mac's keychain. Type here to replace it."
-            : "Stored in your Mac's keychain, never in Edge Cowork's files."
+            : draft.kind === "local"
+              ? "Most local servers don't need one — leave this empty unless your server was started with an API key. Stored in your Mac's keychain, never in Edge Cowork's files."
+              : "Stored in your Mac's keychain, never in Edge Cowork's files."
         }
       >
         <input
@@ -360,8 +428,13 @@ function ProfilesPane() {
   const activeProfileId = useAppStore((s) => s.activeProfileId);
   const saveProfile = useAppStore((s) => s.saveProfile);
   const setActiveProfile = useAppStore((s) => s.setActiveProfile);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [draft, setDraft] = useState("");
+  // One editor for both cases: an existing profile, or a freshly minted one
+  // that only becomes real when saved.
+  const [draft, setDraft] = useState<Profile | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEscapeLayer(draft !== null, () => setDraft(null));
 
   return (
     <>
@@ -391,20 +464,39 @@ function ProfilesPane() {
                 <span className="ec-model__active">Active</span>
               ) : null}
             </button>
-            <Button
-              onClick={() => {
-                setEditingId(profile.id);
-                setDraft(profile.instructions);
-              }}
-            >
-              Edit
-            </Button>
+            <Button onClick={() => setDraft(profile)}>Edit</Button>
           </li>
         ))}
       </ul>
 
-      {editingId ? (
+      <Button
+        variant="outline"
+        icon={Plus}
+        onClick={() =>
+          setDraft({
+            id: crypto.randomUUID(),
+            name: "",
+            instructions: "",
+            created_at: Date.now(),
+          })
+        }
+      >
+        Add a profile
+      </Button>
+
+      {draft ? (
         <div className="ec-editor">
+          <h3 className="ec-editor__title">
+            {draft.name ? `Edit ${draft.name}` : "Add a profile"}
+          </h3>
+          <Field label="Name">
+            <input
+              className="ec-input"
+              value={draft.name}
+              placeholder="Work, Personal, Research…"
+              onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+            />
+          </Field>
           <Field
             label="Custom instructions"
             hint="Added at the start of every task run under this profile."
@@ -412,23 +504,36 @@ function ProfilesPane() {
             <textarea
               className="ec-input"
               rows={6}
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
+              maxLength={2000}
+              value={draft.instructions}
+              onChange={(e) =>
+                setDraft({ ...draft, instructions: e.target.value })
+              }
             />
           </Field>
+          {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
+
           <div className="ec-editor__actions">
-            <Button onClick={() => setEditingId(null)}>Cancel</Button>
+            <Button onClick={() => setDraft(null)}>Cancel</Button>
             <Button
               variant="filled"
+              disabled={!draft.name.trim() || saving}
               onClick={async () => {
-                const profile = profiles.find((p) => p.id === editingId);
-                if (profile) {
-                  await saveProfile({ ...profile, instructions: draft });
+                // A silent failure here loses the instructions the user just
+                // wrote while the editor looks like it saved.
+                setSaveError(null);
+                setSaving(true);
+                try {
+                  await saveProfile({ ...draft, name: draft.name.trim() });
+                  setDraft(null);
+                } catch (e) {
+                  setSaveError(String(e));
+                } finally {
+                  setSaving(false);
                 }
-                setEditingId(null);
               }}
             >
-              Save
+              {saving ? "Saving…" : "Save"}
             </Button>
           </div>
         </div>

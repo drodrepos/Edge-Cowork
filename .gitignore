@@ -38,6 +38,9 @@ DerivedData/
 xcuserdata/
 
 # --- Stray dev artifacts (real app storage is ~/.edgecowork/, outside repo) --
+# Dev/test runs point EDGE_DATA_DIR here so sessions and settings from
+# manual testing survive reboots without ever reaching the repo.
+/.devdata/
 *.sqlite
 *.db
 # Office lock files that appear next to open .docx/.xlsx/.pptx fixtures

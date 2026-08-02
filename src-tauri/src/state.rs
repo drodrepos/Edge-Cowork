@@ -37,16 +37,31 @@ impl serde::Serialize for AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
-static NEXT_RUN_ID: AtomicU64 = AtomicU64::new(1);
-
 /// Identifies one run so a finishing run can only release its own claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunId(u64);
 
-/// Proof that this run owns its session's slot in the run table.
+/// Runs currently in flight, by session id, tagged so a late finisher
+/// cannot evict a newer run's handle.
+type RunTable = Arc<Mutex<HashMap<String, (RunId, CancellationToken)>>>;
+
+/// Proof that this run owns its session's slot in the run table. The claim
+/// is released on drop, so no path out of a run — early return, `?`, panic
+/// unwind — can leave the session stuck reporting "already working".
 pub struct RunGuard {
     session_id: String,
     id: RunId,
+    table: RunTable,
+}
+
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.table.lock()
+            && table.get(&self.session_id).map(|(id, _)| *id) == Some(self.id)
+        {
+            table.remove(&self.session_id);
+        }
+    }
 }
 
 pub struct AppState {
@@ -55,9 +70,8 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     settings: Mutex<AppSettings>,
     profiles: Mutex<Vec<Profile>>,
-    /// Runs currently in flight, by session id, tagged so a late finisher
-    /// cannot evict a newer run's handle.
-    running: Mutex<HashMap<String, (RunId, CancellationToken)>>,
+    running: RunTable,
+    next_run_id: AtomicU64,
 }
 
 impl AppState {
@@ -74,7 +88,8 @@ impl AppState {
             secrets: Arc::new(KeychainStore),
             settings: Mutex::new(settings),
             profiles: Mutex::new(profiles),
-            running: Mutex::new(HashMap::new()),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            next_run_id: AtomicU64::new(1),
             root,
         })
     }
@@ -87,11 +102,11 @@ impl AppState {
             .clone())
     }
 
-    pub fn appearance(&self) -> Result<Appearance, Box<dyn std::error::Error>> {
+    pub fn appearance(&self) -> AppResult<Appearance> {
         Ok(self
             .settings
             .lock()
-            .map_err(|_| "settings lock poisoned")?
+            .map_err(|_| AppError::Message("settings lock poisoned".into()))?
             .appearance)
     }
 
@@ -151,7 +166,8 @@ impl AppState {
     /// Claim the right to run this session. Refuses when a run is already in
     /// flight: two runtimes on one session would interleave writes into the
     /// same log, and the second registration would orphan the first one's
-    /// stop handle, leaving Stop dead.
+    /// stop handle, leaving Stop dead. The returned guard releases the claim
+    /// when dropped.
     pub fn register_run(&self, session_id: &str, token: CancellationToken) -> AppResult<RunGuard> {
         let mut guard = self
             .running
@@ -162,21 +178,13 @@ impl AppState {
                 "This task is already working. Wait for it to finish, or stop it first.".into(),
             ));
         }
-        let id = RunId(NEXT_RUN_ID.fetch_add(1, Ordering::Relaxed));
+        let id = RunId(self.next_run_id.fetch_add(1, Ordering::Relaxed));
         guard.insert(session_id.to_string(), (id, token));
         Ok(RunGuard {
             session_id: session_id.to_string(),
             id,
+            table: Arc::clone(&self.running),
         })
-    }
-
-    /// Release a run's claim, but only if it still owns the slot.
-    pub fn finish_run(&self, guard: &RunGuard) {
-        if let Ok(mut table) = self.running.lock()
-            && table.get(&guard.session_id).map(|(id, _)| *id) == Some(guard.id)
-        {
-            table.remove(&guard.session_id);
-        }
     }
 
     /// Cancel an in-flight run. Returns false when nothing was running.

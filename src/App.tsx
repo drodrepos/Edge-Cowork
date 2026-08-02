@@ -1,23 +1,52 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
 import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
+import { dismissTopLayer } from "@/lib/escapeStack";
 import "./App.css";
 
 export default function App() {
   const { ready, settings } = useAppStore();
   const bootstrap = useAppStore((s) => s.bootstrap);
   const createSession = useAppStore((s) => s.createSession);
+  const setProfileFilter = useAppStore((s) => s.setProfileFilter);
   const openSession = useTaskStore((s) => s.open);
   const sessionId = useTaskStore((s) => s.sessionId);
   const [showSettings, setShowSettings] = useState(false);
   const [bootError, setBootError] = useState<string | null>(null);
+  const clearSearch = useRef<(() => void) | null>(null);
+  const registerClearSearch = useCallback((clear: () => void) => {
+    clearSearch.current = clear;
+  }, []);
 
   useEffect(() => {
     bootstrap().catch((e) => setBootError(String(e)));
   }, [bootstrap]);
+
+  // ⌘, opens Settings, as on every Mac.
+  //
+  // Escape closes exactly one layer, the innermost one. Anything that owns
+  // dismissable state — an open editor, a rename field, a Radix menu —
+  // handles the key and marks it consumed; only an unclaimed Escape reaches
+  // Settings itself. Without this, Escape inside a half-filled model editor
+  // tore down the whole panel and discarded the draft.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey && e.key === ",") {
+        e.preventDefault();
+        setShowSettings(true);
+      }
+      if (e.key === "Escape" && !e.defaultPrevented) {
+        // An open editor claims Escape first, wherever focus happens to be.
+        if (dismissTopLayer()) return;
+        setShowSettings(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Follow the appearance setting, resolving "system" against the OS.
   useEffect(() => {
@@ -36,6 +65,11 @@ export default function App() {
     const session = await createSession();
     await openSession(session.id);
     setShowSettings(false);
+    // Both filters have to go, or the task just created is missing from the
+    // list it was added to: the search box hides it by title, and a profile
+    // filter set to anything but the active profile hides it by owner.
+    clearSearch.current?.();
+    setProfileFilter(null);
   };
 
   if (bootError) {
@@ -50,7 +84,12 @@ export default function App() {
   if (!ready) return <div className="ec-boot" />;
 
   return (
-    <div className="ec-app">
+    // The desk layout: the warm backdrop fills the window and the sidebar
+    // lives directly on it; the conversation surface is the one card
+    // floating on top. The backdrop doubles as a window drag handle — Tauri
+    // only starts a drag when the clicked element itself carries the
+    // attribute, so clicks on children are unaffected.
+    <div className="ec-app" data-tauri-drag-region>
       <Sidebar
         activeSessionId={sessionId}
         onOpenSession={(id) => {
@@ -58,7 +97,10 @@ export default function App() {
           void openSession(id);
         }}
         onNewTask={() => void newTask()}
-        onOpenSettings={() => setShowSettings(true)}
+        // The gear is a toggle: opening and closing from the same corner
+        // beats a trip across the window to the X.
+        onOpenSettings={() => setShowSettings((open) => !open)}
+        registerClearSearch={registerClearSearch}
       />
       <main className="ec-app__main">
         <TaskView onOpenSettings={() => setShowSettings(true)} />

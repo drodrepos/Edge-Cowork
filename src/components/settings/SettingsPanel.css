@@ -12,7 +12,9 @@
   align-items: center;
   justify-content: space-between;
   height: 38px;
-  padding: 0 var(--s2) 0 84px; /* clears the traffic lights */
+  /* The card no longer sits under the traffic lights — they live over the
+     sidebar's desk area now. */
+  padding: 0 var(--s2) 0 var(--s4);
   border-bottom: 1px solid var(--border-hairline);
 }
 .ec-settings__title {

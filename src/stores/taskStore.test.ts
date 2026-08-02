@@ -43,6 +43,7 @@ const assistantWithCall = (id: string, callId: string): SessionEntry => ({
   content: null,
   tool_calls: [{ id: callId, name: "write_file", arguments: {} }],
   model: "m",
+  interrupted: false,
 });
 
 beforeEach(() => {
@@ -55,7 +56,7 @@ describe("toItems", () => {
     // The ordering is the point: the approval_request for c1 comes *after*
     // the assistant entry that announced it.
     const entries: SessionEntry[] = [
-      { t: "user", id: "u1", ts: 1, content: "write it" },
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       assistantWithCall("a1", "c1"),
       {
         t: "approval_request",
@@ -89,6 +90,7 @@ describe("toItems", () => {
           { id: "c3", name: "delete_path", arguments: {} },
         ],
         model: "m",
+        interrupted: false,
       },
       {
         t: "tool",
@@ -109,11 +111,118 @@ describe("toItems", () => {
 
     const actions = items[0].actions ?? [];
     expect(actions.map((a) => a.status)).toEqual(["error", "ok", "denied"]);
+    // A sandbox refusal names itself instead of reading as a malfunction.
+    expect(actions[0].note).toBe("outside allowed folders");
+  });
+
+  it("does not let an older call's outcome leak into a later turn", () => {
+    // Models reuse tool-call ids. Keyed globally, the second turn showed the
+    // first call's red "failed" even though its own call never ran.
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      assistantWithCall("a1", "c1"),
+      {
+        t: "approval_request",
+        id: "r1",
+        call_id: "c1",
+        tool: "write_file",
+        summary: "Write first.md",
+        risk: "write",
+      },
+      { t: "tool", call_id: "c1", name: "write_file", status: "error", result: {} },
+      { t: "user", id: "u2", ts: 3, content: "again", queued: false },
+      assistantWithCall("a2", "c1"),
+      {
+        t: "approval_request",
+        id: "r2",
+        call_id: "c1",
+        tool: "write_file",
+        summary: "Write second.md",
+        risk: "write",
+      },
+    ]);
+
+    const turns = items.filter((i) => i.kind === "assistant");
+    expect(turns[0].actions?.[0]).toMatchObject({
+      summary: "Write first.md",
+      status: "error",
+    });
+    // The second call is still awaiting a decision: no outcome yet.
+    expect(turns[1].actions?.[0]).toMatchObject({ summary: "Write second.md" });
+    expect(turns[1].actions?.[0].status).toBeUndefined();
+  });
+
+  it("pairs duplicate ids in one turn with their own outcomes", () => {
+    // A model can announce the same id twice in a single turn. Keyed by id,
+    // both rows read the last result — a finished read flipping red seconds
+    // later when a write failed.
+    const items = toItems([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          { id: "c1", name: "read_file", arguments: {} },
+          { id: "c1", name: "write_file", arguments: {} },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      {
+        t: "tool",
+        call_id: "c1",
+        name: "write_file",
+        status: "error",
+        result: { error: { type: "io_error" } },
+      },
+    ]);
+
+    const actions = items[0].actions ?? [];
+    expect(actions.map((a) => a.status)).toEqual(["ok", "error"]);
+    expect(actions[1].note).toBe("couldn't read or write the file");
+  });
+
+  it("names every tool error, not just the sandbox one", () => {
+    const items = toItems([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          { id: "c1", name: "write_file", arguments: {} },
+          { id: "c2", name: "write_file", arguments: {} },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      {
+        t: "tool",
+        call_id: "c1",
+        name: "write_file",
+        status: "error",
+        result: { error: { type: "invalid_arguments" } },
+      },
+      {
+        t: "tool",
+        call_id: "c2",
+        name: "write_file",
+        status: "error",
+        result: { error: { type: "something_new" } },
+      },
+    ]);
+
+    const actions = items[0].actions ?? [];
+    expect(actions[0].note).toBe("the request was malformed");
+    // An unknown type still reads as a failure rather than as undefined.
+    expect(actions[1].note).toBe("failed");
   });
 
   it("omits an interrupted turn that produced nothing", () => {
     const items = toItems([
-      { t: "user", id: "u1", ts: 1, content: "go" },
+      { t: "user", id: "u1", ts: 1, content: "go", queued: false },
       {
         t: "assistant",
         id: "a1",
@@ -134,13 +243,15 @@ describe("open", () => {
     const slow = deferred<SessionEntry[]>();
     (api.getTranscript as Mock)
       .mockImplementationOnce(() => slow.promise)
-      .mockResolvedValueOnce([{ t: "user", id: "b1", ts: 1, content: "from B" }]);
+      .mockResolvedValueOnce([
+        { t: "user", id: "b1", ts: 1, content: "from B", queued: false },
+      ]);
 
     const first = useTaskStore.getState().open("A");
     await useTaskStore.getState().open("B");
 
     // A's read now lands, late.
-    slow.resolve([{ t: "user", id: "a1", ts: 1, content: "from A" }]);
+    slow.resolve([{ t: "user", id: "a1", ts: 1, content: "from A", queued: false }]);
     await first;
 
     expect(useTaskStore.getState().sessionId).toBe("B");
@@ -149,7 +260,7 @@ describe("open", () => {
 
   it("restores a parked approval card from the log", async () => {
     (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write it" },
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       assistantWithCall("a1", "c1"),
       {
         t: "approval_request",
@@ -166,6 +277,96 @@ describe("open", () => {
     expect(state.status).toBe("awaiting_approval");
     expect(state.pendingApproval?.requestId).toBe("r1");
     expect(state.pendingApproval?.canRemember).toBe(true);
+  });
+
+  it("restores the newer card when a call id repeats", async () => {
+    // The engine parks on the second request; the UI must show its card
+    // rather than treating the first call's result as an answer.
+    (api.getTranscript as Mock).mockResolvedValue([
+      assistantWithCall("a1", "c1"),
+      {
+        t: "approval_request",
+        id: "r1",
+        call_id: "c1",
+        tool: "write_file",
+        summary: "Write first.md",
+        risk: "write",
+      },
+      { t: "tool", call_id: "c1", name: "write_file", status: "ok", result: {} },
+      assistantWithCall("a2", "c1"),
+      {
+        t: "approval_request",
+        id: "r2",
+        call_id: "c1",
+        tool: "write_file",
+        summary: "Write second.md",
+        risk: "write",
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_approval");
+    expect(state.pendingApproval?.requestId).toBe("r2");
+  });
+
+  it("restores a parked question card from the log", async () => {
+    // The engine parks on ask_user and the frontend rebuilt only approvals,
+    // so the session reopened looking idle with no way to answer.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "help me", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          {
+            id: "q1",
+            name: "ask_user",
+            arguments: {
+              questions: [
+                {
+                  question: "Which format?",
+                  header: "Format",
+                  options: [
+                    { label: "PDF", description: "Portable" },
+                    { label: "DOCX", description: "Editable" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_answer");
+    expect(state.pendingQuestions?.questions[0].question).toBe("Which format?");
+    expect(state.pendingApproval).toBeNull();
+  });
+
+  it("treats an answered question as settled", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [{ id: "q1", name: "ask_user", arguments: { questions: [] } }],
+        model: "m",
+        interrupted: false,
+      },
+      { t: "tool", call_id: "q1", name: "ask_user", status: "ok", result: {} },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().status).toBe("idle");
+    expect(useTaskStore.getState().pendingQuestions).toBeNull();
   });
 
   it("marks a pending deletion as destructive and not rememberable", async () => {
@@ -239,6 +440,33 @@ describe("running a turn", () => {
     // A's transcript must not overwrite what B is showing.
     expect(useTaskStore.getState().sessionId).toBe("B");
     expect(useTaskStore.getState().items).toEqual([]);
+  });
+
+  it("stamps only the newest row when a call id repeats mid-run", async () => {
+    // Models reuse ids. Matching every row made a finished action flip to a
+    // later action's outcome — a completed read turning red because a write
+    // failed afterwards.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+
+    let emit: (event: AgentEvent) => void = () => {};
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return new Promise(() => {}); // stays running
+    });
+
+    void useTaskStore.getState().send("go");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    emit({ type: "toolStarted", callId: "c1", tool: "read_file", summary: "Read notes.md" });
+    emit({ type: "toolFinished", callId: "c1", status: "ok", summary: "Read notes.md" });
+    emit({ type: "toolStarted", callId: "c1", tool: "write_file", summary: "Write report.md" });
+    emit({ type: "toolFinished", callId: "c1", status: "error", summary: "Write report.md" });
+
+    const rows = useTaskStore.getState().liveActions;
+    expect(rows.map((r) => r.summary)).toEqual(["Read notes.md", "Write report.md"]);
+    expect(rows.map((r) => r.status)).toEqual(["ok", "error"]);
   });
 
   it("keeps the session parked when a run stops on an approval", async () => {

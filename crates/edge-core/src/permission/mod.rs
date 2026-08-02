@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// User-facing supervision modes ("Ask every time" / "Ask to make changes").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum PermissionMode {
     /// Every action shows an approval card before it runs.
     AskEveryTime,
@@ -22,8 +23,9 @@ pub enum PermissionMode {
 }
 
 /// Risk classification carried by every tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum RiskTier {
     Read,
     Write,

@@ -13,13 +13,15 @@ use crate::storage::{new_id, now_ms};
 /// prompt on a small-context local model; the UI shows the same limit.
 pub const MAX_INSTRUCTIONS: usize = 2000;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct Profile {
     pub id: String,
     pub name: String,
     /// Prepended to every task run under this profile.
     #[serde(default)]
     pub instructions: String,
+    #[ts(type = "number")]
     pub created_at: u64,
 }
 

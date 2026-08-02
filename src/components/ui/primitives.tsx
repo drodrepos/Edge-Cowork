@@ -1,5 +1,6 @@
 /** Small shared building blocks. Everything visual comes from tokens. */
 
+import * as Dialog from "@radix-ui/react-dialog";
 import type { LucideIcon } from "lucide-react";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import "./primitives.css";
@@ -108,6 +109,54 @@ export function SegmentedControl<T extends string>({
         </button>
       ))}
     </div>
+  );
+}
+
+/**
+ * A modal yes/no for actions that destroy something the app cannot get
+ * back. Focus lands on Cancel (first focusable), and Escape or a click
+ * outside also cancels — destruction only happens by explicit choice.
+ */
+export function ConfirmDialog({
+  open,
+  title,
+  body,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+}: {
+  open: boolean;
+  title: string;
+  body: string;
+  confirmLabel: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onCancel();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="ec-dialog__overlay" />
+        <Dialog.Content className="ec-dialog">
+          <Dialog.Title className="ec-dialog__title">{title}</Dialog.Title>
+          <Dialog.Description className="ec-dialog__body">
+            {body}
+          </Dialog.Description>
+          <div className="ec-dialog__actions">
+            <Button variant="outline" onClick={onCancel}>
+              Cancel
+            </Button>
+            <Button variant="danger" onClick={onConfirm}>
+              {confirmLabel}
+            </Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }
 

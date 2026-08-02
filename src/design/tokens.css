@@ -17,10 +17,11 @@
   --border-hairline: #e1e1e1;
   --border-strong: #c8c8c6;
 
-  /* Text */
+  /* Text. Tertiary must stay readable on the desk (#E9E9E7), not just on
+     white — it labels permanent chrome, not disposable hints. */
   --text-primary: #1a1a1a;
-  --text-secondary: #616161;
-  --text-tertiary: #8a8886;
+  --text-secondary: #57554f;
+  --text-tertiary: #75736f;
 
   /* Accent — filled buttons, focus, progress ticks */
   --accent: #242424;
@@ -30,8 +31,10 @@
   --danger: #b42318;
   --danger-bg: rgba(180, 35, 24, 0.08);
 
-  /* Elevation: light mode leans on shadow, dark mode on borders */
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.05), 0 8px 24px rgba(0, 0, 0, 0.06);
+  /* Elevation: light mode leans on shadow, dark mode on borders. The card
+     shadow must read as real lift against the backdrop — it is the whole
+     point of the desk layout. */
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.07), 0 10px 32px rgba(0, 0, 0, 0.09);
   --shadow-popover: 0 2px 6px rgba(0, 0, 0, 0.08), 0 12px 32px rgba(0, 0, 0, 0.12);
   --focus-ring: 0 0 0 3px rgba(36, 36, 36, 0.25);
 
@@ -71,8 +74,8 @@
   --border-strong: #4a4a48;
 
   --text-primary: #f5f5f4;
-  --text-secondary: #a6a6a4;
-  --text-tertiary: #6e6e6c;
+  --text-secondary: #b4b4b2;
+  --text-tertiary: #8e8e8c;
 
   --accent: #f5f5f4;
   --accent-fg: #1a1a1a;

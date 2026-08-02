@@ -16,6 +16,13 @@ import type {
   SessionMeta,
 } from "@/ipc/types";
 
+/**
+ * Bumped by every local mutation and by each scan that starts. A scan whose
+ * epoch is stale when it resolves is discarded rather than overwriting newer
+ * state with an older snapshot of the disk.
+ */
+let listEpoch = 0;
+
 interface AppStore {
   ready: boolean;
   appVersion: string;
@@ -71,21 +78,34 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (settings) set({ settings: { ...settings, appearance } });
   },
 
-  refreshSessions: async () => set({ sessions: await api.listSessions() }),
+  /**
+   * Replace the list from disk. A scan takes a while, so any local change
+   * that lands while one is in flight wins: applying a snapshot taken before
+   * that change would resurrect a deleted task or hide a new one.
+   */
+  refreshSessions: async () => {
+    const startedAt = ++listEpoch;
+    const sessions = await api.listSessions();
+    if (startedAt !== listEpoch) return;
+    set({ sessions });
+  },
 
   createSession: async () => {
     const session = await api.createSession();
+    listEpoch += 1; // invalidate any scan started before this task existed
     set({ sessions: [session, ...get().sessions] });
     return session;
   },
 
   renameSession: async (id, title) => {
     const updated = await api.renameSession(id, title);
+    listEpoch += 1;
     set({ sessions: get().sessions.map((s) => (s.id === id ? updated : s)) });
   },
 
   deleteSession: async (id) => {
     await api.deleteSession(id);
+    listEpoch += 1;
     set({ sessions: get().sessions.filter((s) => s.id !== id) });
     // Deleting the session you are looking at has to close the view too,
     // or the transcript stays on screen with a composer that writes to a
@@ -124,6 +144,61 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setError: (message) => set({ error: message }),
 }));
+
+// Runs change what the sidebar shows — a send can retitle the session, and
+// settling updates its status and sort order on disk. Re-reading the list on
+// every run-state transition keeps the sidebar honest without threading
+// callbacks through the task store (which must not import this one back).
+//
+// The read walks every session's meta.json, so rapid transitions coalesce:
+// at most one scan in flight, plus one trailing scan if anything changed
+// while it ran. Dropping the trailing scan instead would leave the sidebar
+// missing a run's final title/status update whenever the last transition
+// landed mid-read.
+let refreshing = false;
+let trailing = false;
+let held = false;
+function refreshSoon() {
+  // A refresh re-sorts the list, which moves rows in the DOM. If the user is
+  // editing one, that reorder blurs the input and the blur handler commits a
+  // half-typed title. Hold refreshes until the edit is over.
+  if (refreshing || held) {
+    trailing = true;
+    return;
+  }
+  refreshing = true;
+  useAppStore
+    .getState()
+    .refreshSessions()
+    .catch(() => {
+      // A failed refresh keeps the current list; the next transition retries.
+    })
+    .finally(() => {
+      refreshing = false;
+      if (trailing) {
+        trailing = false;
+        refreshSoon();
+      }
+    });
+}
+useTaskStore.subscribe((state, prev) => {
+  if (state.status === prev.status) return;
+  if (!useAppStore.getState().ready) return;
+  refreshSoon();
+});
+
+/**
+ * Suspend sidebar refreshes while the user is editing a row, then run any
+ * refresh that was deferred. Held state is a UI concern, so it lives beside
+ * the subscription rather than in the store.
+ */
+export function holdSessionList(hold: boolean) {
+  held = hold;
+  if (!hold && trailing) {
+    trailing = false;
+    refreshSoon();
+  }
+}
 
 /** The model new tasks will use, if one is configured. */
 export function activeModel(settings: AppSettings | null): ModelConfig | null {

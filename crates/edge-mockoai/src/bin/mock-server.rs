@@ -33,18 +33,19 @@ async fn main() {
             "write_file",
             &serde_json::json!({"path": "/tmp/edge-mock-demo/notes.md", "content": "hello"}),
         ),
-        MockTurn::text("Hello — I'm the mock model. Everything here is scripted."),
-        // ~15s of streaming: a real window to press Stop in.
+        // Directly after the approval: ~15s of streaming, so both "the view
+        // follows a resumed run" and Stop are observable in one sequence.
         very_slow_text(
             "This reply arrives slowly, one word at a time, so that a stop can comfortably land somewhere in the middle of it rather than after it has already finished.",
             550,
         ),
+        MockTurn::text("Hello — I'm the mock model. Everything here is scripted."),
         MockTurn::text(
             "Here is **formatted** output:\n\n- first item\n- second item\n\n| Column | Value |\n| --- | --- |\n| rows | render |\n",
         ),
     ];
 
-    let server = MockServer::start_on(port, script).await;
+    let server = MockServer::start_on_looping(port, script).await;
     println!("mock model server listening on {}", server.base_url);
     println!("model id: mock-model");
     // Serve until killed.

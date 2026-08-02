@@ -1,7 +1,16 @@
-import { useState } from "react";
-import { MessageSquarePlus, MoreHorizontal, Settings, User } from "lucide-react";
-import { useAppStore } from "@/stores/appStore";
-import { IconButton } from "@/components/ui/primitives";
+import { useEffect, useRef, useState } from "react";
+import * as Menu from "@radix-ui/react-dropdown-menu";
+import {
+  Check,
+  MessageSquarePlus,
+  MoreHorizontal,
+  Search,
+  Settings,
+  User,
+} from "lucide-react";
+import type { SessionMeta } from "@/ipc/types";
+import { holdSessionList, useAppStore } from "@/stores/appStore";
+import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
 import "./Sidebar.css";
 
 export function Sidebar({
@@ -9,30 +18,91 @@ export function Sidebar({
   onOpenSession,
   onNewTask,
   onOpenSettings,
+  registerClearSearch,
 }: {
   activeSessionId: string | null;
   onOpenSession: (id: string) => void;
   onNewTask: () => void;
   onOpenSettings: () => void;
+  /** Lets the app clear the filter when it opens a task the filter hides. */
+  registerClearSearch?: (clear: () => void) => void;
 }) {
   const { sessions, profiles, profileFilter, activeProfileId } = useAppStore();
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
+  const setActiveProfile = useAppStore((s) => s.setActiveProfile);
   const renameSession = useAppStore((s) => s.renameSession);
   const deleteSession = useAppStore((s) => s.deleteSession);
-  const [menuFor, setMenuFor] = useState<string | null>(null);
+  const setError = useAppStore((s) => s.setError);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
+  const [query, setQuery] = useState("");
+  // Deleting a session removes its files from disk for good, so it is the
+  // one sidebar action that goes through a confirm dialog.
+  const [confirmDelete, setConfirmDelete] = useState<SessionMeta | null>(null);
 
-  const visible = profileFilter
-    ? sessions.filter((s) => s.profile_id === profileFilter)
-    : sessions;
+  const needle = query.trim().toLowerCase();
+  const visible = sessions.filter(
+    (s) =>
+      (!profileFilter || s.profile_id === profileFilter) &&
+      (!needle || s.title.toLowerCase().includes(needle)),
+  );
   const activeProfile = profiles.find((p) => p.id === activeProfileId);
   const profileName = (id: string) =>
     profiles.find((p) => p.id === id)?.name ?? "Unknown";
 
+  // The rename input takes focus itself once mounted; the menu's focus
+  // restoration is suppressed for that path (see onCloseAutoFocus below).
+  const renameRef = useRef<HTMLInputElement>(null);
+  const focusedFor = useRef<string | null>(null);
+  /** Set when a menu item was chosen, so dismissal keeps Radix's focus
+      restoration and only deliberate navigation suppresses it. */
+  const selectedRef = useRef(false);
+  useEffect(() => {
+    if (!renamingId) {
+      focusedFor.current = null;
+      return;
+    }
+    if (focusedFor.current === renamingId) return;
+    const id = requestAnimationFrame(() => {
+      const el = renameRef.current;
+      if (!el) return;
+      focusedFor.current = renamingId;
+      el.focus();
+      el.select();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [renamingId]);
+
+  // While a row is being edited, a background refresh must not re-sort the
+  // list out from under it: the reorder blurs the field and the blur commits.
+  useEffect(() => {
+    holdSessionList(renamingId !== null);
+    return () => holdSessionList(false);
+  }, [renamingId]);
+
+  // A new task must never be hidden behind a stale filter.
+  useEffect(() => {
+    registerClearSearch?.(() => setQuery(""));
+  }, [registerClearSearch]);
+
   const commitRename = async (id: string) => {
+    // Blur fires on cancel too; only a real change is worth an IPC write.
     const title = draftTitle.trim();
-    if (title) await renameSession(id, title);
+    const current = sessions.find((s) => s.id === id)?.title;
+    setRenamingId(null);
+    if (!title || title === current) return;
+    try {
+      await renameSession(id, title);
+    } catch (e) {
+      // The row silently kept its old name and the failure surfaced only as
+      // an unhandled rejection in the console.
+      setError(`Could not rename that task: ${e}`);
+    }
+  };
+
+  const cancelRename = () => {
+    // Clear the draft first: the blur that follows must not commit it.
+    setDraftTitle("");
     setRenamingId(null);
   };
 
@@ -40,10 +110,29 @@ export function Sidebar({
     <aside className="ec-sidebar">
       <div className="ec-sidebar__drag" data-tauri-drag-region />
 
+      {/* "Edge" is the family mark, the second word names this product —
+          the weight contrast is what will tie Edge apps together. */}
+      <h1 className="ec-sidebar__brand">
+        <strong>Edge</strong> Cowork
+      </h1>
+
       <button className="ec-sidebar__new" onClick={onNewTask}>
-        <MessageSquarePlus size={16} strokeWidth={1.75} />
+        <MessageSquarePlus size={15} strokeWidth={1.75} />
         New task
       </button>
+
+      {/* Search only earns its space once there is history to lose. */}
+      {sessions.length > 0 ? (
+        <div className="ec-sidebar__search">
+          <Search size={13} strokeWidth={1.75} />
+          <input
+            value={query}
+            placeholder="Search tasks"
+            onChange={(e) => setQuery(e.target.value)}
+            aria-label="Search tasks"
+          />
+        </div>
+      ) : null}
 
       <div className="ec-sidebar__section">
         <span className="ec-sidebar__caption">Recents</span>
@@ -66,7 +155,9 @@ export function Sidebar({
 
       <nav className="ec-sidebar__list">
         {visible.length === 0 ? (
-          <p className="ec-sidebar__empty">No tasks yet.</p>
+          <p className="ec-sidebar__empty">
+            {sessions.length === 0 ? "No tasks yet." : "No tasks match."}
+          </p>
         ) : (
           visible.map((session) => (
             <div
@@ -76,13 +167,23 @@ export function Sidebar({
               {renamingId === session.id ? (
                 <input
                   className="ec-session__rename"
-                  autoFocus
+                  // Focus is taken in a layout effect, not with autoFocus:
+                  // the Radix menu restores focus to its trigger *after*
+                  // this input mounts, which blurred it instantly and
+                  // committed the rename before a key could be pressed.
+                  ref={renameRef}
                   value={draftTitle}
                   onChange={(e) => setDraftTitle(e.target.value)}
                   onBlur={() => commitRename(session.id)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") commitRename(session.id);
-                    if (e.key === "Escape") setRenamingId(null);
+                    if (e.key === "Escape") {
+                      // Claim the key so the window-level handler does not
+                      // also close Settings behind this field.
+                      e.preventDefault();
+                      e.stopPropagation();
+                      cancelRename();
+                    }
                   }}
                 />
               ) : (
@@ -101,47 +202,99 @@ export function Sidebar({
                 </button>
               )}
 
-              <IconButton
-                icon={MoreHorizontal}
-                label={`Actions for ${session.title}`}
-                className="ec-session__menu"
-                onClick={() => setMenuFor(menuFor === session.id ? null : session.id)}
-              />
-
-              {menuFor === session.id ? (
-                <div className="ec-session__popover" role="menu">
-                  <button
-                    onClick={() => {
-                      setRenamingId(session.id);
-                      setDraftTitle(session.title);
-                      setMenuFor(null);
+              <Menu.Root>
+                <Menu.Trigger asChild>
+                  <IconButton
+                    icon={MoreHorizontal}
+                    label={`Actions for ${session.title}`}
+                    className="ec-session__menu"
+                  />
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content
+                    className="ec-menu"
+                    align="end"
+                    sideOffset={4}
+                    // Suppress Radix's trigger-refocus only when an item was
+                    // chosen — those paths move focus deliberately (the
+                    // rename input, the confirm dialog) and the restore would
+                    // yank it back. Dismissing with Escape or a click outside
+                    // still returns focus to the trigger, so keyboard users
+                    // do not get dropped to the top of the document.
+                    onCloseAutoFocus={(e) => {
+                      if (!selectedRef.current) return;
+                      selectedRef.current = false;
+                      e.preventDefault();
                     }}
                   >
-                    Rename
-                  </button>
-                  <button
-                    className="is-danger"
-                    onClick={async () => {
-                      setMenuFor(null);
-                      await deleteSession(session.id);
-                    }}
-                  >
-                    Delete
-                  </button>
-                </div>
-              ) : null}
+                    <Menu.Item
+                      className="ec-menu__item"
+                      onSelect={() => {
+                        selectedRef.current = true;
+                        setRenamingId(session.id);
+                        setDraftTitle(session.title);
+                      }}
+                    >
+                      Rename
+                    </Menu.Item>
+                    <Menu.Item
+                      className="ec-menu__item is-danger"
+                      onSelect={() => {
+                        selectedRef.current = true;
+                        setConfirmDelete(session);
+                      }}
+                    >
+                      Delete…
+                    </Menu.Item>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>
             </div>
           ))
         )}
       </nav>
 
       <footer className="ec-sidebar__footer">
-        <span className="ec-sidebar__profile" title="Active profile">
-          <User size={14} strokeWidth={1.75} />
-          {activeProfile?.name ?? "No profile"}
-        </span>
+        {/* The active profile is always visible; clicking it switches. */}
+        <Menu.Root>
+          <Menu.Trigger asChild>
+            <button className="ec-sidebar__profile" title="Switch profile">
+              <User size={14} strokeWidth={1.75} />
+              {activeProfile?.name ?? "No profile"}
+            </button>
+          </Menu.Trigger>
+          <Menu.Portal>
+            <Menu.Content className="ec-menu" align="start" sideOffset={4}>
+              {profiles.map((profile) => (
+                <Menu.Item
+                  key={profile.id}
+                  className="ec-menu__item"
+                  onSelect={() => void setActiveProfile(profile.id)}
+                >
+                  <span className="ec-menu__grow">{profile.name}</span>
+                  {profile.id === activeProfileId ? (
+                    <Check size={13} strokeWidth={2} />
+                  ) : null}
+                </Menu.Item>
+              ))}
+            </Menu.Content>
+          </Menu.Portal>
+        </Menu.Root>
         <IconButton icon={Settings} label="Settings" onClick={onOpenSettings} />
       </footer>
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title="Delete this task?"
+        body={`“${confirmDelete?.title ?? ""}” and everything it saved will be removed from this Mac. This can’t be undone.`}
+        confirmLabel="Delete"
+        onCancel={() => setConfirmDelete(null)}
+        onConfirm={() => {
+          const target = confirmDelete;
+          setConfirmDelete(null);
+          if (target) void deleteSession(target.id);
+        }}
+      />
     </aside>
   );
 }

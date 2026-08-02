@@ -1,11 +1,13 @@
+/* The sidebar lives directly on the desk — no panel of its own, no border.
+   Rows and buttons sit on the backdrop the way a native macOS sidebar sits
+   on its window tint. */
 .ec-sidebar {
   display: flex;
   flex-direction: column;
   width: 264px;
   flex-shrink: 0;
-  padding: 0 var(--s2) var(--s2);
-  background: var(--bg-surface);
-  border-right: 1px solid var(--border-hairline);
+  padding: 0 var(--s3) var(--s2) var(--s1);
+  background: transparent;
 }
 
 /* Clears the traffic lights and gives the window a drag handle. */
@@ -14,22 +16,65 @@
   flex-shrink: 0;
 }
 
+/* The app's name anchors the desk; buttons stay quiet beneath it.
+   Weight contrast splits the family mark ("Edge") from the product word. */
+.ec-sidebar__brand {
+  margin: 0 0 var(--s3);
+  padding: 0 6px;
+  font-size: 16px;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+.ec-sidebar__brand strong {
+  font-weight: 700;
+}
+
+/* An affordance, not a monument: reads as a row, lights up on hover. */
 .ec-sidebar__new {
   display: flex;
   align-items: center;
   gap: var(--s2);
   width: 100%;
-  height: 32px;
-  padding: 0 10px;
-  margin-bottom: var(--s4);
-  border: 1px solid var(--border-hairline);
+  height: 30px;
+  padding: 0 6px;
+  margin-bottom: var(--s2);
   border-radius: var(--r-chip);
   font-size: 13px;
-  color: var(--text-primary);
+  color: var(--text-secondary);
 }
 .ec-sidebar__new:hover {
   background: var(--bg-hover);
+  color: var(--text-primary);
 }
+
+/* Inset search on the desk. */
+.ec-sidebar__search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px;
+  margin-bottom: var(--s3);
+  border-radius: var(--r-chip);
+  background: var(--bg-active);
+  color: var(--text-secondary);
+}
+.ec-sidebar__search input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  user-select: text;
+}
+.ec-sidebar__search input::placeholder {
+  color: var(--text-secondary);
+}
+/* No :focus override here — the global :focus-visible ring in base.css is
+   this field's only focus indicator, and a local `box-shadow: none` was
+   quietly outranking it. */
 
 .ec-sidebar__section {
   display: flex;
@@ -38,15 +83,17 @@
   gap: var(--s2);
   padding: 0 6px var(--s1);
 }
+/* These sit on the desk permanently — secondary, not tertiary. */
 .ec-sidebar__caption {
   font-size: 11px;
-  color: var(--text-tertiary);
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 .ec-sidebar__filter {
   max-width: 120px;
   border: none;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-size: 11px;
   text-align: right;
 }
@@ -63,7 +110,7 @@
   padding: var(--s3) 6px;
   margin: 0;
   font-size: 12px;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
 
 .ec-session {
@@ -75,8 +122,9 @@
 .ec-session:hover {
   background: var(--bg-hover);
 }
+/* On the desk, the open task reads as lifted — same surface as the card. */
 .ec-session.is-active {
-  background: var(--bg-raised);
+  background: var(--bg-surface);
 }
 
 .ec-session__open {
@@ -120,35 +168,11 @@
   flex-shrink: 0;
 }
 .ec-session:hover .ec-session__menu,
-.ec-session__menu:focus-visible {
+.ec-session__menu:focus-visible,
+/* Radix marks the trigger while its menu is open; the button must not
+   fade out from under an open menu. */
+.ec-session__menu[data-state="open"] {
   opacity: 1;
-}
-
-.ec-session__popover {
-  position: absolute;
-  top: 100%;
-  right: 4px;
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  min-width: 132px;
-  padding: 4px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--r-chip);
-  box-shadow: var(--shadow-popover);
-}
-.ec-session__popover button {
-  padding: 6px 8px;
-  border-radius: 4px;
-  text-align: left;
-  font-size: 12px;
-}
-.ec-session__popover button:hover {
-  background: var(--bg-hover);
-}
-.ec-session__popover button.is-danger {
-  color: var(--danger);
 }
 
 .ec-sidebar__footer {
@@ -162,7 +186,13 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding-left: 6px;
+  padding: 4px 6px;
+  border-radius: var(--r-chip);
   font-size: 12px;
   color: var(--text-secondary);
+}
+.ec-sidebar__profile:hover,
+.ec-sidebar__profile[data-state="open"] {
+  background: var(--bg-hover);
+  color: var(--text-primary);
 }

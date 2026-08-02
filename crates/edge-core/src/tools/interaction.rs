@@ -19,13 +19,15 @@ pub const UPDATE_PLAN: &str = "update_plan";
 
 // ------------------------------------------------------------------ ask_user
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct AskOption {
     pub label: String,
     pub description: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct AskQuestion {
     pub question: String,
     pub header: String,
@@ -34,7 +36,8 @@ pub struct AskQuestion {
     pub multi_select: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct AskUserArgs {
     pub questions: Vec<AskQuestion>,
 }
@@ -136,7 +139,8 @@ impl Tool for AskUser {
 
 // --------------------------------------------------------------- update_plan
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     Pending,
@@ -144,7 +148,8 @@ pub enum StepStatus {
     Done,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct PlanStep {
     pub title: String,
     pub status: StepStatus,

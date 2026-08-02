@@ -12,12 +12,13 @@ use crate::tools::interaction::{AskUserArgs, PlanStep};
 /// `rename_all_fields` renames the payload fields. With only the first, the
 /// tag is camelCase while the fields stay snake_case, and every multi-word
 /// field silently reads as undefined in the frontend.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
 #[serde(
     tag = "type",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum AgentEvent {
     TurnStarted {
         turn_id: String,
@@ -41,6 +42,7 @@ pub enum AgentEvent {
         tool: String,
         tier: RiskTier,
         summary: String,
+        #[ts(type = "unknown")]
         args: Value,
         destructive: bool,
         can_remember: bool,
@@ -51,13 +53,17 @@ pub enum AgentEvent {
     },
     Progress {
         steps: Vec<PlanStep>,
+        // Omitted from the wire when None, so the TS side sees it as absent
+        // rather than null.
         #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
         note: Option<String>,
     },
     TaskState {
         state: SessionStatus,
     },
     TurnFinished {
+        #[ts(type = "number")]
         duration_ms: u64,
         action_count: u32,
     },

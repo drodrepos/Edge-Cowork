@@ -26,7 +26,8 @@ struct ModelEntry {
     id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct DiscoveredEndpoint {
     pub base_url: String,
     pub model_ids: Vec<String>,

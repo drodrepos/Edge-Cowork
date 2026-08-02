@@ -40,10 +40,13 @@ pub enum RuntimeError {
     InvalidState(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
     pub model: String,
     pub temperature: Option<f64>,
+    /// Custom instructions from the session's profile, already capped by
+    /// [`crate::storage::profiles::Profile::effective_instructions`].
+    pub profile_instructions: String,
 }
 
 #[derive(Debug, Clone)]
@@ -272,9 +275,12 @@ impl SessionRuntime {
         if self.pending.is_some() {
             return Ok(self.status);
         }
+        // Only the clock starts here. The action counter must NOT reset:
+        // resolve_approval executes the approved call before entering this
+        // loop, and zeroing the counter here erased that work from the
+        // "Worked for … · N actions" receipt.
         if self.run_start.is_none() {
             self.run_start = Some(Instant::now());
-            self.run_actions = 0;
         }
         // A Stop only ends the run it interrupted; the next one starts with a
         // live token, or every later turn would abort before reading a byte.
@@ -324,6 +330,9 @@ impl SessionRuntime {
                 action_count: self.run_actions,
             });
         }
+        // The counter resets when a run ends, not when one starts, so work
+        // done on the resume path (before the loop is entered) still counts.
+        self.run_actions = 0;
         Ok(SessionStatus::Idle)
     }
 
@@ -341,6 +350,7 @@ impl SessionRuntime {
                 .map(|p| p.to_string_lossy().into_owned())
                 .collect(),
             permission_mode: self.gate.mode(),
+            profile_instructions: &self.config.profile_instructions,
         });
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(replayed.messages.clone());
@@ -647,7 +657,12 @@ impl SessionRuntime {
             prior_decision,
         }) = self.pending.take()
         else {
-            return Err(RuntimeError::InvalidState("no approval is pending".into()));
+            // Reached when a card is answered that the engine no longer
+            // considers open — the user needs a next step, not an internal
+            // state name.
+            return Err(RuntimeError::InvalidState(
+                "This request was already answered. Send a message to carry on.".into(),
+            ));
         };
 
         // Crash-window replays skip re-writing a decision that's already on

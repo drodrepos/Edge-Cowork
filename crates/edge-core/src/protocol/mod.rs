@@ -18,10 +18,12 @@ pub struct ToolDef {
 /// A tool call the model asked for. `arguments` is already parsed; the
 /// provider layer is responsible for tolerating fragmented/partial JSON and
 /// only yielding calls whose arguments parse.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
+    #[ts(type = "unknown")]
     pub arguments: serde_json::Value,
 }
 
@@ -93,14 +95,18 @@ pub struct ChatRequest {
     pub context_window: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct Usage {
+    #[ts(type = "number")]
     pub input_tokens: u64,
+    #[ts(type = "number")]
     pub output_tokens: u64,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum StopReason {
     /// Normal end of a text-only response.
     EndTurn,

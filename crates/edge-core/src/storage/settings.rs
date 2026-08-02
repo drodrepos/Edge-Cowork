@@ -13,8 +13,9 @@ use crate::storage::new_id;
 use crate::storage::paths::DataRoot;
 use crate::storage::sessions::StorageError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum Appearance {
     Light,
     Dark,
@@ -23,8 +24,9 @@ pub enum Appearance {
 }
 
 /// Where a model runs. Drives the cloud/computer icon in the picker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum ModelKind {
     /// An OpenAI-compatible server on this machine.
     Local,
@@ -33,8 +35,9 @@ pub enum ModelKind {
 }
 
 /// How web search happens for a given model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum SearchMode {
     /// The harness runs searches with the user's search-provider key.
     Harness,
@@ -44,7 +47,8 @@ pub enum SearchMode {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct ModelConfig {
     pub id: String,
     /// What the user sees in the picker.
@@ -93,7 +97,8 @@ impl ModelConfig {
 }
 
 /// A web-search provider the user configured (split-key setups).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct SearchConfig {
     /// Adapter id: exa, brave, perplexity, tavily, parallel.
     pub provider: String,
@@ -101,7 +106,8 @@ pub struct SearchConfig {
     pub has_api_key: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct AppSettings {
     #[serde(default)]
     pub appearance: Appearance,

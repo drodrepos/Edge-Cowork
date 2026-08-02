@@ -18,9 +18,21 @@ use crate::script::{MockTurn, SseChunk};
 
 struct ServerState {
     turns: Vec<MockTurn>,
+    /// Wrap back to the first turn when the script runs out, instead of
+    /// holding on the last one. Tests script exact turn counts and want the
+    /// hold; the standalone server cycles for open-ended manual driving.
+    looping: bool,
     counter: AtomicUsize,
     requests: Mutex<Vec<serde_json::Value>>,
     rejections: Mutex<Vec<String>>,
+}
+
+/// Which scripted turn answers request `n`.
+fn turn_index(len: usize, n: usize, looping: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    if looping { n % len } else { n.min(len - 1) }
 }
 
 /// The message-shape rules OpenAI-compatible servers actually enforce:
@@ -102,17 +114,24 @@ pub struct MockServer {
 impl MockServer {
     /// Start on an ephemeral localhost port with the given script.
     pub async fn start(turns: Vec<MockTurn>) -> Self {
-        Self::bind(0, turns).await
+        Self::bind(0, turns, false).await
     }
 
     /// Start on a fixed port — for driving a real app build against it.
     pub async fn start_on(port: u16, turns: Vec<MockTurn>) -> Self {
-        Self::bind(port, turns).await
+        Self::bind(port, turns, false).await
     }
 
-    async fn bind(port: u16, turns: Vec<MockTurn>) -> Self {
+    /// Like [`MockServer::start_on`], but the script wraps around forever —
+    /// for manual sessions that outlive a fixed turn count.
+    pub async fn start_on_looping(port: u16, turns: Vec<MockTurn>) -> Self {
+        Self::bind(port, turns, true).await
+    }
+
+    async fn bind(port: u16, turns: Vec<MockTurn>, looping: bool) -> Self {
         let state = Arc::new(ServerState {
             turns,
+            looping,
             counter: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
             rejections: Mutex::new(Vec::new()),
@@ -184,12 +203,24 @@ async fn chat_completions(
     }
     state.requests.lock().await.push(body);
     let n = state.counter.fetch_add(1, Ordering::SeqCst);
-    let turn = state
+    let mut turn = state
         .turns
-        .get(n)
-        .or_else(|| state.turns.last())
+        .get(turn_index(state.turns.len(), n, state.looping))
         .cloned()
         .unwrap_or_else(|| MockTurn::text("(unscripted)"));
+
+    // A looping script replays the same turns forever, so its tool-call ids
+    // would repeat — something no real provider does, and which makes two
+    // different calls indistinguishable in the session log. Freshen them per
+    // request. Non-looping scripts play each turn once and keep the exact
+    // ids their author wrote, which tests assert on.
+    if state.looping {
+        for chunk in &mut turn.chunks {
+            if let SseChunk::ToolCallDelta { id: Some(id), .. } = chunk {
+                id.push_str(&format!("-{n}"));
+            }
+        }
+    }
 
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
     tokio::spawn(async move {
@@ -230,4 +261,26 @@ async fn chat_completions(
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(stream))
         .expect("build SSE response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::turn_index;
+
+    /// The standalone server promised "a repeating script" and instead held
+    /// on the last turn forever — a manual session could never see the
+    /// approval turn twice. Wrap and hold are now both explicit.
+    #[test]
+    fn looping_wraps_and_default_holds_on_last() {
+        // Hold (tests script exact turn counts).
+        assert_eq!(turn_index(4, 0, false), 0);
+        assert_eq!(turn_index(4, 3, false), 3);
+        assert_eq!(turn_index(4, 9, false), 3);
+        // Wrap (manual driving).
+        assert_eq!(turn_index(4, 4, true), 0);
+        assert_eq!(turn_index(4, 9, true), 1);
+        // Empty script never indexes.
+        assert_eq!(turn_index(0, 7, true), 0);
+        assert_eq!(turn_index(0, 7, false), 0);
+    }
 }

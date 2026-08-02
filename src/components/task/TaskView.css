@@ -112,7 +112,10 @@
   background: none;
 }
 .ec-prose table {
-  width: 100%;
+  /* Sized to content: a two-column table should not stretch across the
+     whole measure. Wide tables still cap at the column. */
+  width: fit-content;
+  max-width: 100%;
   margin-bottom: var(--s3);
   border-collapse: collapse;
   font-size: 13px;
@@ -159,6 +162,11 @@
   border-color: var(--danger);
   color: var(--danger);
 }
+/* A denial is the user's decision, not an error — mark it, calmly. */
+.ec-actions__dot.is-denied {
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
 .ec-actions__row.is-failed .ec-actions__label {
   color: var(--text-secondary);
 }
@@ -166,6 +174,9 @@
   flex-shrink: 0;
   font-size: 11px;
   color: var(--danger);
+}
+.ec-actions__note--denied {
+  color: var(--text-secondary);
 }
 .ec-actions__label {
   min-width: 0;

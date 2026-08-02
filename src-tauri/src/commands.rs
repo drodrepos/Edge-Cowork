@@ -12,7 +12,7 @@ use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::secrets::model_account;
 use edge_core::storage::profiles::Profile;
-use edge_core::storage::sessions::{SessionEntry, SessionMeta, SessionStatus};
+use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use serde::Serialize;
@@ -21,6 +21,12 @@ use tauri::{AppHandle, State};
 
 use crate::appearance;
 use crate::state::{AppError, AppResult, AppState};
+
+/// A blocking task failing to join means the closure panicked; surface it
+/// rather than pretending the work happened.
+fn join_err(e: tokio::task::JoinError) -> AppError {
+    AppError::Message(format!("background task failed: {e}"))
+}
 
 /// Everything the frontend needs on first paint, in one round trip.
 #[derive(Debug, Serialize)]
@@ -59,9 +65,15 @@ pub fn set_appearance(
 
 // --------------------------------------------------------------- sessions
 
+/// List sessions for the sidebar. On a blocking thread: this reads and parses
+/// every session's meta.json, and the frontend re-runs it on each run-state
+/// change — doing that on the main thread stutters the window mid-stream.
 #[tauri::command]
-pub fn list_sessions(state: State<'_, AppState>) -> AppResult<Vec<SessionMeta>> {
-    Ok(state.sessions.list()?)
+pub async fn list_sessions(state: State<'_, AppState>) -> AppResult<Vec<SessionMeta>> {
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || Ok(sessions.list()?))
+        .await
+        .map_err(join_err)?
 }
 
 #[tauri::command]
@@ -72,7 +84,7 @@ pub fn create_session(state: State<'_, AppState>, title: Option<String>) -> AppR
         .map(|m| m.label.clone())
         .unwrap_or_else(|| "(no model configured)".to_string());
     Ok(state.sessions.create(
-        title.as_deref().unwrap_or("New task"),
+        title.as_deref().unwrap_or(sessions::DEFAULT_TITLE),
         &state.active_profile_id()?,
         settings.last_permission_mode,
         &model_label,
@@ -95,39 +107,52 @@ pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResu
     Ok(state.sessions.delete(&session_id)?)
 }
 
+/// Read a session's full log. On a blocking thread because transcripts grow
+/// without bound and this runs on every session open — a synchronous command
+/// would do that file read on the main thread.
 #[tauri::command]
-pub fn get_transcript(
+pub async fn get_transcript(
     state: State<'_, AppState>,
     session_id: String,
 ) -> AppResult<Vec<SessionEntry>> {
-    Ok(state.sessions.entries(&session_id)?)
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || Ok(sessions.entries(&session_id)?))
+        .await
+        .map_err(join_err)?
 }
 
 // ------------------------------------------------------------------- runs
 
-/// Append a user message. Async so the append never blocks the UI thread,
-/// and deliberately does NOT build a runtime — replaying the log and reading
-/// the keychain just to write one line would freeze the window on every send.
+/// Append a user message. Deliberately does NOT build a runtime — replaying
+/// the log and reading the keychain just to write one line would freeze the
+/// window on every send. The file work runs on a blocking thread.
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, AppState>,
     session_id: String,
     content: String,
 ) -> AppResult<()> {
-    let queued = !matches!(
-        state.sessions.load_meta(&session_id)?.status,
-        SessionStatus::Idle
-    );
-    state.sessions.append(
-        &session_id,
-        &SessionEntry::User {
-            id: edge_core::storage::new_id(),
-            ts: edge_core::storage::now_ms(),
-            content,
-            queued,
-        },
-    )?;
-    Ok(())
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || {
+        let meta = sessions.load_meta(&session_id)?;
+        let queued = !matches!(meta.status, SessionStatus::Idle);
+        sessions.append(
+            &session_id,
+            &SessionEntry::User {
+                id: edge_core::storage::new_id(),
+                ts: edge_core::storage::now_ms(),
+                content: content.clone(),
+                queued,
+            },
+        )?;
+        // An unnamed session takes its title from the first thing the user
+        // asked for. Interim until agent-authored titles land; a failure
+        // here must not fail the send.
+        let _ = sessions.auto_title(&session_id, &sessions::derive_title(&content));
+        Ok(())
+    })
+    .await
+    .map_err(join_err)?
 }
 
 /// Drive the session until it goes idle or parks on an interaction,
@@ -137,7 +162,7 @@ pub async fn run_turn(
     state: State<'_, AppState>,
     session_id: String,
     on_event: Channel<AgentEvent>,
-) -> AppResult<String> {
+) -> AppResult<SessionStatus> {
     drive(&state, &session_id, on_event, Drive::Continue).await
 }
 
@@ -150,7 +175,7 @@ pub async fn resolve_approval(
     message: Option<String>,
     remember: bool,
     on_event: Channel<AgentEvent>,
-) -> AppResult<String> {
+) -> AppResult<SessionStatus> {
     drive(
         &state,
         &session_id,
@@ -173,7 +198,7 @@ pub async fn answer_question(
     session_id: String,
     answers: Option<serde_json::Value>,
     on_event: Channel<AgentEvent>,
-) -> AppResult<String> {
+) -> AppResult<SessionStatus> {
     drive(&state, &session_id, on_event, Drive::Answer { answers }).await
 }
 
@@ -191,14 +216,15 @@ enum Drive {
     },
 }
 
-/// The one place a run is started. Owns the run claim, the event forwarder,
-/// and the mapping from engine status to the string the frontend switches on.
+/// The one place a run is started. Owns the run claim and the event
+/// forwarder; the returned status serializes to the same snake_case string
+/// the frontend's SessionStatus union switches on.
 async fn drive(
     state: &State<'_, AppState>,
     session_id: &str,
     on_event: Channel<AgentEvent>,
     how: Drive,
-) -> AppResult<String> {
+) -> AppResult<SessionStatus> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
     let mut runtime = build_runtime(state, session_id, Some(tx))?;
 
@@ -224,21 +250,11 @@ async fn drive(
         Drive::Answer { answers } => runtime.answer_question(answers).await,
     };
 
-    state.finish_run(&claim);
+    drop(claim); // releases the session's run slot
     drop(runtime); // closes the sender so the forwarder can finish
     let _ = forwarder.await;
 
-    let status = outcome?;
-    Ok(status_name(status))
-}
-
-/// Serialize a status to the same snake_case string the frontend's
-/// SessionStatus union uses.
-fn status_name(status: SessionStatus) -> String {
-    serde_json::to_value(status)
-        .ok()
-        .and_then(|v| v.as_str().map(String::from))
-        .unwrap_or_else(|| "idle".into())
+    Ok(outcome?)
 }
 
 #[tauri::command]
@@ -288,6 +304,14 @@ fn build_runtime(
         RuntimeConfig {
             model: model.model.clone(),
             temperature: Some(model.temperature),
+            // The session's own profile, not whichever is active now: a
+            // task keeps the instructions it was started under.
+            profile_instructions: state
+                .profiles()?
+                .iter()
+                .find(|p| p.id == meta.profile_id)
+                .map(|p| p.effective_instructions())
+                .unwrap_or_default(),
         },
         events,
     )?)
@@ -354,14 +378,21 @@ pub fn save_model_config(
     })
 }
 
+/// Delete a model config, dropping its key with it rather than orphaning it
+/// in the keychain. Async because keychain calls can block on the OS, and a
+/// synchronous command would take that wait on the main thread.
 #[tauri::command]
-pub fn delete_model_config(
+pub async fn delete_model_config(
     state: State<'_, AppState>,
     config_id: String,
 ) -> AppResult<AppSettings> {
-    // Drop the key with the config it belonged to, rather than orphaning it
-    // in the keychain.
-    let _ = state.secrets.delete(&model_account(&config_id));
+    let secrets = state.secrets.clone();
+    let account = model_account(&config_id);
+    tokio::task::spawn_blocking(move || {
+        let _ = secrets.delete(&account);
+    })
+    .await
+    .map_err(join_err)?;
     state.update_settings(|s| {
         s.remove_model(&config_id);
         s.clone()
@@ -374,9 +405,9 @@ pub fn set_active_model(state: State<'_, AppState>, config_id: String) -> AppRes
 }
 
 /// Store (or clear) a model's API key. The key goes straight to the
-/// keychain; only the "a key exists" flag is written to settings.
-/// Async: a keychain write can raise an OS authorization prompt, and doing
-/// that on the UI thread freezes the window behind the dialog.
+/// keychain; only the "a key exists" flag is written to settings. The
+/// keychain call runs on a blocking thread: it can raise an OS authorization
+/// prompt and sit there as long as the dialog is up.
 #[tauri::command]
 pub async fn set_model_api_key(
     state: State<'_, AppState>,
@@ -384,19 +415,24 @@ pub async fn set_model_api_key(
     api_key: Option<String>,
 ) -> AppResult<AppSettings> {
     let account = model_account(&config_id);
-    let stored = match api_key.as_deref().map(str::trim) {
-        Some(key) if !key.is_empty() => {
-            state
-                .secrets
-                .set(&account, key)
-                .map_err(|e| AppError::Message(e.to_string()))?;
-            true
+    let key = api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let secrets = state.secrets.clone();
+    let stored = tokio::task::spawn_blocking(move || match key {
+        Some(key) => secrets
+            .set(&account, &key)
+            .map(|_| true)
+            .map_err(|e| AppError::Message(e.to_string())),
+        None => {
+            let _ = secrets.delete(&account);
+            Ok(false)
         }
-        _ => {
-            let _ = state.secrets.delete(&account);
-            false
-        }
-    };
+    })
+    .await
+    .map_err(join_err)??;
     state.update_settings(|s| {
         if let Some(model) = s.model_configs.iter_mut().find(|m| m.id == config_id) {
             model.has_api_key = stored;

@@ -27,29 +27,77 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
   const settings = useAppStore((s) => s.settings);
   const model = activeModel(settings);
 
-  const [draft, setDraft] = useState("");
+  // Unsent text belongs to the task it was typed in: switching away must
+  // neither destroy it nor carry it into another conversation.
+  const drafts = useRef(new Map<string, string>());
+  const [draft, setDraftText] = useState("");
+  const setDraft = (text: string) => {
+    if (sessionId) drafts.current.set(sessionId, text);
+    setDraftText(text);
+  };
+
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  /** Whether the view should chase the newest output. Scrolling up breaks
+      the chase so the user can read history mid-stream; returning to the
+      bottom resumes it. */
+  const followRef = useRef(true);
   const running = status === "running";
   const parked = Boolean(pendingApproval || pendingQuestions);
 
-  // Follow the output while it streams.
+  // Opening a task restores its own draft and starts at the bottom.
+  useEffect(() => {
+    followRef.current = true;
+    setDraftText(sessionId ? (drafts.current.get(sessionId) ?? "") : "");
+  }, [sessionId]);
+
+  // Answering a card means the user wants to watch what happens next, even
+  // if they had scrolled up to read the request before deciding.
+  useEffect(() => {
+    if (running) followRef.current = true;
+  }, [running]);
+
+  // Follow the output while it streams — but only when the user was already
+  // at the bottom. Pinning unconditionally made history unreadable while a
+  // long reply streamed.
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && followRef.current) el.scrollTop = el.scrollHeight;
   }, [items.length, streaming, liveActions.length, pendingApproval, pendingQuestions]);
+
+  // Grow the composer with its content. `field-sizing: content` does this
+  // in CSS on newer WebKit; this measurement covers the macOS 14 engines
+  // that predate it, and computes the same height where both apply.
+  useEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 220)}px`;
+  }, [draft]);
 
   const submit = async () => {
     const content = draft.trim();
     // The same guards the Send button enforces — the Enter path used to skip
     // the model check and send into a void.
     if (!content || running || parked || !sessionId || !model) return;
-    // Hold the text until the send is accepted, so a failure does not eat
-    // what the user typed.
+    // Sending means the user wants to see the reply land.
+    followRef.current = true;
+
+    // Clear now, not after the await: `send()` only settles when the whole
+    // run does — minutes later — and clearing then would wipe whatever had
+    // been typed since, in whichever task was open by then.
+    const target = sessionId;
+    drafts.current.delete(target);
+    setDraftText("");
+
     try {
       await send(content);
-      setDraft("");
     } catch {
-      // send() has already surfaced the reason; the draft stays put.
+      // The message never reached the log, so give the text back — unless
+      // something newer is already sitting in that task's composer.
+      if (drafts.current.get(target)) return;
+      drafts.current.set(target, content);
+      if (useTaskStore.getState().sessionId === target) setDraftText(content);
     }
   };
 
@@ -65,7 +113,15 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
     <section className="ec-task">
       <div className="ec-task__drag" data-tauri-drag-region />
 
-      <div className="ec-task__scroll" ref={scrollRef}>
+      <div
+        className="ec-task__scroll"
+        ref={scrollRef}
+        onScroll={() => {
+          const el = scrollRef.current;
+          if (!el) return;
+          followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+      >
         <div
           className={`ec-task__column${
             items.length === 0 && !streaming ? " ec-task__column--empty" : ""
@@ -158,6 +214,7 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
       <div className="ec-composer">
         <div className="ec-composer__column">
           <textarea
+            ref={inputRef}
             className="ec-composer__input selectable"
             placeholder={
               parked ? "Answer above to continue…" : "Describe the task…"
@@ -214,33 +271,44 @@ export function TaskView({ onOpenSettings }: { onOpenSettings: () => void }) {
 function ActionList({
   actions,
 }: {
-  actions: { callId: string; summary: string; status?: string }[];
+  actions: { callId: string; summary: string; status?: string; note?: string }[];
 }) {
   return (
     <ul className="ec-actions">
-      {actions.map((action) => {
+      {actions.map((action, index) => {
         // An action that failed or was refused must not look like one that
         // succeeded — this is the app reporting what it did to real files.
+        // The two non-success states carry different temperatures: a denial
+        // is the user's own decision (calm gray), a failure is something
+        // going wrong (red).
         const failed = action.status === "error";
         const denied = action.status === "denied";
         const done = action.status === "ok";
         return (
           <li
-            key={action.callId}
+            // Position, not call id: models reuse ids, and two rows sharing
+            // a React key mis-reconcile.
+            key={`${action.callId}-${index}`}
             className={`ec-actions__row${failed ? " is-failed" : ""}`}
           >
             <span
               className={`ec-actions__dot${done ? " is-done" : ""}${
                 failed ? " is-failed" : ""
-              }`}
+              }${denied ? " is-denied" : ""}`}
               aria-hidden
             >
               {done ? <Check size={11} strokeWidth={2.5} /> : null}
               {failed || denied ? <X size={11} strokeWidth={2.5} /> : null}
             </span>
             <span className="ec-actions__label">{action.summary}</span>
-            {failed ? <span className="ec-actions__note">failed</span> : null}
-            {denied ? <span className="ec-actions__note">not allowed</span> : null}
+            {failed ? (
+              <span className="ec-actions__note">{action.note ?? "failed"}</span>
+            ) : null}
+            {denied ? (
+              <span className="ec-actions__note ec-actions__note--denied">
+                not allowed
+              </span>
+            ) : null}
           </li>
         );
       })}

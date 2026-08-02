@@ -26,6 +26,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "sync", 
 tokio-util = "0.7"
 tracing = "0.1"
 trash = "5"
+# Generates src/ipc/generated/*.ts from the serde types, so the frontend's
+# view of the wire can never drift from what Rust actually serializes.
+ts-rs = "12"
 ulid = { version = "1", features = ["serde"] }
 walkdir = "2"
 

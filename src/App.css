@@ -1,14 +1,30 @@
+/* The desk layout: the backdrop is the environment, not a frame. The
+   sidebar sits directly on it (see Sidebar.css) and the conversation
+   surface is the one card floating on top. */
 .ec-app {
   display: flex;
   height: 100%;
-  background: var(--bg-surface);
+  padding: var(--s3);
+  background: var(--bg-backdrop);
 }
 
+/* The card. Shadow carries the elevation — no outline, an elevated sheet
+   rather than an outlined box. */
 .ec-app__main {
   position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
+  overflow: hidden;
+  border-radius: var(--r-card);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+}
+
+/* Dark mode has no usable shadow on a near-black desk; a hairline carries
+   the card's edge instead. */
+[data-theme="dark"] .ec-app__main {
+  border: 1px solid var(--border-hairline);
 }
 
 .ec-boot {
@@ -20,6 +36,7 @@
   height: 100%;
   padding: var(--s6);
   text-align: center;
+  background: var(--bg-backdrop);
   color: var(--text-secondary);
   font-size: 13px;
 }

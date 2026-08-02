@@ -41,6 +41,19 @@ jobs:
       - name: Test
         run: cargo test -p edge-core -p edge-mockoai
 
+      # The test run above also executes the ts-rs export_bindings tests,
+      # which regenerate src/ipc/generated from the serde types. Any
+      # difference now means the committed bindings had drifted from Rust.
+      - name: Bindings drift
+        run: |
+          if [ -n "$(git status --porcelain src/ipc/generated)" ]; then
+            git status --porcelain src/ipc/generated
+            git diff src/ipc/generated
+            echo "::error::TS bindings drifted — run 'npm run bindings' and commit."
+            exit 1
+          fi
+          echo "Bindings match the Rust types."
+
       # keyring falls back to an in-memory mock when no platform backend
       # feature is enabled — silently, and the app then loses every API key
       # it claims to have saved. Fail the build instead.

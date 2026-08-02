@@ -9,7 +9,7 @@
 
 import { useState } from "react";
 import { AlertTriangle, ShieldQuestion, Trash2 } from "lucide-react";
-import type { AskUserRequest, PendingApproval } from "@/ipc/types";
+import type { AskUserArgs, PendingApproval } from "@/ipc/types";
 import "./InteractionCards.css";
 
 export function ApprovalCard({
@@ -58,7 +58,12 @@ export function ApprovalCard({
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter") onRespond(false, { message: note || undefined });
-              if (e.key === "Escape") setDenying(false);
+              if (e.key === "Escape") {
+                // Back out of the note, nothing further.
+                e.preventDefault();
+                e.stopPropagation();
+                setDenying(false);
+              }
             }}
           />
           <div className="ec-card__actions">
@@ -105,7 +110,7 @@ export function QuestionCard({
   request,
   onAnswer,
 }: {
-  request: AskUserRequest;
+  request: AskUserArgs;
   onAnswer: (answers: Record<string, string> | null) => void;
 }) {
   const [chosen, setChosen] = useState<Record<string, string>>({});
@@ -157,7 +162,11 @@ export function QuestionCard({
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") e.currentTarget.blur();
-                  if (e.key === "Escape") setWriting(null);
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setWriting(null);
+                  }
                 }}
               />
             ) : (

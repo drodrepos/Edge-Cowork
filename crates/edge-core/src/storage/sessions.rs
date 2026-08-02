@@ -13,6 +13,43 @@ use crate::protocol::{StopReason, ToolCall, Usage};
 use crate::storage::paths::DataRoot;
 use crate::storage::{new_id, now_ms};
 
+/// The placeholder title new sessions start with. Whether a session may be
+/// retitled automatically is tracked by `SessionMeta::auto_titled`, never by
+/// comparing against this string.
+pub const DEFAULT_TITLE: &str = "New task";
+
+/// Sessions written before `auto_titled` existed carried the placeholder or
+/// a user title; treating them as auto-titled matches the old behaviour.
+fn default_auto_titled() -> bool {
+    true
+}
+
+/// Derive a sidebar title from a message: its first non-empty line, cut at
+/// a word boundary when it runs long. Interim until agent-authored titles;
+/// returns an empty string when the content has nothing usable.
+pub fn derive_title(content: &str) -> String {
+    const MAX_CHARS: usize = 48;
+    let line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if line.chars().count() <= MAX_CHARS {
+        return line.to_string();
+    }
+    let cut: String = line.chars().take(MAX_CHARS).collect();
+    // Break at a space if one falls in the back half; otherwise mid-word
+    // beats overflowing. The comparison must be in characters: `rfind`
+    // returns a *byte* offset, and on non-Latin text those run 2-4x the
+    // character count, so an early space looked late enough and titles were
+    // truncated to a word or two.
+    let cut = match cut.rfind(' ') {
+        Some(pos) if cut[..pos].chars().count() >= MAX_CHARS / 2 => &cut[..pos],
+        _ => cut.as_str(),
+    };
+    format!("{}…", cut.trim_end())
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("io error: {0}")]
@@ -30,8 +67,9 @@ pub enum StorageError {
     EntryNotFound(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum SessionStatus {
     Idle,
     Running,
@@ -40,7 +78,8 @@ pub enum SessionStatus {
     Interrupted,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct SessionMeta {
     pub id: String,
     pub title: String,
@@ -52,24 +91,33 @@ pub struct SessionMeta {
     /// The entry id in the parent session this branch was cut at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_entry_id: Option<String>,
+    /// True until the user names the session themselves. "Unnamed" has to be
+    /// state, not a magic title string: a user who types the placeholder
+    /// text had their deliberate choice overwritten on the next message.
+    #[serde(default = "default_auto_titled")]
+    pub auto_titled: bool,
     pub status: SessionStatus,
     pub permission_mode: PermissionMode,
     /// Display label of the model config used (not a secret).
     pub model_label: String,
+    #[ts(type = "number")]
     pub created_at: u64,
+    #[ts(type = "number")]
     pub updated_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum ToolResultStatus {
     Ok,
     Denied,
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum ApprovalOutcome {
     Approved,
     Denied,
@@ -77,11 +125,14 @@ pub enum ApprovalOutcome {
 
 /// One line of `session.jsonl`. Every state transition in a session is an
 /// appended entry; runtime state is always reconstructible by replay.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, ts_rs::TS)]
 #[serde(tag = "t", rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum SessionEntry {
     User {
         id: String,
+        // u64 crosses the wire as a JSON number, not a bigint.
+        #[ts(type = "number")]
         ts: u64,
         content: String,
         /// True if this message was sent while a run was in flight (UI
@@ -91,6 +142,7 @@ pub enum SessionEntry {
     },
     Assistant {
         id: String,
+        #[ts(type = "number")]
         ts: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<String>,
@@ -108,6 +160,9 @@ pub enum SessionEntry {
         call_id: String,
         name: String,
         status: ToolResultStatus,
+        // Opaque JSON payloads are `unknown` on the TS side: consumers must
+        // narrow before use, and no cross-crate JsonValue import is needed.
+        #[ts(type = "unknown")]
         result: serde_json::Value,
     },
     ApprovalRequest {
@@ -130,6 +185,7 @@ pub enum SessionEntry {
     },
     Event {
         kind: String,
+        #[ts(type = "unknown")]
         data: serde_json::Value,
     },
 }
@@ -182,6 +238,7 @@ impl SessionStore {
             project_id,
             parent_session_id: None,
             branch_entry_id: None,
+            auto_titled: true,
             status: SessionStatus::Idle,
             permission_mode,
             model_label: model_label.to_string(),
@@ -310,11 +367,26 @@ impl SessionStore {
         Ok(out)
     }
 
+    /// Rename a session. A title the user typed is theirs to keep, so this
+    /// also ends automatic titling — including when they happen to type the
+    /// placeholder text itself.
     pub fn rename(&self, id: &str, title: &str) -> Result<SessionMeta, StorageError> {
         let mut meta = self.load_meta(id)?;
         meta.title = title.to_string();
+        meta.auto_titled = false;
         self.save_meta(&meta)?;
         Ok(meta)
+    }
+
+    /// Give an unnamed session a title derived from its first message. Does
+    /// nothing once the user has named it themselves.
+    pub fn auto_title(&self, id: &str, title: &str) -> Result<(), StorageError> {
+        let mut meta = self.load_meta(id)?;
+        if !meta.auto_titled || title.is_empty() {
+            return Ok(());
+        }
+        meta.title = title.to_string();
+        self.save_meta(&meta)
     }
 
     pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<SessionMeta, StorageError> {
@@ -384,6 +456,8 @@ impl SessionStore {
             project_id: parent_meta.project_id.clone(),
             parent_session_id: Some(parent_id.to_string()),
             branch_entry_id: Some(entry_id.to_string()),
+            // A branch is given its title at creation, not derived later.
+            auto_titled: false,
             status: SessionStatus::Idle,
             permission_mode: parent_meta.permission_mode,
             model_label: parent_meta.model_label.clone(),
@@ -640,5 +714,86 @@ mod tests {
             s.branch(&parent.id, "nope", "b"),
             Err(StorageError::EntryNotFound(_))
         ));
+    }
+
+    /// "Unnamed" used to be the literal string "New task", so a user who
+    /// deliberately chose that title had it overwritten on their next
+    /// message. Naming a session — whatever the name — ends auto-titling.
+    #[test]
+    fn a_user_title_is_never_auto_replaced() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(DataRoot::at(tmp.path().into()));
+        let meta = store
+            .create(DEFAULT_TITLE, "p1", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        assert!(meta.auto_titled);
+
+        // Untouched: the first message names it.
+        store.auto_title(&meta.id, "Sort my downloads").unwrap();
+        assert_eq!(
+            store.load_meta(&meta.id).unwrap().title,
+            "Sort my downloads"
+        );
+
+        // Named by the user — even back to the placeholder text — and it sticks.
+        store.rename(&meta.id, DEFAULT_TITLE).unwrap();
+        store
+            .auto_title(&meta.id, "Something else entirely")
+            .unwrap();
+        let after = store.load_meta(&meta.id).unwrap();
+        assert_eq!(after.title, DEFAULT_TITLE);
+        assert!(!after.auto_titled);
+    }
+
+    #[test]
+    fn derive_title_takes_the_first_useful_line() {
+        assert_eq!(
+            derive_title("Summarize the Q3 report"),
+            "Summarize the Q3 report"
+        );
+        assert_eq!(
+            derive_title("\n\n  Sort my downloads folder  \nby file type"),
+            "Sort my downloads folder"
+        );
+        assert_eq!(derive_title("   \n\t\n"), "");
+    }
+
+    #[test]
+    fn derive_title_cuts_long_lines_at_a_word_boundary() {
+        let title = derive_title(
+            "Compare the vendor quotes in these three spreadsheets and tell me which one is cheapest overall",
+        );
+        assert_eq!(title, "Compare the vendor quotes in these three…");
+
+        // No convenient space: cut mid-word rather than overflow.
+        let title = derive_title(&"x".repeat(80));
+        assert_eq!(title.chars().count(), 49); // 48 + ellipsis
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn derive_title_counts_characters_not_bytes() {
+        // Multibyte content must not panic the slice or blow the budget.
+        let long = "café ".repeat(20);
+        let title = derive_title(&long);
+        assert!(title.chars().count() <= 49);
+        assert!(title.ends_with('…'));
+    }
+
+    /// Comparing `rfind`'s byte offset against a character budget made an
+    /// early space look like a late one on non-Latin text, cutting titles to
+    /// a word or two while equivalent English got the full 48.
+    #[test]
+    fn derive_title_does_not_cut_non_latin_text_short() {
+        // One space early on, then a long unbroken word: the space sits well
+        // inside the front half, so the cut must fall mid-word instead.
+        let cyrillic = format!("Проанализируй {}", "финансовыйотчёт".repeat(4));
+        let title = derive_title(&cyrillic);
+        let chars = title.chars().count();
+        assert!(
+            chars > 40,
+            "expected a full-length title, got {chars} chars: {title}"
+        );
+        assert!(title.chars().count() <= 49);
     }
 }

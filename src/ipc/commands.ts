@@ -14,6 +14,7 @@ import type {
   Profile,
   SessionEntry,
   SessionMeta,
+  SessionStatus,
 } from "./types";
 
 export const getBootstrap = () => invoke<Bootstrap>("get_bootstrap");
@@ -49,10 +50,10 @@ export const sendMessage = (sessionId: string, content: string) =>
 export function runTurn(
   sessionId: string,
   onEvent: (event: AgentEvent) => void,
-): Promise<string> {
+): Promise<SessionStatus> {
   const channel = new Channel<AgentEvent>();
   channel.onmessage = onEvent;
-  return invoke<string>("run_turn", { sessionId, onEvent: channel });
+  return invoke<SessionStatus>("run_turn", { sessionId, onEvent: channel });
 }
 
 /** Answer a parked approval and continue the run. */
@@ -60,10 +61,10 @@ export function resolveApproval(
   sessionId: string,
   decision: { approved: boolean; message?: string; remember?: boolean },
   onEvent: (event: AgentEvent) => void,
-): Promise<string> {
+): Promise<SessionStatus> {
   const channel = new Channel<AgentEvent>();
   channel.onmessage = onEvent;
-  return invoke<string>("resolve_approval", {
+  return invoke<SessionStatus>("resolve_approval", {
     sessionId,
     approved: decision.approved,
     message: decision.message ?? null,
@@ -80,10 +81,10 @@ export function answerQuestion(
   sessionId: string,
   answers: Record<string, string> | null,
   onEvent: (event: AgentEvent) => void,
-): Promise<string> {
+): Promise<SessionStatus> {
   const channel = new Channel<AgentEvent>();
   channel.onmessage = onEvent;
-  return invoke<string>("answer_question", {
+  return invoke<SessionStatus>("answer_question", {
     sessionId,
     answers,
     onEvent: channel,

@@ -32,6 +32,7 @@
     "active": true,
     "targets": ["dmg", "app"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns"],
+    "resources": ["icons/icon.icns", "icons/icon-dark.icns"],
     "copyright": "",
     "category": "Productivity",
     "shortDescription": "Agentic knowledge work on your own files",
