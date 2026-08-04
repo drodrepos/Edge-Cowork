@@ -190,6 +190,11 @@ textarea.ec-input {
 .ec-menu__item[data-highlighted] {
   background: var(--bg-hover);
 }
+.ec-menu__separator {
+  height: 1px;
+  margin: 4px;
+  background: var(--border-hairline);
+}
 .ec-menu__item.is-danger {
   color: var(--danger);
 }

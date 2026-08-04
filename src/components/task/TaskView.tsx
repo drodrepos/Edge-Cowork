@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check, Cloud, Monitor, Square, X } from "lucide-react";
+import { ArrowUp, Check, Cloud, Copy, Monitor, Square, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
@@ -150,8 +150,11 @@ export function TaskView({
 
           {shownItems.map((item) =>
             item.kind === "user" ? (
-              <div key={item.key} className="ec-msg ec-msg--user selectable">
-                {item.text}
+              <div key={item.key} className="ec-msg-group ec-msg-group--user">
+                <div className="ec-msg ec-msg--user selectable">{item.text}</div>
+                <div className="ec-msg__tools">
+                  <CopyButton text={item.text} label="Copy your message" />
+                </div>
               </div>
             ) : (
               <div key={item.key} className="ec-msg ec-msg--assistant">
@@ -167,6 +170,13 @@ export function TaskView({
                 ) : null}
                 {item.interrupted ? (
                   <span className="ec-msg__note">Stopped</span>
+                ) : null}
+                {/* Copies the reply as written — markdown, not the render.
+                    Action rows are the app's own receipts, so no copy. */}
+                {item.text ? (
+                  <div className="ec-msg__tools">
+                    <CopyButton text={item.text} label="Copy the reply" />
+                  </div>
                 ) : null}
               </div>
             ),
@@ -276,6 +286,53 @@ export function TaskView({
         </div>
       </div>
     </section>
+  );
+}
+
+function CopyButton({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Older WKWebView builds refuse the async clipboard API; the
+      // selection route still works everywhere.
+      const holder = document.createElement("textarea");
+      holder.value = text;
+      holder.setAttribute("readonly", "");
+      holder.style.position = "fixed";
+      holder.style.opacity = "0";
+      document.body.appendChild(holder);
+      holder.select();
+      document.execCommand("copy");
+      holder.remove();
+    }
+    setCopied(true);
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <button
+      className={`ec-msg__copy${copied ? " is-copied" : ""}`}
+      onClick={() => void copy()}
+      aria-label={label}
+      title={copied ? "Copied" : "Copy"}
+    >
+      {copied ? (
+        <Check size={13} strokeWidth={2} />
+      ) : (
+        <Copy size={13} strokeWidth={1.75} />
+      )}
+    </button>
   );
 }
 

@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/primitives";
 import "./SettingsPanel.css";
 
-type Pane = "models" | "profiles" | "appearance";
+export type Pane = "models" | "profiles" | "appearance";
 
 /**
  * Claim Escape while an editor is open, so it closes just that editor and
@@ -35,8 +35,21 @@ function useEscapeLayer(open: boolean, close: () => void) {
   }, [open]);
 }
 
-export function SettingsPanel({ onClose }: { onClose: () => void }) {
-  const [pane, setPane] = useState<Pane>("models");
+/**
+ * The open pane belongs to the app, not to this panel: surfaces elsewhere
+ * open Settings *on a pane they mean* — the profile switcher's "Manage
+ * profiles…", the composer's model chip — and that must work whether the
+ * panel is closed or already showing something else.
+ */
+export function SettingsPanel({
+  pane,
+  onSelectPane,
+  onClose,
+}: {
+  pane: Pane;
+  onSelectPane: (pane: Pane) => void;
+  onClose: () => void;
+}) {
   const appVersion = useAppStore((s) => s.appVersion);
   const panelRef = useRef<HTMLDivElement>(null);
 
@@ -76,7 +89,7 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
             <button
               key={value}
               className={`ec-settings__navitem${pane === value ? " is-active" : ""}`}
-              onClick={() => setPane(value)}
+              onClick={() => onSelectPane(value)}
             >
               {label}
             </button>

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
-import { SettingsPanel } from "@/components/settings/SettingsPanel";
+import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
 import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { dismissTopLayer } from "@/lib/escapeStack";
@@ -18,6 +18,10 @@ export default function App() {
   const openSession = useTaskStore((s) => s.open);
   const sessionId = useTaskStore((s) => s.sessionId);
   const [showSettings, setShowSettings] = useState(false);
+  // Which pane Settings shows. Held here, not in the panel: the profile
+  // switcher and the model chip open Settings on the pane they mean, and
+  // that has to work when the panel is already open on another one.
+  const [settingsPane, setSettingsPane] = useState<Pane>("models");
   const [bootError, setBootError] = useState<string | null>(null);
   const clearSearch = useRef<(() => void) | null>(null);
   const registerClearSearch = useCallback((clear: () => void) => {
@@ -94,6 +98,11 @@ export default function App() {
 
   if (!ready) return <div className="ec-boot" />;
 
+  const openSettingsAt = (pane: Pane) => {
+    setSettingsPane(pane);
+    setShowSettings(true);
+  };
+
   return (
     // The desk layout: the warm backdrop fills the window and the sidebar
     // lives directly on it; the conversation surface is the one card
@@ -111,6 +120,7 @@ export default function App() {
         // The gear is a toggle: opening and closing from the same corner
         // beats a trip across the window to the X.
         onOpenSettings={() => setShowSettings((open) => !open)}
+        onManageProfiles={() => openSettingsAt("profiles")}
         registerClearSearch={registerClearSearch}
       />
       <main className="ec-app__main">
@@ -120,10 +130,15 @@ export default function App() {
             sidebar stays reachable on purpose, so this is not a modal. */}
         <TaskView
           inert={showSettings}
-          onOpenSettings={() => setShowSettings(true)}
+          // The chip and the empty-state nudge are both about models.
+          onOpenSettings={() => openSettingsAt("models")}
         />
         {showSettings ? (
-          <SettingsPanel onClose={() => setShowSettings(false)} />
+          <SettingsPanel
+            pane={settingsPane}
+            onSelectPane={setSettingsPane}
+            onClose={() => setShowSettings(false)}
+          />
         ) : null}
         {/* Failures that belong to no one task — creating a task, renaming
             one from the sidebar — surface here; the transcript's error line

@@ -18,12 +18,15 @@ export function Sidebar({
   onOpenSession,
   onNewTask,
   onOpenSettings,
+  onManageProfiles,
   registerClearSearch,
 }: {
   activeSessionId: string | null;
   onOpenSession: (id: string) => void;
   onNewTask: () => void;
   onOpenSettings: () => void;
+  /** Opens Settings on the Profiles pane, not wherever it last was. */
+  onManageProfiles: () => void;
   /** Lets the app clear the filter when it opens a task the filter hides. */
   registerClearSearch?: (clear: () => void) => void;
 }) {
@@ -281,6 +284,10 @@ export function Sidebar({
                   ) : null}
                 </Menu.Item>
               ))}
+              <Menu.Separator className="ec-menu__separator" />
+              <Menu.Item className="ec-menu__item" onSelect={onManageProfiles}>
+                Manage profiles…
+              </Menu.Item>
             </Menu.Content>
           </Menu.Portal>
         </Menu.Root>

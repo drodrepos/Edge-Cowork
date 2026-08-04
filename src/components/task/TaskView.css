@@ -68,6 +68,90 @@
   color: var(--text-tertiary);
 }
 
+/* A message and the copy control under it move as one block; the control
+   sits close to its message, not halfway to the next one. */
+.ec-msg-group {
+  margin-bottom: var(--s5);
+}
+.ec-msg-group > .ec-msg {
+  margin-bottom: 4px;
+}
+/* The tools row keeps its height whether or not the control inside is
+   mounted, so nothing shifts as it comes and goes. */
+.ec-msg__tools {
+  display: flex;
+  height: 21px;
+}
+.ec-msg-group--user .ec-msg__tools {
+  justify-content: flex-end;
+}
+.ec-msg--assistant .ec-msg__tools {
+  margin-top: var(--s2);
+}
+
+/* The flash is pure CSS, by necessity: in this app's bare window, no JS
+   mouse-position events are delivered at all (they only appear with the
+   Web Inspector attached), so :hover is the only pointer signal there is.
+   Entering a message runs the flash once — in, hold, out — and it ends at
+   the hidden base state even while the cursor stays parked. Every selector
+   state carries an animation so a state change always *switches* animations
+   rather than removing one: tearing an animation off mid-flight is what
+   left WebKit holding stale fully-visible pixels. */
+.ec-msg__copy {
+  display: grid;
+  place-items: center;
+  padding: 4px;
+  border-radius: var(--r-chip);
+  color: var(--text-tertiary);
+  opacity: 0;
+  animation: ec-copy-rest 1ms linear;
+}
+@keyframes ec-copy-rest {
+  to {
+    opacity: 0;
+  }
+}
+@keyframes ec-copy-hold {
+  to {
+    opacity: 1;
+  }
+}
+@keyframes ec-copy-flash {
+  0% {
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  75% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+.ec-msg-group:hover .ec-msg__copy,
+.ec-msg--assistant:hover .ec-msg__copy {
+  animation: ec-copy-flash 1.6s ease;
+}
+/* Aiming at the control (or the copied check) keeps it up. The .ec-msg__tools
+   prefix matters: it lifts these to the flash rule's specificity, so file
+   order decides and aiming switches animations at once — under-specified,
+   the still-running flash kept overriding the hold and dipped to invisible
+   before the static hover opacity could take over. */
+.ec-msg__tools .ec-msg__copy:hover,
+.ec-msg__tools .ec-msg__copy.is-copied {
+  opacity: 1;
+  animation: ec-copy-hold 1ms linear;
+}
+.ec-msg__copy:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+.ec-msg__copy.is-copied {
+  color: var(--text-primary);
+}
+
 .ec-prose > :first-child {
   margin-top: 0;
 }
