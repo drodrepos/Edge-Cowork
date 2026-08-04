@@ -3,9 +3,11 @@ import { X } from "lucide-react";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
 import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
+import { ConfirmDialog } from "@/components/ui/primitives";
 import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { dismissTopLayer } from "@/lib/escapeStack";
+import { hasDirtyEditor } from "@/lib/editGuard";
 import "./App.css";
 
 export default function App() {
@@ -22,6 +24,9 @@ export default function App() {
   // switcher and the model chip open Settings on the pane they mean, and
   // that has to work when the panel is already open on another one.
   const [settingsPane, setSettingsPane] = useState<Pane>("models");
+  // A requested pane switch parked behind the discard confirmation, because
+  // switching unmounts the pane's editor and any unsaved draft in it.
+  const [pendingPane, setPendingPane] = useState<Pane | null>(null);
   const [bootError, setBootError] = useState<string | null>(null);
   const clearSearch = useRef<(() => void) | null>(null);
   const registerClearSearch = useCallback((clear: () => void) => {
@@ -49,6 +54,7 @@ export default function App() {
         // An open editor claims Escape first, wherever focus happens to be.
         if (dismissTopLayer()) return;
         setShowSettings(false);
+        setSettingsPane("models");
       }
     };
     window.addEventListener("keydown", onKey);
@@ -73,7 +79,7 @@ export default function App() {
       setError(null);
       const session = await createSession();
       await openSession(session.id);
-      setShowSettings(false);
+      closeSettings();
       // Both filters have to go, or the task just created is missing from
       // the list it was added to: the search box hides it by title, and a
       // profile filter set to anything but the active profile hides it by
@@ -98,9 +104,24 @@ export default function App() {
 
   if (!ready) return <div className="ec-boot" />;
 
+  // Every pane change funnels through here — the panel's own tabs, the
+  // model chip, the profile switcher — so one gate protects them all: a
+  // switch unmounts the current pane's editor, and an editor holding
+  // unsaved edits gets an explicit discard confirmation, never a silent one.
   const openSettingsAt = (pane: Pane) => {
+    if (showSettings && pane !== settingsPane && hasDirtyEditor()) {
+      setPendingPane(pane);
+      return;
+    }
     setSettingsPane(pane);
     setShowSettings(true);
+  };
+
+  // Settings always opens on Models — the pane people revisit — so closing
+  // resets the pane; deliberate deep links still land where they aim.
+  const closeSettings = () => {
+    setShowSettings(false);
+    setSettingsPane("models");
   };
 
   return (
@@ -113,13 +134,15 @@ export default function App() {
       <Sidebar
         activeSessionId={sessionId}
         onOpenSession={(id) => {
-          setShowSettings(false);
+          closeSettings();
           void openSession(id);
         }}
         onNewTask={() => void newTask()}
         // The gear is a toggle: opening and closing from the same corner
         // beats a trip across the window to the X.
-        onOpenSettings={() => setShowSettings((open) => !open)}
+        onOpenSettings={() =>
+          showSettings ? closeSettings() : setShowSettings(true)
+        }
         onManageProfiles={() => openSettingsAt("profiles")}
         registerClearSearch={registerClearSearch}
       />
@@ -136,10 +159,25 @@ export default function App() {
         {showSettings ? (
           <SettingsPanel
             pane={settingsPane}
-            onSelectPane={setSettingsPane}
-            onClose={() => setShowSettings(false)}
+            onSelectPane={openSettingsAt}
+            onClose={closeSettings}
           />
         ) : null}
+        <ConfirmDialog
+          open={pendingPane !== null}
+          title="Discard unsaved changes?"
+          body="The editor open in Settings has changes that haven't been saved. Switching panes will discard them."
+          confirmLabel="Discard"
+          onCancel={() => setPendingPane(null)}
+          onConfirm={() => {
+            const pane = pendingPane;
+            setPendingPane(null);
+            if (pane) {
+              setSettingsPane(pane);
+              setShowSettings(true);
+            }
+          }}
+        />
         {/* Failures that belong to no one task — creating a task, renaming
             one from the sidebar — surface here; the transcript's error line
             only shows the open task's. Above Settings on purpose. */}

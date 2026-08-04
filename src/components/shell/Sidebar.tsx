@@ -60,6 +60,10 @@ export function Sidebar({
   /** Set when a menu item was chosen, so dismissal keeps Radix's focus
       restoration and only deliberate navigation suppresses it. */
   const selectedRef = useRef(false);
+  /** Same, for the profile menu: choosing "Manage profiles…" hands focus to
+      the Settings panel, and Radix's close-time restore must not yank it
+      back to the trigger after the panel has already taken it. */
+  const manageSelectedRef = useRef(false);
   useEffect(() => {
     if (!renamingId) {
       focusedFor.current = null;
@@ -271,7 +275,16 @@ export function Sidebar({
             </button>
           </Menu.Trigger>
           <Menu.Portal>
-            <Menu.Content className="ec-menu" align="start" sideOffset={4}>
+            <Menu.Content
+              className="ec-menu"
+              align="start"
+              sideOffset={4}
+              onCloseAutoFocus={(e) => {
+                if (!manageSelectedRef.current) return;
+                manageSelectedRef.current = false;
+                e.preventDefault();
+              }}
+            >
               {profiles.map((profile) => (
                 <Menu.Item
                   key={profile.id}
@@ -285,7 +298,13 @@ export function Sidebar({
                 </Menu.Item>
               ))}
               <Menu.Separator className="ec-menu__separator" />
-              <Menu.Item className="ec-menu__item" onSelect={onManageProfiles}>
+              <Menu.Item
+                className="ec-menu__item"
+                onSelect={() => {
+                  manageSelectedRef.current = true;
+                  onManageProfiles();
+                }}
+              >
                 Manage profiles…
               </Menu.Item>
             </Menu.Content>

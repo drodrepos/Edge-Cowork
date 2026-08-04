@@ -69,24 +69,21 @@
 }
 
 /* A message and the copy control under it move as one block; the control
-   sits close to its message, not halfway to the next one. */
+   sits close to its message, not halfway to the next one. User and
+   assistant rows share this structure so the reveal CSS below has exactly
+   one branch. */
 .ec-msg-group {
   margin-bottom: var(--s5);
 }
 .ec-msg-group > .ec-msg {
   margin-bottom: 4px;
 }
-/* The tools row keeps its height whether or not the control inside is
-   mounted, so nothing shifts as it comes and goes. */
 .ec-msg__tools {
   display: flex;
   height: 21px;
 }
 .ec-msg-group--user .ec-msg__tools {
   justify-content: flex-end;
-}
-.ec-msg--assistant .ec-msg__tools {
-  margin-top: var(--s2);
 }
 
 /* The flash is pure CSS, by necessity: in this app's bare window, no JS
@@ -96,12 +93,13 @@
    the hidden base state even while the cursor stays parked. Every selector
    state carries an animation so a state change always *switches* animations
    rather than removing one: tearing an animation off mid-flight is what
-   left WebKit holding stale fully-visible pixels. */
+   left WebKit holding stale fully-visible pixels.
+
+   Sizing/colors ride on .ec-icon-btn (CopyButton renders IconButton); only
+   the smaller box, the quieter idle color, and the reveal states live here. */
 .ec-msg__copy {
-  display: grid;
-  place-items: center;
-  padding: 4px;
-  border-radius: var(--r-chip);
+  width: 21px;
+  height: 21px;
   color: var(--text-tertiary);
   opacity: 0;
   animation: ec-copy-rest 1ms linear;
@@ -109,11 +107,6 @@
 @keyframes ec-copy-rest {
   to {
     opacity: 0;
-  }
-}
-@keyframes ec-copy-hold {
-  to {
-    opacity: 1;
   }
 }
 @keyframes ec-copy-flash {
@@ -130,23 +123,20 @@
     opacity: 0;
   }
 }
-.ec-msg-group:hover .ec-msg__copy,
-.ec-msg--assistant:hover .ec-msg__copy {
+.ec-msg-group:hover .ec-msg__copy {
   animation: ec-copy-flash 1.6s ease;
 }
-/* Aiming at the control (or the copied check) keeps it up. The .ec-msg__tools
-   prefix matters: it lifts these to the flash rule's specificity, so file
-   order decides and aiming switches animations at once — under-specified,
-   the still-running flash kept overriding the hold and dipped to invisible
-   before the static hover opacity could take over. */
+/* Aiming at the control, keyboard focus, and the copied check keep it up.
+   Pausing — rather than switching animations — means leaving the control
+   resumes the flash where it was instead of restarting it from invisible,
+   and with no flash running (a completed one, or keyboard focus arriving
+   cold) the static opacity applies. The .ec-msg__tools prefix lifts these
+   to the flash rule's specificity so file order decides. */
 .ec-msg__tools .ec-msg__copy:hover,
+.ec-msg__tools .ec-msg__copy:focus-visible,
 .ec-msg__tools .ec-msg__copy.is-copied {
   opacity: 1;
-  animation: ec-copy-hold 1ms linear;
-}
-.ec-msg__copy:hover {
-  color: var(--text-primary);
-  background: var(--bg-hover);
+  animation-play-state: paused;
 }
 .ec-msg__copy.is-copied {
   color: var(--text-primary);

@@ -42,8 +42,13 @@ export function IconButton({
   icon,
   label,
   className = "",
+  iconSize = 16,
   ...rest
-}: { icon: LucideIcon; label: string } & ButtonHTMLAttributes<HTMLButtonElement>) {
+}: {
+  icon: LucideIcon;
+  label: string;
+  iconSize?: number;
+} & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button
       className={`ec-icon-btn ${className}`}
@@ -51,7 +56,7 @@ export function IconButton({
       title={label}
       {...rest}
     >
-      <Icon as={icon} size={16} />
+      <Icon as={icon} size={iconSize} />
     </button>
   );
 }

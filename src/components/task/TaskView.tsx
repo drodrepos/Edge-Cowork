@@ -4,7 +4,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
 import { mergeLiveActions, useTaskStore } from "@/stores/taskStore";
-import { EmptyState } from "@/components/ui/primitives";
+import { EmptyState, IconButton } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import "./TaskView.css";
 
@@ -157,20 +157,25 @@ export function TaskView({
                 </div>
               </div>
             ) : (
-              <div key={item.key} className="ec-msg ec-msg--assistant">
-                {item.actions?.length ? (
-                  <ActionList actions={item.actions} />
-                ) : null}
-                {item.text ? (
-                  <div className="ec-prose selectable">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
-                      {item.text}
-                    </ReactMarkdown>
-                  </div>
-                ) : null}
-                {item.interrupted ? (
-                  <span className="ec-msg__note">Stopped</span>
-                ) : null}
+              // Same group/tools structure as user messages on purpose: the
+              // copy control's reveal CSS then has one branch, not two that
+              // must be kept in sync.
+              <div key={item.key} className="ec-msg-group">
+                <div className="ec-msg ec-msg--assistant">
+                  {item.actions?.length ? (
+                    <ActionList actions={item.actions} />
+                  ) : null}
+                  {item.text ? (
+                    <div className="ec-prose selectable">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
+                        {item.text}
+                      </ReactMarkdown>
+                    </div>
+                  ) : null}
+                  {item.interrupted ? (
+                    <span className="ec-msg__note">Stopped</span>
+                  ) : null}
+                </div>
                 {/* Copies the reply as written — markdown, not the render.
                     Action rows are the app's own receipts, so no copy. */}
                 {item.text ? (
@@ -300,39 +305,46 @@ function CopyButton({ text, label }: { text: string; label: string }) {
   );
 
   const copy = async () => {
+    // The check only shows for a write that actually happened — claiming
+    // "Copied" after a failure would send the user off to paste whatever
+    // was on the clipboard before.
+    let wrote = false;
     try {
       await navigator.clipboard.writeText(text);
+      wrote = true;
     } catch {
       // Older WKWebView builds refuse the async clipboard API; the
-      // selection route still works everywhere.
+      // selection route still works there, and reports its own outcome.
       const holder = document.createElement("textarea");
       holder.value = text;
       holder.setAttribute("readonly", "");
       holder.style.position = "fixed";
       holder.style.opacity = "0";
       document.body.appendChild(holder);
-      holder.select();
-      document.execCommand("copy");
-      holder.remove();
+      try {
+        holder.select();
+        wrote = document.execCommand("copy");
+      } catch {
+        wrote = false;
+      } finally {
+        holder.remove();
+      }
     }
+    if (!wrote) return;
     setCopied(true);
     if (timer.current !== null) window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setCopied(false), 1500);
   };
 
   return (
-    <button
+    <IconButton
+      icon={copied ? Check : Copy}
+      iconSize={13}
+      label={label}
+      title={copied ? "Copied" : "Copy"}
       className={`ec-msg__copy${copied ? " is-copied" : ""}`}
       onClick={() => void copy()}
-      aria-label={label}
-      title={copied ? "Copied" : "Copy"}
-    >
-      {copied ? (
-        <Check size={13} strokeWidth={2} />
-      ) : (
-        <Copy size={13} strokeWidth={1.75} />
-      )}
-    </button>
+    />
   );
 }
 

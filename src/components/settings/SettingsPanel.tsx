@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Cloud, Monitor, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { pushEscapeLayer } from "@/lib/escapeStack";
+import { useEditorDirty } from "@/lib/editGuard";
 import * as api from "@/ipc/commands";
 import type {
   Appearance,
@@ -307,6 +308,10 @@ function ModelEditor({
   const valid =
     draft.label.trim() && draft.base_url.trim() && draft.model.trim() && contextValid;
 
+  // A typed API key or any changed field is unsaved work; pane switches
+  // consult this so they can confirm before unmounting it.
+  useEditorDirty(touched || JSON.stringify(draft) !== JSON.stringify(config));
+
   // Escape closes this editor and stops there — the panel behind it (and
   // this draft) survives the keypress.
   useEscapeLayer(true, onCancel);
@@ -449,6 +454,16 @@ function ProfilesPane() {
   const [saving, setSaving] = useState(false);
 
   useEscapeLayer(draft !== null, () => setDraft(null));
+
+  // Same contract as the model editor: unsaved instructions must survive a
+  // pane switch or get an explicit discard, never a silent one.
+  const original = draft ? profiles.find((p) => p.id === draft.id) : undefined;
+  useEditorDirty(
+    draft !== null &&
+      (original
+        ? draft.name !== original.name || draft.instructions !== original.instructions
+        : draft.name.trim() !== "" || draft.instructions.trim() !== ""),
+  );
 
   return (
     <>
