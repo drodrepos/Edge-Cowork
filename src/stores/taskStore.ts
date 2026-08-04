@@ -22,10 +22,12 @@ import type {
 const ASK_USER = "ask_user";
 
 /**
- * Accept an ask_user payload only if it satisfies the same contract the
- * engine's `AskUserArgs::validate` enforces (1-4 questions, non-empty text,
- * 2-4 labelled options). Rebuilding a card from the log skips that gate, so
- * it has to be re-applied here.
+ * Accept an ask_user payload only if `AskUserArgs::parse` in the engine
+ * would: 1-4 questions with text, a header of at most 12 characters, and
+ * 2-4 options whose labels and descriptions are strings. Rebuilding a card
+ * from the log skips that gate, so the same rules apply here — and no
+ * stricter ones, or a payload the engine parked on is discarded on reload
+ * while the backend still waits for its answer.
  */
 function validQuestions(args: unknown): AskUserArgs | null {
   const questions = (args as AskUserArgs | null)?.questions;
@@ -36,10 +38,14 @@ function validQuestions(args: unknown): AskUserArgs | null {
     (q) =>
       typeof q?.question === "string" &&
       q.question.trim() !== "" &&
+      typeof q.header === "string" &&
+      [...q.header].length <= 12 &&
       Array.isArray(q.options) &&
       q.options.length >= 2 &&
       q.options.length <= 4 &&
-      q.options.every((o) => typeof o?.label === "string" && o.label.trim() !== ""),
+      q.options.every(
+        (o) => typeof o?.label === "string" && typeof o?.description === "string",
+      ),
   );
   return ok ? { questions } : null;
 }
@@ -356,58 +362,87 @@ function pendingFromLog(entries: SessionEntry[]): {
     status: "idle" as SessionStatus,
   };
 
-  // One backwards pass. A request or call is answered only by a result that
-  // follows it, so results seen so far while walking backwards are exactly
-  // the ones that came after — no rescanning, no per-probe copies.
-  const resultedAfter = new Set<string>();
+  // Only the last assistant turn can still be waiting on something: an
+  // unanswered call in an earlier turn would have made every later model
+  // request invalid.
+  let last = -1;
+  let calls: NonNullable<
+    Extract<SessionEntry, { t: "assistant" }>["tool_calls"]
+  > = [];
   for (let i = entries.length - 1; i >= 0; i -= 1) {
     const entry = entries[i];
-
-    if (entry.t === "tool") {
-      resultedAfter.add(entry.call_id);
-      continue;
-    }
-
-    if (entry.t === "approval_request" && !resultedAfter.has(entry.call_id)) {
-      return {
-        pendingApproval: {
-          requestId: entry.id,
-          callId: entry.call_id,
-          tool: entry.tool,
-          tier: entry.risk,
-          summary: entry.summary,
-          args: null,
-          destructive: entry.risk === "delete",
-          canRemember: entry.risk !== "delete" && entry.risk !== "shell",
-        },
-        pendingQuestions: null,
-        status: "awaiting_approval",
-      };
-    }
-
-    // Only the last assistant turn can still be waiting on something: an
-    // unanswered call in an earlier turn would have made every later model
-    // request invalid.
     if (entry.t === "assistant") {
-      const asked = (entry.tool_calls ?? []).find(
-        (c) => c.name === ASK_USER && !resultedAfter.has(c.id),
-      );
-      if (!asked) return idle;
-      // These are raw model arguments straight from the log. The live path
-      // reaches this state only through the engine's validator, so apply the
-      // same shape rules here — an unvalidated payload renders a card with
-      // blank options, or one keyed by empty question text that the engine
-      // cannot match an answer back to.
-      const questions = validQuestions(asked.arguments);
-      if (!questions) return idle;
-      return {
-        pendingApproval: null,
-        pendingQuestions: questions,
-        status: "awaiting_answer",
-      };
+      last = i;
+      calls = entry.tool_calls ?? [];
+      break;
     }
   }
-  return idle;
+  if (last < 0) return idle;
+
+  // Identity within the turn is a call's *position*, never its id — models
+  // reuse ids, and a flat id set let one call's result answer every call
+  // sharing it (mirrors replay() in Rust). One result resolves one call;
+  // one request claims one call, matched on the tool name the log recorded.
+  const resolved = new Set<number>();
+  const claimed = new Set<number>();
+  const requests: {
+    entry: Extract<SessionEntry, { t: "approval_request" }>;
+    index: number;
+  }[] = [];
+  for (let i = last + 1; i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry.t === "tool") {
+      const hit = calls.findIndex((c, j) => c.id === entry.call_id && !resolved.has(j));
+      if (hit >= 0) resolved.add(hit);
+    } else if (entry.t === "approval_request") {
+      const hit = calls.findIndex(
+        (c, j) =>
+          c.id === entry.call_id &&
+          c.name === entry.tool &&
+          !resolved.has(j) &&
+          !claimed.has(j),
+      );
+      if (hit >= 0) {
+        claimed.add(hit);
+        requests.push({ entry, index: hit });
+      }
+    }
+  }
+
+  // The latest request whose call has no result is the parked approval.
+  for (let i = requests.length - 1; i >= 0; i -= 1) {
+    const { entry, index } = requests[i];
+    if (resolved.has(index)) continue;
+    return {
+      pendingApproval: {
+        requestId: entry.id,
+        callId: entry.call_id,
+        tool: entry.tool,
+        tier: entry.risk,
+        summary: entry.summary,
+        args: null,
+        destructive: entry.risk === "delete",
+        canRemember: entry.risk !== "delete" && entry.risk !== "shell",
+      },
+      pendingQuestions: null,
+      status: "awaiting_approval",
+    };
+  }
+
+  const asked = calls.find((c, j) => c.name === ASK_USER && !resolved.has(j));
+  if (!asked) return idle;
+  // These are raw model arguments straight from the log. The live path
+  // reaches this state only through the engine's validator, so apply the
+  // same shape rules here — an unvalidated payload renders a card with
+  // blank options, or one keyed by empty question text that the engine
+  // cannot match an answer back to.
+  const questions = validQuestions(asked.arguments);
+  if (!questions) return idle;
+  return {
+    pendingApproval: null,
+    pendingQuestions: questions,
+    status: "awaiting_answer",
+  };
 }
 
 /**
@@ -437,24 +472,33 @@ export function mergeLiveActions(
 ): { items: TranscriptItem[]; live: NonNullable<TranscriptItem["actions"]> } {
   if (!live?.length) return { items, live: [] };
 
-  const byId = new Map(live.map((a) => [a.callId, a]));
-  const claimed = new Set<string>();
-  const merged = items.map((item) => {
-    if (!item.actions?.length) return item;
-    let changed = false;
-    const actions = item.actions.map((a) => {
-      const hit = byId.get(a.callId);
-      // Only fill in a row the log has not resolved yet; a recorded outcome
-      // always wins over a live one.
-      if (!hit || a.status) return a;
-      claimed.add(a.callId);
-      changed = true;
-      return { ...a, status: hit.status, note: hit.note };
-    });
-    return changed ? { ...item, actions } : item;
+  // A run can only resume the turn at the very end of the transcript — a
+  // fresh turn's calls are all genuinely new, and its user message is the
+  // last item. Matching across the whole transcript let a reused call id
+  // vanish into an older turn's row and stamp it with the new outcome.
+  const last = items[items.length - 1];
+  if (last?.kind !== "assistant" || !last.actions?.length) {
+    return { items, live };
+  }
+
+  // Pair positionally within the turn, the way replay() and toItems do:
+  // each unresolved row takes the earliest unclaimed live row with its id.
+  // A recorded outcome always wins over a live one.
+  const claimed = new Set<number>();
+  const actions = last.actions.map((a) => {
+    if (a.status) return a;
+    const hit = live.findIndex((l, j) => l.callId === a.callId && !claimed.has(j));
+    if (hit < 0) return a;
+    claimed.add(hit);
+    return { ...a, status: live[hit].status, note: live[hit].note };
   });
 
-  return { items: merged, live: live.filter((a) => !claimed.has(a.callId)) };
+  const rest = live.filter((_, j) => !claimed.has(j));
+  if (claimed.size === 0) return { items, live: rest };
+  return {
+    items: [...items.slice(0, -1), { ...last, actions }],
+    live: rest,
+  };
 }
 
 /** Fold log entries into renderable items, attaching tool runs to turns. */
@@ -471,8 +515,11 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
     turnOf.push(turn);
   }
 
-  /** Requests and results belonging to the turn at `index`, in log order. */
-  const collectTurn = (index: number) => {
+  /**
+   * Pair the turn at `index` with the requests and results logged between
+   * it and the next turn, each call with its own, in log order.
+   */
+  const collectTurn = (index: number, calls: { id: string; name: string }[]) => {
     const requests: { callId: string; tool: string; summary: string }[] = [];
     const results: {
       callId: string;
@@ -504,47 +551,45 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         });
       }
     }
-    // Pair each announced call with its own request and result. Two passes:
-    // an exact (id, tool) match first, then id alone for anything still
-    // unpaired. Doing it in one greedy pass let the first call with a given
-    // id claim a label written for a different, later one — only some calls
-    // are gated, so an ungated read wore the gated write's summary.
-    return (calls: { id: string; name: string }[]) => {
-      const reqFor: number[] = calls.map(() => -1);
-      const resFor: number[] = calls.map(() => -1);
-      const takenReq = new Set<number>();
-      const takenRes = new Set<number>();
+    // Match each call to its own request and result. Two passes: an exact
+    // (id, tool) match first, then id alone for anything still unpaired.
+    // Doing it in one greedy pass let the first call with a given id claim a
+    // label written for a different, later one — only some calls are gated,
+    // so an ungated read wore the gated write's summary.
+    const reqFor: number[] = calls.map(() => -1);
+    const resFor: number[] = calls.map(() => -1);
+    const takenReq = new Set<number>();
+    const takenRes = new Set<number>();
 
-      for (const exact of [true, false]) {
-        calls.forEach((c, i) => {
-          if (reqFor[i] < 0) {
-            const r = requests.findIndex(
-              (x, j) =>
-                x.callId === c.id && !takenReq.has(j) && (!exact || x.tool === c.name),
-            );
-            if (r >= 0) {
-              reqFor[i] = r;
-              takenReq.add(r);
-            }
+    for (const exact of [true, false]) {
+      calls.forEach((c, i) => {
+        if (reqFor[i] < 0) {
+          const r = requests.findIndex(
+            (x, j) =>
+              x.callId === c.id && !takenReq.has(j) && (!exact || x.tool === c.name),
+          );
+          if (r >= 0) {
+            reqFor[i] = r;
+            takenReq.add(r);
           }
-          if (resFor[i] < 0) {
-            const s = results.findIndex(
-              (x, j) =>
-                x.callId === c.id && !takenRes.has(j) && (!exact || x.name === c.name),
-            );
-            if (s >= 0) {
-              resFor[i] = s;
-              takenRes.add(s);
-            }
+        }
+        if (resFor[i] < 0) {
+          const s = results.findIndex(
+            (x, j) =>
+              x.callId === c.id && !takenRes.has(j) && (!exact || x.name === c.name),
+          );
+          if (s >= 0) {
+            resFor[i] = s;
+            takenRes.add(s);
           }
-        });
-      }
+        }
+      });
+    }
 
-      return calls.map((c, i) => ({
-        summary: reqFor[i] >= 0 ? requests[reqFor[i]].summary : c.name,
-        outcome: resFor[i] >= 0 ? results[resFor[i]] : undefined,
-      }));
-    };
+    return calls.map((c, i) => ({
+      summary: reqFor[i] >= 0 ? requests[reqFor[i]].summary : c.name,
+      outcome: resFor[i] >= 0 ? results[resFor[i]] : undefined,
+    }));
   };
 
   const items: TranscriptItem[] = [];
@@ -555,7 +600,7 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         break;
       case "assistant": {
         const calls = entry.tool_calls ?? [];
-        const paired = collectTurn(index)(calls);
+        const paired = collectTurn(index, calls);
         const actions = calls.map((c, i) => ({
           callId: c.id,
           summary: paired[i].summary,

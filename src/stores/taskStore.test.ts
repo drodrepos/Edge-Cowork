@@ -308,6 +308,48 @@ describe("mergeLiveActions", () => {
     expect(items[0].actions?.[0].status).toBe("denied");
     expect(live.map((a) => a.callId)).toEqual(["c1"]);
   });
+
+  it("keeps a reused id as a live row instead of stamping an older turn", () => {
+    // A turn stopped mid-tool leaves an unstatused row; the next turn reuses
+    // its call id. Matched across the whole transcript, the running tool
+    // showed no row anywhere and its outcome stamped the older turn's row.
+    const items = [
+      {
+        key: "a1",
+        kind: "assistant" as const,
+        text: "",
+        actions: [{ callId: "c1", summary: "Write first.md" }],
+        interrupted: true,
+      },
+      { key: "u2", kind: "user" as const, text: "again" },
+    ];
+
+    const { items: merged, live } = mergeLiveActions(items, [
+      { callId: "c1", summary: "Write second.md", status: "ok" },
+    ]);
+
+    expect(merged[0].actions?.[0].status).toBeUndefined();
+    expect(live.map((a) => a.summary)).toEqual(["Write second.md"]);
+  });
+
+  it("pairs duplicate ids in a resumed turn positionally", () => {
+    // Two calls sharing an id, both re-announced on resume. A last-write-wins
+    // id map gave both rows the second call's (still missing) outcome and
+    // dropped the first call's result entirely.
+    const { items, live } = mergeLiveActions(
+      turn([
+        { callId: "c1", summary: "Read notes.md" },
+        { callId: "c1", summary: "Write report.md" },
+      ]),
+      [
+        { callId: "c1", summary: "Read notes.md", status: "ok" },
+        { callId: "c1", summary: "Write report.md" },
+      ],
+    );
+
+    expect(items[0].actions?.map((a) => a.status)).toEqual(["ok", undefined]);
+    expect(live).toEqual([]);
+  });
 });
 
 describe("open", () => {
@@ -422,6 +464,119 @@ describe("open", () => {
     expect(state.pendingApproval).toBeNull();
   });
 
+  it("keeps a question parked when a sibling call shares its id", async () => {
+    // One turn announces [read_file c1, ask_user c1] and the read completes.
+    // A flat id set treated the question as answered: the task reopened idle
+    // with no card while the backend was still awaiting_answer, so the
+    // question could never be answered at all.
+    (api.getTranscript as Mock).mockResolvedValue([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          { id: "c1", name: "read_file", arguments: {} },
+          {
+            id: "c1",
+            name: "ask_user",
+            arguments: {
+              questions: [
+                {
+                  question: "Which format?",
+                  header: "Format",
+                  options: [
+                    { label: "PDF", description: "Portable" },
+                    { label: "DOCX", description: "Editable" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_answer");
+    expect(state.pendingQuestions?.questions[0].question).toBe("Which format?");
+  });
+
+  it("keeps an approval parked when a sibling call shares its id", async () => {
+    // Same class, approval side: the ungated read's result answers the read,
+    // not the gated write the request was about.
+    (api.getTranscript as Mock).mockResolvedValue([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          { id: "c1", name: "read_file", arguments: {} },
+          { id: "c1", name: "write_file", arguments: {} },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      {
+        t: "approval_request",
+        id: "r1",
+        call_id: "c1",
+        tool: "write_file",
+        summary: "Write report.md",
+        risk: "write",
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_approval");
+    expect(state.pendingApproval?.requestId).toBe("r1");
+  });
+
+  it("restores a question the engine accepted despite empty option labels", async () => {
+    // The engine's validator (AskUserArgs::validate) does not require option
+    // labels to be non-empty. Being stricter here discarded a payload the
+    // engine had parked on: card gone, backend still waiting.
+    (api.getTranscript as Mock).mockResolvedValue([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          {
+            id: "q1",
+            name: "ask_user",
+            arguments: {
+              questions: [
+                {
+                  question: "Which format?",
+                  header: "Format",
+                  options: [
+                    { label: "", description: "Portable" },
+                    { label: "DOCX", description: "Editable" },
+                  ],
+                },
+              ],
+            },
+          },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().status).toBe("awaiting_answer");
+    expect(useTaskStore.getState().pendingQuestions).not.toBeNull();
+  });
+
   it("ignores a malformed question payload rather than rendering it", async () => {
     // Rebuilding from the log skips the engine's validator, so a payload it
     // would have rejected — here a question with one option and no text —
@@ -474,7 +629,15 @@ describe("open", () => {
 
   it("marks a pending deletion as destructive and not rememberable", async () => {
     (api.getTranscript as Mock).mockResolvedValue([
-      assistantWithCall("a1", "c1"),
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [{ id: "c1", name: "delete_path", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
       {
         t: "approval_request",
         id: "r1",

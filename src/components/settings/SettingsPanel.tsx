@@ -59,41 +59,40 @@ export function SettingsPanel({ onClose }: { onClose: () => void }) {
       ref={panelRef}
       tabIndex={-1}
     >
+      <header className="ec-settings__bar" data-tauri-drag-region>
+        <span className="ec-settings__title">Settings</span>
+        <IconButton icon={X} label="Close settings" onClick={onClose} />
+      </header>
 
-        <header className="ec-settings__bar" data-tauri-drag-region>
-          <span className="ec-settings__title">Settings</span>
-          <IconButton icon={X} label="Close settings" onClick={onClose} />
-        </header>
+      <div className="ec-settings__body">
+        <nav className="ec-settings__nav">
+          {(
+            [
+              ["models", "Models"],
+              ["profiles", "Profiles"],
+              ["appearance", "Appearance"],
+            ] as [Pane, string][]
+          ).map(([value, label]) => (
+            <button
+              key={value}
+              className={`ec-settings__navitem${pane === value ? " is-active" : ""}`}
+              onClick={() => setPane(value)}
+            >
+              {label}
+            </button>
+          ))}
+          {/* "1.0.0" reads as "v1.0"; a real patch (1.0.1) stays visible. */}
+          <span className="ec-settings__version">
+            Edge Cowork v{appVersion.replace(/\.0$/, "")}
+          </span>
+        </nav>
 
-        <div className="ec-settings__body">
-          <nav className="ec-settings__nav">
-            {(
-              [
-                ["models", "Models"],
-                ["profiles", "Profiles"],
-                ["appearance", "Appearance"],
-              ] as [Pane, string][]
-            ).map(([value, label]) => (
-              <button
-                key={value}
-                className={`ec-settings__navitem${pane === value ? " is-active" : ""}`}
-                onClick={() => setPane(value)}
-              >
-                {label}
-              </button>
-            ))}
-            {/* "1.0.0" reads as "v1.0"; a real patch (1.0.1) stays visible. */}
-            <span className="ec-settings__version">
-              Edge Cowork v{appVersion.replace(/\.0$/, "")}
-            </span>
-          </nav>
-
-          <div className="ec-settings__pane">
-            {pane === "models" ? <ModelsPane /> : null}
-            {pane === "profiles" ? <ProfilesPane /> : null}
-            {pane === "appearance" ? <AppearancePane /> : null}
-          </div>
+        <div className="ec-settings__pane">
+          {pane === "models" ? <ModelsPane /> : null}
+          {pane === "profiles" ? <ProfilesPane /> : null}
+          {pane === "appearance" ? <AppearancePane /> : null}
         </div>
+      </div>
     </div>
   );
 }

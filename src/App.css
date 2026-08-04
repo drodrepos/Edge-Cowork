@@ -27,6 +27,42 @@
   border: 1px solid var(--border-hairline);
 }
 
+/* App-level error line, floating over whatever the card is showing. Solid
+   surface underneath: the danger tint alone is translucent and unreadable
+   over content. */
+.ec-app__error {
+  position: absolute;
+  bottom: var(--s4);
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 40; /* above the Settings panel (30): never hidden behind it */
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(480px, 80%);
+  margin: 0;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-chip);
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-popover);
+  color: var(--danger);
+  font-size: 12.5px;
+}
+
+.ec-app__errdismiss {
+  display: grid;
+  place-items: center;
+  padding: 3px;
+  border-radius: var(--r-chip);
+  color: var(--text-tertiary);
+}
+
+.ec-app__errdismiss:hover {
+  color: var(--text-primary);
+  background: var(--danger-bg);
+}
+
 .ec-boot {
   display: flex;
   flex-direction: column;

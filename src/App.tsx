@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { X } from "lucide-react";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
 import { SettingsPanel } from "@/components/settings/SettingsPanel";
@@ -13,6 +14,7 @@ export default function App() {
   const createSession = useAppStore((s) => s.createSession);
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
   const setError = useAppStore((s) => s.setError);
+  const appError = useAppStore((s) => s.error);
   const openSession = useTaskStore((s) => s.open);
   const sessionId = useTaskStore((s) => s.sessionId);
   const [showSettings, setShowSettings] = useState(false);
@@ -64,6 +66,7 @@ export default function App() {
 
   const newTask = async () => {
     try {
+      setError(null);
       const session = await createSession();
       await openSession(session.id);
       setShowSettings(false);
@@ -121,6 +124,21 @@ export default function App() {
         />
         {showSettings ? (
           <SettingsPanel onClose={() => setShowSettings(false)} />
+        ) : null}
+        {/* Failures that belong to no one task — creating a task, renaming
+            one from the sidebar — surface here; the transcript's error line
+            only shows the open task's. Above Settings on purpose. */}
+        {appError ? (
+          <p className="ec-app__error" role="alert">
+            {appError}
+            <button
+              className="ec-app__errdismiss"
+              aria-label="Dismiss"
+              onClick={() => setError(null)}
+            >
+              <X size={13} strokeWidth={2} />
+            </button>
+          </p>
         ) : null}
       </main>
     </div>

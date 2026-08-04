@@ -178,17 +178,15 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 // describe one action and approving it would execute another.
                 // The log records the gated tool's name; match on it, and
                 // skip calls already answered or claimed by another request.
+                // No id-only fallback: a name mismatch is an inconsistent
+                // log, and stranding is safe — the call stays unresolved and
+                // the runtime re-gates it with a fresh card — while binding
+                // it to a differently named call would execute an action the
+                // user never saw.
                 let free = |i: &usize| !resolved.contains(i) && !claimed.contains(i);
-                let index = (0..turn_calls.len())
-                    .find(|i| {
-                        turn_calls[*i].id == *call_id && turn_calls[*i].name == *tool && free(i)
-                    })
-                    // A log written before the tool name was recorded, or a
-                    // mismatch: fall back to position alone rather than
-                    // stranding the approval.
-                    .or_else(|| {
-                        (0..turn_calls.len()).find(|i| turn_calls[*i].id == *call_id && free(i))
-                    });
+                let index = (0..turn_calls.len()).find(|i| {
+                    turn_calls[*i].id == *call_id && turn_calls[*i].name == *tool && free(i)
+                });
                 if let Some(i) = index {
                     claimed.insert(i);
                 }
@@ -241,18 +239,21 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     // Pending question: an ask_user call on this turn with no answer yet.
     let question_index = (0..turn_calls.len())
         .find(|i| turn_calls[*i].name == ASK_USER_TOOL && !resolved.contains(i));
-    let pending_question = question_index
-        .map(|i| PendingInteraction::Question {
-            call: turn_calls[i].clone(),
-        })
-        .filter(|_| pending_approval.is_none());
 
-    let blocked_index = if pending_approval.is_some() {
-        pending_index
+    // Precedence is decided exactly once: an approval outranks a question,
+    // and whichever wins also names the blocked call — deciding those
+    // separately let the pending card and unresolved_calls disagree about
+    // which call was blocked.
+    let (pending, blocked_index) = if pending_approval.is_some() {
+        (pending_approval, pending_index)
     } else {
-        question_index
+        (
+            question_index.map(|i| PendingInteraction::Question {
+                call: turn_calls[i].clone(),
+            }),
+            question_index,
+        )
     };
-    let pending = pending_approval.or(pending_question);
 
     // Remaining calls to process after the pending interaction (or after a
     // crash mid-dispatch), in original order.
@@ -648,6 +649,36 @@ mod tests {
             }
             other => panic!("expected the write to be pending, got {other:?}"),
         }
+    }
+
+    /// A request naming a tool the turn never announced under that id is an
+    /// inconsistent log — the engine always records the gated call's own
+    /// name. Falling back to id alone bound the request to a *differently
+    /// named* call: the card said "Write report.md" and approving it
+    /// dispatched something else. Strand it instead; the call stays
+    /// unresolved and the runtime re-gates it with a fresh, correct card.
+    #[test]
+    fn an_inconsistent_request_strands_rather_than_mispairs() {
+        let entries = vec![
+            user("u1", "write it"),
+            assistant_calls("a1", vec![call("c1", "write_file")]),
+            request_for("r1", "c1", "read_file"),
+        ];
+        let state = replay(&entries);
+        assert!(
+            state.pending.is_none(),
+            "a mismatched request must not become a card, got {:?}",
+            state.pending
+        );
+        assert_eq!(
+            state
+                .unresolved_calls
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["write_file"],
+            "the announced call must stay re-dispatchable"
+        );
     }
 
     /// Same class, question side: a parked ask_user whose id repeats an
