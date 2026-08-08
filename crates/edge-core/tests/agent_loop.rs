@@ -641,6 +641,7 @@ async fn crash_window_read_reruns_silently() {
             &sid,
             &SessionEntry::ApprovalRequest {
                 id: "r1".into(),
+                ts: 0,
                 call_id: "c1".into(),
                 tool: "read_file".into(),
                 summary: "Read a.txt".into(),
@@ -653,6 +654,7 @@ async fn crash_window_read_reruns_silently() {
             &sid,
             &SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -734,6 +736,7 @@ async fn crash_window_write_reasks_the_user() {
             &sid,
             &SessionEntry::ApprovalRequest {
                 id: "r1".into(),
+                ts: 0,
                 call_id: "c1".into(),
                 tool: "write_file".into(),
                 summary: "Write w.md".into(),
@@ -746,6 +749,7 @@ async fn crash_window_write_reasks_the_user() {
             &sid,
             &SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -821,6 +825,7 @@ async fn crash_window_denied_completes_the_record() {
             &sid,
             &SessionEntry::ApprovalRequest {
                 id: "r1".into(),
+                ts: 0,
                 call_id: "c1".into(),
                 tool: "write_file".into(),
                 summary: "Write no.md".into(),
@@ -833,6 +838,7 @@ async fn crash_window_denied_completes_the_record() {
             &sid,
             &SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Denied,
                 message: Some("don't".into()),
                 remember: false,
@@ -1013,6 +1019,7 @@ async fn crash_between_calls_finishes_the_orphaned_call() {
             &sid,
             &SessionEntry::Tool {
                 call_id: "c1".into(),
+                ts: 0,
                 name: "read_file".into(),
                 status: ToolResultStatus::Ok,
                 result: json!({"content": "alpha"}),

@@ -41,6 +41,20 @@ jobs:
 
       - run: npm ci
 
+      # The updater key is ours (no Apple involvement) and exists from day
+      # one, so unlike the Apple secrets below it is required: without it the
+      # .app.tar.gz updater artifact cannot be signed and shipping would
+      # silently strand every installed copy off the update path.
+      - name: Require updater signing key
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set."
+            echo "Generate/export with: npm run tauri -- signer generate"
+            exit 1
+          fi
+
       # Signing identity. Absent secrets produce an unsigned build rather
       # than a failed one, so the workflow stays runnable before enrollment
       # completes — the verify step below reports which path was taken.
@@ -77,7 +91,13 @@ jobs:
           # Updater manifest signing (independent of Apple).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: npm run tauri build -- --target universal-apple-darwin
+        # The release overlay adds what dev builds must not carry: updater
+        # artifact generation (which demands the signing key) and the updater
+        # plugin's pubkey + endpoint.
+        run: >
+          npm run tauri build --
+          --target universal-apple-darwin
+          --config src-tauri/tauri.release.conf.json
 
       # Fails loudly if a signed build did not actually end up signed and
       # stapled — the whole point of running this early.
@@ -96,22 +116,46 @@ jobs:
           echo "--- stapled ticket ---"
           xcrun stapler validate "$APP"
 
+      # Space-free asset names, chosen by us: GitHub rewrites release asset
+      # filenames it dislikes (spaces become dots), and latest.json must
+      # reference the exact final URL. Renaming up front removes the guess.
+      - name: Stage release assets
+        id: assets
+        run: |
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match tauri.conf.json version $VERSION."
+            exit 1
+          fi
+          BUNDLE=target/universal-apple-darwin/release/bundle
+          mkdir -p dist-release
+          cp "$BUNDLE"/dmg/*.dmg "dist-release/EdgeCowork_${VERSION}_universal.dmg"
+          cp "$BUNDLE"/macos/*.app.tar.gz "dist-release/EdgeCowork_${VERSION}_universal.app.tar.gz"
+          cp "$BUNDLE"/macos/*.app.tar.gz.sig "dist-release/EdgeCowork_${VERSION}_universal.app.tar.gz.sig"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Compose latest.json
+        run: |
+          VERSION="${{ steps.assets.outputs.version }}"
+          node scripts/make-latest-json.mjs \
+            "$VERSION" \
+            "dist-release/EdgeCowork_${VERSION}_universal.app.tar.gz.sig" \
+            "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/EdgeCowork_${VERSION}_universal.app.tar.gz" \
+            > dist-release/latest.json
+          cat dist-release/latest.json
+
       - uses: actions/upload-artifact@v4
         with:
           name: macos-bundle
-          path: |
-            target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
-          if-no-files-found: warn
+          path: dist-release/*
+          if-no-files-found: error
 
-      - name: Publish release
+      # Draft on purpose: publishing (which flips releases/latest and thereby
+      # every installed copy's update check) stays a deliberate human act.
+      - name: Publish release (draft)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           draft: true
           generate_release_notes: true
-          files: |
-            target/universal-apple-darwin/release/bundle/dmg/*.dmg
-            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz
-            target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz.sig
+          files: dist-release/*

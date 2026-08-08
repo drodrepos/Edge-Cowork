@@ -167,6 +167,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
             }
             SessionEntry::ApprovalRequest {
                 id,
+                ts: _,
                 call_id,
                 tool,
                 summary,
@@ -200,6 +201,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
             }
             SessionEntry::ApprovalDecision {
                 request_id,
+                ts: _,
                 decision,
                 message,
                 remember,
@@ -337,6 +339,7 @@ mod tests {
     fn tool_ok(call_id: &str, name: &str) -> SessionEntry {
         SessionEntry::Tool {
             call_id: call_id.into(),
+            ts: 0,
             name: name.into(),
             status: ToolResultStatus::Ok,
             result: json!({"ok": true}),
@@ -352,6 +355,7 @@ mod tests {
     fn request_for(id: &str, call_id: &str, tool: &str) -> SessionEntry {
         SessionEntry::ApprovalRequest {
             id: id.into(),
+            ts: 0,
             call_id: call_id.into(),
             tool: tool.into(),
             summary: format!("Run {tool}"),
@@ -404,6 +408,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -431,6 +436,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -513,6 +519,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: true,
@@ -706,6 +713,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -784,6 +792,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -796,12 +805,14 @@ mod tests {
             request("r2", "c2"),
             SessionEntry::ApprovalDecision {
                 request_id: "r2".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Denied,
                 message: Some("not that one".into()),
                 remember: false,
             },
             SessionEntry::Tool {
                 call_id: "c2".into(),
+                ts: 0,
                 name: "write_file".into(),
                 status: ToolResultStatus::Denied,
                 result: json!({"error": {"type": "denied_by_user", "message": "not that one"}}),
@@ -863,6 +874,7 @@ mod tests {
         let mut resolved = entries.clone();
         resolved.push(SessionEntry::ApprovalDecision {
             request_id: "r1".into(),
+            ts: 0,
             decision: ApprovalOutcome::Approved,
             message: None,
             remember: false,
@@ -900,6 +912,7 @@ mod tests {
             },
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -933,6 +946,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: true,
@@ -942,6 +956,7 @@ mod tests {
             request("r2", "c2"),
             SessionEntry::ApprovalDecision {
                 request_id: "r2".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
@@ -959,6 +974,7 @@ mod tests {
             request("r1", "c1"),
             SessionEntry::ApprovalDecision {
                 request_id: "r1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Denied,
                 message: None,
                 remember: true,

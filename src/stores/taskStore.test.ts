@@ -60,13 +60,14 @@ describe("toItems", () => {
       assistantWithCall("a1", "c1"),
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "write_file",
         summary: "Write report.md",
         risk: "write",
       },
-      { t: "tool", call_id: "c1", name: "write_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "write_file", status: "ok", result: {} },
     ];
 
     const items = toItems(entries);
@@ -94,14 +95,16 @@ describe("toItems", () => {
       },
       {
         t: "tool",
+        ts: 0,
         call_id: "c1",
         name: "write_file",
         status: "error",
         result: { error: { type: "outside_working_folders" } },
       },
-      { t: "tool", call_id: "c2", name: "read_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c2", name: "read_file", status: "ok", result: {} },
       {
         t: "tool",
+        ts: 0,
         call_id: "c3",
         name: "delete_path",
         status: "denied",
@@ -123,17 +126,19 @@ describe("toItems", () => {
       assistantWithCall("a1", "c1"),
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "write_file",
         summary: "Write first.md",
         risk: "write",
       },
-      { t: "tool", call_id: "c1", name: "write_file", status: "error", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "write_file", status: "error", result: {} },
       { t: "user", id: "u2", ts: 3, content: "again", queued: false },
       assistantWithCall("a2", "c1"),
       {
         t: "approval_request",
+        ts: 0,
         id: "r2",
         call_id: "c1",
         tool: "write_file",
@@ -169,9 +174,10 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
       {
         t: "tool",
+        ts: 0,
         call_id: "c1",
         name: "write_file",
         status: "error",
@@ -200,9 +206,10 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "write_file",
@@ -232,6 +239,7 @@ describe("toItems", () => {
       },
       {
         t: "tool",
+        ts: 0,
         call_id: "c1",
         name: "write_file",
         status: "error",
@@ -239,6 +247,7 @@ describe("toItems", () => {
       },
       {
         t: "tool",
+        ts: 0,
         call_id: "c2",
         name: "write_file",
         status: "error",
@@ -378,6 +387,7 @@ describe("open", () => {
       assistantWithCall("a1", "c1"),
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "write_file",
@@ -400,16 +410,18 @@ describe("open", () => {
       assistantWithCall("a1", "c1"),
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "write_file",
         summary: "Write first.md",
         risk: "write",
       },
-      { t: "tool", call_id: "c1", name: "write_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "write_file", status: "ok", result: {} },
       assistantWithCall("a2", "c1"),
       {
         t: "approval_request",
+        ts: 0,
         id: "r2",
         call_id: "c1",
         tool: "write_file",
@@ -497,7 +509,7 @@ describe("open", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
     ]);
 
     await useTaskStore.getState().open("A");
@@ -522,9 +534,10 @@ describe("open", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", call_id: "c1", name: "read_file", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "write_file",
@@ -619,7 +632,7 @@ describe("open", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", call_id: "q1", name: "ask_user", status: "ok", result: {} },
+      { t: "tool", ts: 0, call_id: "q1", name: "ask_user", status: "ok", result: {} },
     ]);
 
     await useTaskStore.getState().open("A");
@@ -640,6 +653,7 @@ describe("open", () => {
       },
       {
         t: "approval_request",
+        ts: 0,
         id: "r1",
         call_id: "c1",
         tool: "delete_path",

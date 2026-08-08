@@ -2,6 +2,7 @@
 name = "edge-app"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "Edge Cowork desktop app"
 

@@ -33,7 +33,7 @@
     "targets": ["dmg", "app"],
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.icns"],
     "resources": ["icons/icon.icns", "icons/icon-dark.icns"],
-    "copyright": "",
+    "copyright": "© 2026 The Edge Cowork Authors",
     "category": "Productivity",
     "shortDescription": "Agentic knowledge work on your own files",
     "longDescription": "Edge Cowork runs AI-assisted knowledge work against folders on your own computer, using local models or your own API keys.",

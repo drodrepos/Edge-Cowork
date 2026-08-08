@@ -569,6 +569,7 @@ impl SessionRuntime {
                         &self.meta.id,
                         &SessionEntry::ApprovalRequest {
                             id: request_id.clone(),
+                            ts: now_ms(),
                             call_id: call.id.clone(),
                             tool: call.name.clone(),
                             summary: summary.clone(),
@@ -634,6 +635,7 @@ impl SessionRuntime {
             &self.meta.id,
             &SessionEntry::Tool {
                 call_id: call_id.to_string(),
+                ts: now_ms(),
                 name: name.to_string(),
                 status,
                 result,
@@ -676,6 +678,7 @@ impl SessionRuntime {
                 &self.meta.id,
                 &SessionEntry::ApprovalDecision {
                     request_id,
+                    ts: now_ms(),
                     decision: if approved {
                         ApprovalOutcome::Approved
                     } else {

@@ -158,6 +158,12 @@ pub enum SessionEntry {
     },
     Tool {
         call_id: String,
+        // Lines written before every entry type carried `ts` (pre-M3)
+        // deserialize as 0 — visibly synthetic, never mistaken for a real
+        // clock reading.
+        #[ts(type = "number")]
+        #[serde(default)]
+        ts: u64,
         name: String,
         status: ToolResultStatus,
         // Opaque JSON payloads are `unknown` on the TS side: consumers must
@@ -167,6 +173,9 @@ pub enum SessionEntry {
     },
     ApprovalRequest {
         id: String,
+        #[ts(type = "number")]
+        #[serde(default)]
+        ts: u64,
         call_id: String,
         tool: String,
         summary: String,
@@ -177,6 +186,9 @@ pub enum SessionEntry {
     /// is reconciled on resume).
     ApprovalDecision {
         request_id: String,
+        #[ts(type = "number")]
+        #[serde(default)]
+        ts: u64,
         decision: ApprovalOutcome,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
@@ -185,6 +197,9 @@ pub enum SessionEntry {
     },
     Event {
         kind: String,
+        #[ts(type = "number")]
+        #[serde(default)]
+        ts: u64,
         #[ts(type = "unknown")]
         data: serde_json::Value,
     },
@@ -521,6 +536,7 @@ mod tests {
             },
             SessionEntry::ApprovalRequest {
                 id: "apr1".into(),
+                ts: 0,
                 call_id: "call_1".into(),
                 tool: "list_dir".into(),
                 summary: "List /g".into(),
@@ -528,12 +544,14 @@ mod tests {
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),
+                ts: 0,
                 decision: ApprovalOutcome::Approved,
                 message: None,
                 remember: false,
             },
             SessionEntry::Tool {
                 call_id: "call_1".into(),
+                ts: 0,
                 name: "list_dir".into(),
                 status: ToolResultStatus::Ok,
                 result: json!({"entries": ["a.txt"]}),
@@ -550,6 +568,7 @@ mod tests {
             },
             SessionEntry::Event {
                 kind: "title_set".into(),
+                ts: 0,
                 data: json!({"title": "Organize folder"}),
             },
         ]
@@ -572,6 +591,29 @@ mod tests {
         }
         let back = s.entries(&meta.id).unwrap();
         assert_eq!(back, sample_entries());
+    }
+
+    /// Logs written before every entry type carried `ts` must keep loading:
+    /// the field defaults to 0 rather than failing the whole session.
+    #[test]
+    fn pre_ts_log_lines_deserialize_with_default() {
+        let old_lines = [
+            r#"{"t":"tool","call_id":"c1","name":"list_dir","status":"ok","result":{}}"#,
+            r#"{"t":"approval_request","id":"r1","call_id":"c1","tool":"list_dir","summary":"List /g","risk":"read"}"#,
+            r#"{"t":"approval_decision","request_id":"r1","decision":"approved"}"#,
+            r#"{"t":"event","kind":"title_set","data":{"title":"x"}}"#,
+        ];
+        for line in old_lines {
+            let e: SessionEntry = serde_json::from_str(line).unwrap();
+            let ts = match e {
+                SessionEntry::Tool { ts, .. }
+                | SessionEntry::ApprovalRequest { ts, .. }
+                | SessionEntry::ApprovalDecision { ts, .. }
+                | SessionEntry::Event { ts, .. } => ts,
+                other => panic!("unexpected variant for {line}: {other:?}"),
+            };
+            assert_eq!(ts, 0, "missing ts must default, not error: {line}");
+        }
     }
 
     #[test]
