@@ -15,4 +15,10 @@ export type SessionEntry = { "t": "user", id: string, ts: number, content: strin
  * True if this message was sent while a run was in flight (UI
  * renders it as queued); replay treats it like any other user turn.
  */
-queued: boolean, } | { "t": "assistant", id: string, ts: number, content?: string | null, tool_calls?: Array<ToolCall>, model: string, usage?: Usage | null, stop?: StopReason | null, interrupted: boolean, } | { "t": "tool", call_id: string, ts: number, name: string, status: ToolResultStatus, result: unknown, } | { "t": "approval_request", id: string, ts: number, call_id: string, tool: string, summary: string, risk: RiskTier, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };
+queued: boolean, } | { "t": "assistant", id: string, ts: number, content?: string | null, tool_calls?: Array<ToolCall>, model: string, usage?: Usage | null, stop?: StopReason | null, interrupted: boolean, } | { "t": "tool", call_id: string, ts: number, name: string, status: ToolResultStatus, result: unknown, } | { "t": "approval_request", id: string, ts: number, call_id: string, tool: string, summary: string, risk: RiskTier, 
+/**
+ * Set when this card is the blast-radius pause: how many mutations
+ * a remembered rule had auto-approved this run before the gate
+ * stopped to check in. Absent on ordinary cards and in old logs.
+ */
+paused_after?: number, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };

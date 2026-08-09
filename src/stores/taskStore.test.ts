@@ -46,7 +46,11 @@ const assistantWithCall = (id: string, callId: string): SessionEntry => ({
   interrupted: false,
 });
 
-const approvalRequest = (id: string, callId: string, summary: string): SessionEntry => ({
+const approvalRequest = (
+  id: string,
+  callId: string,
+  summary: string,
+): SessionEntry => ({
   t: "approval_request",
   ts: 0,
   id,
@@ -61,7 +65,14 @@ const toolResult = (
   name: string,
   status: "ok" | "error" | "denied" = "ok",
   result: unknown = {},
-): SessionEntry => ({ t: "tool", ts: 0, call_id: callId, name, status, result });
+): SessionEntry => ({
+  t: "tool",
+  ts: 0,
+  call_id: callId,
+  name,
+  status,
+  result,
+});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -102,7 +113,9 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      toolResult("c1", "write_file", "error", { error: { type: "outside_working_folders" } }),
+      toolResult("c1", "write_file", "error", {
+        error: { type: "outside_working_folders" },
+      }),
       toolResult("c2", "read_file"),
       toolResult("c3", "delete_path", "denied"),
     ]);
@@ -201,8 +214,12 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      toolResult("c1", "write_file", "error", { error: { type: "invalid_arguments" } }),
-      toolResult("c2", "write_file", "error", { error: { type: "something_new" } }),
+      toolResult("c1", "write_file", "error", {
+        error: { type: "invalid_arguments" },
+      }),
+      toolResult("c2", "write_file", "error", {
+        error: { type: "something_new" },
+      }),
     ]);
 
     const actions = items[0].actions ?? [];
@@ -230,9 +247,9 @@ describe("toItems", () => {
 });
 
 describe("mergeLiveActions", () => {
-  const turn = (actions: { callId: string; summary: string; status?: string }[]) => [
-    { key: "a1", kind: "assistant" as const, text: "", actions },
-  ];
+  const turn = (
+    actions: { callId: string; summary: string; status?: string }[],
+  ) => [{ key: "a1", kind: "assistant" as const, text: "", actions }];
 
   it("shows one row when a resumed run re-announces a logged call", () => {
     // Approving a parked call re-emits toolStarted/toolFinished for a call
@@ -240,11 +257,21 @@ describe("mergeLiveActions", () => {
     // pending from the log, failed from the live feed.
     const { items, live } = mergeLiveActions(
       turn([{ callId: "c1", summary: "Write notes.md" }]),
-      [{ callId: "c1", summary: "Write notes.md", status: "error", note: "failed" }],
+      [
+        {
+          callId: "c1",
+          summary: "Write notes.md",
+          status: "error",
+          note: "failed",
+        },
+      ],
     );
 
     expect(items[0].actions).toHaveLength(1);
-    expect(items[0].actions?.[0]).toMatchObject({ status: "error", note: "failed" });
+    expect(items[0].actions?.[0]).toMatchObject({
+      status: "error",
+      note: "failed",
+    });
     expect(live).toEqual([]);
   });
 
@@ -324,11 +351,15 @@ describe("open", () => {
     await useTaskStore.getState().open("B");
 
     // A's read now lands, late.
-    slow.resolve([{ t: "user", id: "a1", ts: 1, content: "from A", queued: false }]);
+    slow.resolve([
+      { t: "user", id: "a1", ts: 1, content: "from A", queued: false },
+    ]);
     await first;
 
     expect(useTaskStore.getState().sessionId).toBe("B");
-    expect(useTaskStore.getState().items.map((i) => i.text)).toEqual(["from B"]);
+    expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
+      "from B",
+    ]);
   });
 
   it("restores a parked approval card from the log", async () => {
@@ -343,6 +374,22 @@ describe("open", () => {
     expect(state.status).toBe("awaiting_approval");
     expect(state.pendingApproval?.requestId).toBe("r1");
     expect(state.pendingApproval?.canRemember).toBe(true);
+  });
+
+  it("restores a parked blast-radius pause card with its count", async () => {
+    // Quitting on the pause card must bring the same card back — including
+    // the batch size, and without the "Always allow" the rule already has.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "write them all", queued: false },
+      assistantWithCall("a1", "c1"),
+      { ...approvalRequest("r1", "c1", "Write file21.md"), paused_after: 20 },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_approval");
+    expect(state.pendingApproval?.pausedAfter).toBe(20);
+    expect(state.pendingApproval?.canRemember).toBe(false);
   });
 
   it("restores the newer card when a call id repeats", async () => {
@@ -524,7 +571,11 @@ describe("open", () => {
             name: "ask_user",
             arguments: {
               questions: [
-                { question: "", header: "", options: [{ label: "", description: "" }] },
+                {
+                  question: "",
+                  header: "",
+                  options: [{ label: "", description: "" }],
+                },
               ],
             },
           },
@@ -546,7 +597,9 @@ describe("open", () => {
         id: "a1",
         ts: 2,
         content: null,
-        tool_calls: [{ id: "q1", name: "ask_user", arguments: { questions: [] } }],
+        tool_calls: [
+          { id: "q1", name: "ask_user", arguments: { questions: [] } },
+        ],
         model: "m",
         interrupted: false,
       },
@@ -657,13 +710,36 @@ describe("running a turn", () => {
     void useTaskStore.getState().send("go");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
 
-    emit({ type: "toolStarted", callId: "c1", tool: "read_file", summary: "Read notes.md" });
-    emit({ type: "toolFinished", callId: "c1", status: "ok", summary: "Read notes.md" });
-    emit({ type: "toolStarted", callId: "c1", tool: "write_file", summary: "Write report.md" });
-    emit({ type: "toolFinished", callId: "c1", status: "error", summary: "Write report.md" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read notes.md",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "ok",
+      summary: "Read notes.md",
+    });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "write_file",
+      summary: "Write report.md",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "error",
+      summary: "Write report.md",
+    });
 
     const rows = useTaskStore.getState().liveActions;
-    expect(rows.map((r) => r.summary)).toEqual(["Read notes.md", "Write report.md"]);
+    expect(rows.map((r) => r.summary)).toEqual([
+      "Read notes.md",
+      "Write report.md",
+    ]);
     expect(rows.map((r) => r.status)).toEqual(["ok", "error"]);
   });
 

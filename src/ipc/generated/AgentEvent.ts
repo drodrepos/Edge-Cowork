@@ -11,4 +11,10 @@ import type { ToolResultStatus } from "./ToolResultStatus";
  * tag is camelCase while the fields stay snake_case, and every multi-word
  * field silently reads as undefined in the frontend.
  */
-export type AgentEvent = { "type": "turnStarted", turnId: string, } | { "type": "textDelta", delta: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };
+export type AgentEvent = { "type": "turnStarted", turnId: string, } | { "type": "textDelta", delta: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
+/**
+ * Set when this is the blast-radius pause card: mutations a
+ * remembered rule auto-approved this run before the gate stopped
+ * to check in.
+ */
+pausedAfter?: number, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };

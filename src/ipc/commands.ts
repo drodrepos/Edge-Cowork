@@ -13,6 +13,7 @@ import type {
   DiscoveredEndpoint,
   GrantRecord,
   ModelConfig,
+  PermissionMode,
   Profile,
   SessionEntry,
   SessionMeta,
@@ -108,6 +109,10 @@ export const deleteProfile = (profileId: string) =>
 
 export const setActiveProfile = (profileId: string) =>
   invoke<void>("set_active_profile", { profileId });
+
+/** Applies from the next drive; also becomes the default for new tasks. */
+export const setPermissionMode = (sessionId: string, mode: PermissionMode) =>
+  invoke<SessionMeta>("set_permission_mode", { sessionId, mode });
 
 // -- folder grants
 

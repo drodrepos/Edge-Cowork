@@ -58,6 +58,9 @@ enum Pending {
         /// Set on resume when a decision was already persisted but the
         /// outcome is unknown (the crash window).
         prior_decision: Option<ApprovalOutcome>,
+        /// This card is the blast-radius pause; approving it resumes
+        /// automatic rule approvals for the rest of the run.
+        paused_after: Option<u32>,
     },
     Question {
         call: ToolCall,
@@ -157,6 +160,7 @@ impl SessionRuntime {
                     call: a.call,
                     remaining: replayed.unresolved_calls.clone(),
                     prior_decision: a.decided.map(|d| d.decision),
+                    paused_after: a.paused_after,
                 }),
                 SessionStatus::AwaitingApproval,
             ),
@@ -333,6 +337,9 @@ impl SessionRuntime {
         // The counter resets when a run ends, not when one starts, so work
         // done on the resume path (before the loop is entered) still counts.
         self.run_actions = 0;
+        // Same boundary for the blast radius: the next run gets a fresh
+        // budget and no standing bulk resume.
+        self.gate.run_ended();
         Ok(SessionStatus::Idle)
     }
 
@@ -562,7 +569,12 @@ impl SessionRuntime {
                 GateDecision::Allow => {
                     self.execute_and_record(tool, &call).await?;
                 }
-                GateDecision::RequireApproval => {
+                decision
+                @ (GateDecision::RequireApproval | GateDecision::PauseForReview { .. }) => {
+                    let paused_after = match decision {
+                        GateDecision::PauseForReview { auto_approved } => Some(auto_approved),
+                        _ => None,
+                    };
                     let request_id = new_id();
                     let summary = tool.summarize(&call.arguments);
                     self.store.append(
@@ -574,6 +586,7 @@ impl SessionRuntime {
                             tool: call.name.clone(),
                             summary: summary.clone(),
                             risk: tier,
+                            paused_after,
                         },
                     )?;
                     self.emit(AgentEvent::PermissionRequest {
@@ -584,13 +597,19 @@ impl SessionRuntime {
                         summary,
                         args: call.arguments.clone(),
                         destructive: tier == RiskTier::Delete,
-                        can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell),
+                        // The pause card's rule already exists; offering
+                        // "Always allow" there would read as a second,
+                        // stronger promise the gate does not make.
+                        can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell)
+                            && paused_after.is_none(),
+                        paused_after,
                     });
                     self.pending = Some(Pending::Approval {
                         request_id,
                         call: call.clone(),
                         remaining: queue.into_iter().collect(),
                         prior_decision: None,
+                        paused_after,
                     });
                     self.set_status(SessionStatus::AwaitingApproval)?;
                     return Ok(DispatchOutcome::Parked(SessionStatus::AwaitingApproval));
@@ -657,6 +676,7 @@ impl SessionRuntime {
             call,
             remaining,
             prior_decision,
+            paused_after,
         }) = self.pending.take()
         else {
             // Reached when a card is answered that the engine no longer
@@ -692,6 +712,11 @@ impl SessionRuntime {
 
         let tool = self.registry.get(&call.name);
         if approved {
+            // Approving the pause card means "keep approving automatically
+            // for the rest of this turn" — that is what the card asks.
+            if paused_after.is_some() {
+                self.gate.resume_bulk();
+            }
             if remember && let Some(t) = &tool {
                 // Scope the rule to the folder the user actually saw on the
                 // card; an unscoped rule would silently cover every granted
@@ -772,6 +797,7 @@ impl SessionRuntime {
                 request_id,
                 call,
                 prior_decision,
+                paused_after,
                 ..
             }) => {
                 let tier = self
@@ -808,7 +834,9 @@ impl SessionRuntime {
                             summary,
                             args: call.arguments.clone(),
                             destructive: tier == RiskTier::Delete,
-                            can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell),
+                            can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell)
+                                && paused_after.is_none(),
+                            paused_after,
                         });
                         self.set_status(SessionStatus::AwaitingApproval)?;
                         Ok(SessionStatus::AwaitingApproval)

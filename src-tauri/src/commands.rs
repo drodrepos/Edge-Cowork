@@ -7,7 +7,7 @@ use std::sync::Arc;
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{RuntimeConfig, SessionRuntime};
 use edge_core::keychain::model_account;
-use edge_core::permission::PermissionGate;
+use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
@@ -380,6 +380,27 @@ pub fn set_active_profile(state: State<'_, AppState>, profile_id: String) -> App
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
     state.settings()
+}
+
+/// Switch a task's supervision mode from the composer chip. Applies from
+/// the next drive (the gate is rebuilt from meta per call) and becomes the
+/// default new tasks start on.
+#[tauri::command]
+pub fn set_permission_mode(
+    state: State<'_, AppState>,
+    session_id: String,
+    mode: PermissionMode,
+) -> AppResult<SessionMeta> {
+    let meta = state.sessions.update_meta(&session_id, |m| {
+        if m.permission_mode == mode {
+            false
+        } else {
+            m.permission_mode = mode;
+            true
+        }
+    })?;
+    state.update_settings(|s| s.last_permission_mode = mode)?;
+    Ok(meta)
 }
 
 // ----------------------------------------------------------------- grants

@@ -23,6 +23,7 @@ vi.mock("@/ipc/commands", () => ({
   detachFolder: vi.fn(),
   listGrants: vi.fn(),
   revokeGrant: vi.fn(),
+  setPermissionMode: vi.fn(),
 }));
 
 import * as api from "@/ipc/commands";
@@ -264,5 +265,37 @@ describe("folder grants", () => {
     await useAppStore.getState().revokeGrant("/g/reports");
 
     expect(useAppStore.getState().grants).toEqual([]);
+  });
+});
+
+describe("setPermissionMode", () => {
+  it("updates the task's mode and the default for new tasks", async () => {
+    const updated: SessionMeta = {
+      ...meta("A", "t"),
+      permission_mode: "ask_every_time",
+    };
+    (api.setPermissionMode as Mock).mockResolvedValue(updated);
+    useAppStore.setState({
+      sessions: [meta("A", "t")],
+      settings: {
+        appearance: "system",
+        last_permission_mode: "ask_to_make_changes",
+        model_configs: [],
+        active_model_id: null,
+        active_profile_id: null,
+        custom_endpoints: [],
+        search: null,
+        onboarded: true,
+      },
+    });
+
+    await useAppStore.getState().setPermissionMode("A", "ask_every_time");
+
+    expect(useAppStore.getState().sessions[0].permission_mode).toBe(
+      "ask_every_time",
+    );
+    expect(useAppStore.getState().settings?.last_permission_mode).toBe(
+      "ask_every_time",
+    );
   });
 });

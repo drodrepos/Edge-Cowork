@@ -75,4 +75,7 @@ export interface PendingApproval {
   args: unknown;
   destructive: boolean;
   canRemember: boolean;
+  /** Set when this is the blast-radius pause card: mutations a remembered
+      rule auto-approved this run before the gate stopped to check in. */
+  pausedAfter?: number;
 }

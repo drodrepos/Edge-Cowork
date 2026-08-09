@@ -36,10 +36,23 @@ pub enum RiskTier {
     Interaction,
 }
 
+/// Auto-approvals a remembered rule may grant per run before pausing.
+/// Deliberately matches the system prompt's "about twenty files" so the
+/// taught number and the enforced number agree.
+pub const BULK_PAUSE_THRESHOLD: u32 = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {
     Allow,
     RequireApproval,
+    /// A remembered rule covers this mutation, but it has already
+    /// auto-approved [`BULK_PAUSE_THRESHOLD`] mutations this run. The
+    /// runaway case (a prompt-injected or confused model rewriting a whole
+    /// folder) is caught here; one approval resumes deliberate bulk work.
+    PauseForReview {
+        /// Mutations the rule auto-approved so far this run.
+        auto_approved: u32,
+    },
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -60,6 +73,12 @@ pub struct RememberedRule {
 pub struct PermissionGate {
     mode: PermissionMode,
     rules: Vec<RememberedRule>,
+    /// Write-tier calls a remembered rule auto-approved this run. Explicit
+    /// clicks never count — the user was present for those.
+    rule_mutations: u32,
+    /// Set when the user answered the pause card with "keep going": rules
+    /// approve freely for the rest of the run.
+    bulk_resumed: bool,
 }
 
 impl PermissionGate {
@@ -67,6 +86,8 @@ impl PermissionGate {
         Self {
             mode,
             rules: Vec::new(),
+            rule_mutations: 0,
+            bulk_resumed: false,
         }
     }
 
@@ -109,21 +130,58 @@ impl PermissionGate {
     }
 
     /// The gate. `paths` are the (already sandbox-resolved) paths the call
-    /// touches; used only for scope-matching remembered rules.
-    pub fn check(&self, tool: &str, tier: RiskTier, paths: &[PathBuf]) -> GateDecision {
+    /// touches; used only for scope-matching remembered rules. Takes `&mut
+    /// self` because a rule-granted mutation is counted against the
+    /// blast-radius pause.
+    pub fn check(&mut self, tool: &str, tier: RiskTier, paths: &[PathBuf]) -> GateDecision {
         match tier {
             RiskTier::Interaction => GateDecision::Allow,
             RiskTier::Delete | RiskTier::Shell => GateDecision::RequireApproval,
+            // Reads never mutate anything, so a rule covering them is not
+            // blast radius — no counting on this arm.
             RiskTier::Read | RiskTier::Network => match self.mode {
                 PermissionMode::AskToMakeChanges => GateDecision::Allow,
-                PermissionMode::AskEveryTime => self.remembered(tool, paths),
+                PermissionMode::AskEveryTime => {
+                    if self.remembered(tool, paths) {
+                        GateDecision::Allow
+                    } else {
+                        GateDecision::RequireApproval
+                    }
+                }
             },
-            RiskTier::Write => self.remembered(tool, paths),
+            RiskTier::Write => {
+                if !self.remembered(tool, paths) {
+                    return GateDecision::RequireApproval;
+                }
+                if self.bulk_resumed {
+                    return GateDecision::Allow;
+                }
+                if self.rule_mutations >= BULK_PAUSE_THRESHOLD {
+                    return GateDecision::PauseForReview {
+                        auto_approved: self.rule_mutations,
+                    };
+                }
+                self.rule_mutations += 1;
+                GateDecision::Allow
+            }
         }
     }
 
-    fn remembered(&self, tool: &str, paths: &[PathBuf]) -> GateDecision {
-        let hit = self.rules.iter().any(|r| {
+    /// The user answered the pause card with "keep approving": remembered
+    /// rules flow freely for the rest of this run.
+    pub fn resume_bulk(&mut self) {
+        self.bulk_resumed = true;
+    }
+
+    /// A run settled. The next run starts with a fresh blast radius and no
+    /// standing bulk resume — "the rest of this turn" means exactly that.
+    pub fn run_ended(&mut self) {
+        self.rule_mutations = 0;
+        self.bulk_resumed = false;
+    }
+
+    fn remembered(&self, tool: &str, paths: &[PathBuf]) -> bool {
+        self.rules.iter().any(|r| {
             r.tool == tool
                 && match &r.scope {
                     None => true,
@@ -131,12 +189,7 @@ impl PermissionGate {
                         !paths.is_empty() && paths.iter().all(|p| p.starts_with(scope as &Path))
                     }
                 }
-        });
-        if hit {
-            GateDecision::Allow
-        } else {
-            GateDecision::RequireApproval
-        }
+        })
     }
 }
 
@@ -164,7 +217,7 @@ mod tests {
             (AskToMakeChanges, RiskTier::Interaction, Allow),
         ];
         for (mode, tier, expected) in cases {
-            let gate = PermissionGate::new(mode);
+            let mut gate = PermissionGate::new(mode);
             assert_eq!(
                 gate.check("some_tool", tier, &[]),
                 expected,
@@ -264,6 +317,69 @@ mod tests {
         assert_eq!(
             gate.check("write_file", RiskTier::Write, &paths),
             RequireApproval
+        );
+    }
+
+    #[test]
+    fn blast_radius_pauses_after_the_threshold_and_resumes_on_approval() {
+        let mut gate = PermissionGate::new(AskToMakeChanges);
+        gate.remember("write_file", RiskTier::Write, None).unwrap();
+        let paths = [PathBuf::from("/g/a.txt")];
+
+        for i in 0..BULK_PAUSE_THRESHOLD {
+            assert_eq!(
+                gate.check("write_file", RiskTier::Write, &paths),
+                Allow,
+                "mutation {i} is inside the budget"
+            );
+        }
+        // The next mutation pauses, carrying the batch size for the card.
+        let paused = GateDecision::PauseForReview {
+            auto_approved: BULK_PAUSE_THRESHOLD,
+        };
+        assert_eq!(gate.check("write_file", RiskTier::Write, &paths), paused);
+        // Asking again does not advance the count — a pause is not a leak.
+        assert_eq!(gate.check("write_file", RiskTier::Write, &paths), paused);
+
+        // One click resumes the rest of the run…
+        gate.resume_bulk();
+        assert_eq!(gate.check("write_file", RiskTier::Write, &paths), Allow);
+
+        // …and the next run starts with a fresh budget, not a standing pass.
+        gate.run_ended();
+        for _ in 0..BULK_PAUSE_THRESHOLD {
+            assert_eq!(gate.check("write_file", RiskTier::Write, &paths), Allow);
+        }
+        assert_eq!(gate.check("write_file", RiskTier::Write, &paths), paused);
+    }
+
+    #[test]
+    fn reads_and_explicit_approvals_never_count_toward_the_pause() {
+        let mut gate = PermissionGate::new(AskEveryTime);
+        gate.remember("read_file", RiskTier::Read, None).unwrap();
+        gate.remember("write_file", RiskTier::Write, None).unwrap();
+        let paths = [PathBuf::from("/g/a.txt")];
+
+        // Rule-covered reads are not mutations: no budget spent.
+        for _ in 0..(BULK_PAUSE_THRESHOLD * 2) {
+            assert_eq!(gate.check("read_file", RiskTier::Read, &paths), Allow);
+        }
+        // Un-remembered tools ask; the asking itself spends nothing.
+        for _ in 0..(BULK_PAUSE_THRESHOLD * 2) {
+            assert_eq!(
+                gate.check("edit_file", RiskTier::Write, &paths),
+                RequireApproval
+            );
+        }
+        // The write rule still has its full budget after all of that.
+        for _ in 0..BULK_PAUSE_THRESHOLD {
+            assert_eq!(gate.check("write_file", RiskTier::Write, &paths), Allow);
+        }
+        assert_eq!(
+            gate.check("write_file", RiskTier::Write, &paths),
+            GateDecision::PauseForReview {
+                auto_approved: BULK_PAUSE_THRESHOLD
+            }
         );
     }
 

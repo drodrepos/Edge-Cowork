@@ -8,7 +8,12 @@
  */
 
 import { useState } from "react";
-import { AlertTriangle, ShieldQuestion, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  PauseCircle,
+  ShieldQuestion,
+  Trash2,
+} from "lucide-react";
 import type { AskUserArgs, PendingApproval } from "@/ipc/types";
 import "./InteractionCards.css";
 
@@ -33,6 +38,8 @@ export function ApprovalCard({
       <header className="ec-card__head">
         {request.destructive ? (
           <Trash2 size={15} strokeWidth={1.75} />
+        ) : request.pausedAfter != null ? (
+          <PauseCircle size={15} strokeWidth={1.75} />
         ) : (
           <ShieldQuestion size={15} strokeWidth={1.75} />
         )}
@@ -43,6 +50,14 @@ export function ApprovalCard({
         <p className="ec-card__warn">
           <AlertTriangle size={13} strokeWidth={1.75} />
           Items go to the Trash and can be restored.
+        </p>
+      ) : null}
+
+      {request.pausedAfter != null ? (
+        <p className="ec-card__pause">
+          This turn has already changed {request.pausedAfter} files
+          automatically. Allowing continues without asking for the rest of this
+          turn.
         </p>
       ) : null}
 
@@ -57,7 +72,8 @@ export function ApprovalCard({
             value={note}
             onChange={(e) => setNote(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter") onRespond(false, { message: note || undefined });
+              if (e.key === "Enter")
+                onRespond(false, { message: note || undefined });
               if (e.key === "Escape") {
                 // Back out of the note, nothing further.
                 e.preventDefault();
@@ -67,7 +83,10 @@ export function ApprovalCard({
             }}
           />
           <div className="ec-card__actions">
-            <button className="ec-btn ec-btn--ghost" onClick={() => setDenying(false)}>
+            <button
+              className="ec-btn ec-btn--ghost"
+              onClick={() => setDenying(false)}
+            >
               Back
             </button>
             <button
@@ -80,7 +99,10 @@ export function ApprovalCard({
         </div>
       ) : (
         <div className="ec-card__actions">
-          <button className="ec-btn ec-btn--ghost" onClick={() => setDenying(true)}>
+          <button
+            className="ec-btn ec-btn--ghost"
+            onClick={() => setDenying(true)}
+          >
             Don't allow
           </button>
           {/* Deletions and shell commands are never rememberable. */}
@@ -98,7 +120,7 @@ export function ApprovalCard({
             autoFocus={!request.destructive}
             onClick={() => onRespond(true)}
           >
-            Allow
+            {request.pausedAfter != null ? "Keep approving" : "Allow"}
           </button>
         </div>
       )}
@@ -156,7 +178,10 @@ export function QuestionCard({
                 onChange={(e) => setFreeText(e.target.value)}
                 onBlur={() => {
                   if (freeText.trim()) {
-                    setChosen({ ...chosen, [question.question]: freeText.trim() });
+                    setChosen({
+                      ...chosen,
+                      [question.question]: freeText.trim(),
+                    });
                   }
                   setWriting(null);
                 }}

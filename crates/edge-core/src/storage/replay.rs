@@ -24,6 +24,8 @@ pub struct PendingApproval {
     pub call: ToolCall,
     pub summary: String,
     pub risk: RiskTier,
+    /// Carried from the logged request: this card is the blast-radius pause.
+    pub paused_after: Option<u32>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -66,6 +68,7 @@ struct Request {
     call_index: Option<usize>,
     summary: String,
     risk: RiskTier,
+    paused_after: Option<u32>,
     call: Option<ToolCall>,
 }
 
@@ -172,6 +175,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 tool,
                 summary,
                 risk,
+                paused_after,
             } => {
                 // Which announced call this card is about. Only some calls
                 // are gated, so "first one with this id" is wrong whenever an
@@ -196,6 +200,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     call_index: index,
                     summary: summary.clone(),
                     risk: *risk,
+                    paused_after: *paused_after,
                     call: index.map(|i| turn_calls[i].clone()),
                 });
             }
@@ -233,6 +238,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 call,
                 summary: r.summary.clone(),
                 risk: r.risk,
+                paused_after: r.paused_after,
                 decided: decisions.get(&r.id).cloned(),
             })
         })
@@ -360,6 +366,7 @@ mod tests {
             tool: tool.into(),
             summary: format!("Run {tool}"),
             risk: RiskTier::Write,
+            paused_after: None,
         }
     }
 

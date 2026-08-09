@@ -45,6 +45,7 @@ pub fn run() {
             commands::delete_profile,
             commands::set_active_profile,
             commands::get_settings,
+            commands::set_permission_mode,
             commands::list_grants,
             commands::revoke_grant,
             commands::attach_folder,

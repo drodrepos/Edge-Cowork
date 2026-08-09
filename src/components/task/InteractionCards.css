@@ -40,6 +40,15 @@
   color: var(--danger);
 }
 
+/* The blast-radius check-in: a calm note, not a warning — the user set the
+   rule up; the gate is only pausing to confirm the batch is intended. */
+.ec-card__pause {
+  margin: 0 0 var(--s2);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
 .ec-card__paths {
   margin: 0 0 var(--s3);
   padding: 0;

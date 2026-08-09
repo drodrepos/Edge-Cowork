@@ -31,7 +31,11 @@ const ASK_USER = "ask_user";
  */
 function validQuestions(args: unknown): AskUserArgs | null {
   const questions = (args as AskUserArgs | null)?.questions;
-  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 4) {
+  if (
+    !Array.isArray(questions) ||
+    questions.length < 1 ||
+    questions.length > 4
+  ) {
     return null;
   }
   const ok = questions.every(
@@ -44,7 +48,8 @@ function validQuestions(args: unknown): AskUserArgs | null {
       q.options.length >= 2 &&
       q.options.length <= 4 &&
       q.options.every(
-        (o) => typeof o?.label === "string" && typeof o?.description === "string",
+        (o) =>
+          typeof o?.label === "string" && typeof o?.description === "string",
       ),
   );
   return ok ? { questions } : null;
@@ -136,7 +141,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         const actions = get().liveActions;
         let target = -1;
         for (let i = actions.length - 1; i >= 0; i -= 1) {
-          if (actions[i].callId === event.callId && actions[i].status === undefined) {
+          if (
+            actions[i].callId === event.callId &&
+            actions[i].status === undefined
+          ) {
             target = i;
             break;
           }
@@ -160,6 +168,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             args: event.args,
             destructive: event.destructive,
             canRemember: event.canRemember,
+            pausedAfter: event.pausedAfter,
           },
         });
         break;
@@ -204,7 +213,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     if (token !== openToken || !isCurrent(sessionId)) return;
 
     // A parked run keeps its card; only a settled one goes idle.
-    const parked = status === "awaiting_approval" || status === "awaiting_answer";
+    const parked =
+      status === "awaiting_approval" || status === "awaiting_answer";
     set({
       ...(items ? { items } : {}),
       streaming: "",
@@ -224,7 +234,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       set({ status: "running" });
       status = await call((e) => handleEvent(sessionId, e));
     } catch (e) {
-      if (token === openToken && isCurrent(sessionId)) set({ error: String(e) });
+      if (token === openToken && isCurrent(sessionId))
+        set({ error: String(e) });
     } finally {
       await settle(sessionId, token, status);
     }
@@ -307,12 +318,18 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         // Nothing was persisted, so drop the optimistic bubble and surface
         // the reason. The composer keeps the text so it is not lost.
         if (token === openToken && isCurrent(sessionId)) {
-          set({ items: get().items.slice(0, -1), error: String(e), status: "idle" });
+          set({
+            items: get().items.slice(0, -1),
+            error: String(e),
+            status: "idle",
+          });
         }
         throw e;
       }
 
-      await drive(sessionId, token, (onEvent) => api.runTurn(sessionId, onEvent));
+      await drive(sessionId, token, (onEvent) =>
+        api.runTurn(sessionId, onEvent),
+      );
     },
 
     respondToApproval: async (approved, options) => {
@@ -392,7 +409,9 @@ function pendingFromLog(entries: SessionEntry[]): {
   for (let i = last + 1; i < entries.length; i += 1) {
     const entry = entries[i];
     if (entry.t === "tool") {
-      const hit = calls.findIndex((c, j) => c.id === entry.call_id && !resolved.has(j));
+      const hit = calls.findIndex(
+        (c, j) => c.id === entry.call_id && !resolved.has(j),
+      );
       if (hit >= 0) resolved.add(hit);
     } else if (entry.t === "approval_request") {
       const hit = calls.findIndex(
@@ -422,7 +441,12 @@ function pendingFromLog(entries: SessionEntry[]): {
         summary: entry.summary,
         args: null,
         destructive: entry.risk === "delete",
-        canRemember: entry.risk !== "delete" && entry.risk !== "shell",
+        // The pause card's rule already exists; no second "Always allow".
+        canRemember:
+          entry.risk !== "delete" &&
+          entry.risk !== "shell" &&
+          entry.paused_after == null,
+        pausedAfter: entry.paused_after,
       },
       pendingQuestions: null,
       status: "awaiting_approval",
@@ -487,7 +511,9 @@ export function mergeLiveActions(
   const claimed = new Set<number>();
   const actions = last.actions.map((a) => {
     if (a.status) return a;
-    const hit = live.findIndex((l, j) => l.callId === a.callId && !claimed.has(j));
+    const hit = live.findIndex(
+      (l, j) => l.callId === a.callId && !claimed.has(j),
+    );
     if (hit < 0) return a;
     claimed.add(hit);
     return { ...a, status: live[hit].status, note: live[hit].note };
@@ -519,7 +545,10 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
    * Pair the turn at `index` with the requests and results logged between
    * it and the next turn, each call with its own, in log order.
    */
-  const collectTurn = (index: number, calls: { id: string; name: string }[]) => {
+  const collectTurn = (
+    index: number,
+    calls: { id: string; name: string }[],
+  ) => {
     const requests: { callId: string; tool: string; summary: string }[] = [];
     const results: {
       callId: string;
@@ -566,7 +595,9 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         if (reqFor[i] < 0) {
           const r = requests.findIndex(
             (x, j) =>
-              x.callId === c.id && !takenReq.has(j) && (!exact || x.tool === c.name),
+              x.callId === c.id &&
+              !takenReq.has(j) &&
+              (!exact || x.tool === c.name),
           );
           if (r >= 0) {
             reqFor[i] = r;
@@ -576,7 +607,9 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         if (resFor[i] < 0) {
           const s = results.findIndex(
             (x, j) =>
-              x.callId === c.id && !takenRes.has(j) && (!exact || x.name === c.name),
+              x.callId === c.id &&
+              !takenRes.has(j) &&
+              (!exact || x.name === c.name),
           );
           if (s >= 0) {
             resFor[i] = s;

@@ -46,6 +46,12 @@ pub enum AgentEvent {
         args: Value,
         destructive: bool,
         can_remember: bool,
+        /// Set when this is the blast-radius pause card: mutations a
+        /// remembered rule auto-approved this run before the gate stopped
+        /// to check in.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        paused_after: Option<u32>,
     },
     AskUser {
         call_id: String,
@@ -150,6 +156,7 @@ mod tests {
             args: serde_json::json!({"path": "/g/a.txt"}),
             destructive: false,
             can_remember: true,
+            paused_after: None,
         })
         .unwrap();
         for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {

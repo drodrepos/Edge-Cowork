@@ -7,6 +7,7 @@ import { mergeLiveActions, useTaskStore } from "@/stores/taskStore";
 import { EmptyState, IconButton } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { FolderChip } from "./FolderChip";
+import { PermissionModeChip } from "./PermissionModeChip";
 import "./TaskView.css";
 
 export function TaskView({
@@ -276,6 +277,7 @@ export function TaskView({
           />
           <div className="ec-composer__footer">
             <FolderChip sessionId={sessionId} />
+            <PermissionModeChip sessionId={sessionId} />
             <button className="ec-composer__chip" onClick={onOpenSettings}>
               {model?.kind === "cloud" ? (
                 <Cloud size={14} strokeWidth={1.75} />

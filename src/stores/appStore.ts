@@ -13,6 +13,7 @@ import type {
   AppSettings,
   GrantRecord,
   ModelConfig,
+  PermissionMode,
   Profile,
   SessionMeta,
 } from "@/ipc/types";
@@ -53,6 +54,7 @@ interface AppStore {
   ) => Promise<void>;
   detachFolder: (sessionId: string, path: string) => Promise<void>;
   revokeGrant: (path: string) => Promise<void>;
+  setPermissionMode: (sessionId: string, mode: PermissionMode) => Promise<void>;
   saveModel: (config: ModelConfig) => Promise<void>;
   deleteModel: (configId: string) => Promise<void>;
   setActiveModel: (configId: string) => Promise<void>;
@@ -174,6 +176,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   revokeGrant: async (path) => set({ grants: await api.revokeGrant(path) }),
+
+  setPermissionMode: async (sessionId, mode) => {
+    const updated = await api.setPermissionMode(sessionId, mode);
+    listEpoch += 1;
+    const settings = get().settings;
+    set({
+      sessions: get().sessions.map((s) => (s.id === sessionId ? updated : s)),
+      // The backend also remembers the mode as the next task's default.
+      settings: settings
+        ? { ...settings, last_permission_mode: mode }
+        : settings,
+    });
+  },
 
   saveModel: async (config) =>
     set({ settings: await api.saveModelConfig(config) }),

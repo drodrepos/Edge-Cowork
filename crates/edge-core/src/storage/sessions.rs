@@ -185,6 +185,12 @@ pub enum SessionEntry {
         tool: String,
         summary: String,
         risk: RiskTier,
+        /// Set when this card is the blast-radius pause: how many mutations
+        /// a remembered rule had auto-approved this run before the gate
+        /// stopped to check in. Absent on ordinary cards and in old logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        paused_after: Option<u32>,
     },
     /// Written BEFORE the approved tool executes (decision-before-execution:
     /// a decision with no following Tool entry means "unknown outcome" and
@@ -637,6 +643,7 @@ mod tests {
                 tool: "list_dir".into(),
                 summary: "List /g".into(),
                 risk: RiskTier::Read,
+                paused_after: None,
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),

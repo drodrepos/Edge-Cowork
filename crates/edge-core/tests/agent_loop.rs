@@ -646,6 +646,7 @@ async fn crash_window_read_reruns_silently() {
                 tool: "read_file".into(),
                 summary: "Read a.txt".into(),
                 risk: RiskTier::Read,
+                paused_after: None,
             },
         )
         .unwrap();
@@ -741,6 +742,7 @@ async fn crash_window_write_reasks_the_user() {
                 tool: "write_file".into(),
                 summary: "Write w.md".into(),
                 risk: RiskTier::Write,
+                paused_after: None,
             },
         )
         .unwrap();
@@ -830,6 +832,7 @@ async fn crash_window_denied_completes_the_record() {
                 tool: "write_file".into(),
                 summary: "Write no.md".into(),
                 risk: RiskTier::Write,
+                paused_after: None,
             },
         )
         .unwrap();

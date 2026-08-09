@@ -195,6 +195,16 @@ textarea.ec-input {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Two-line items: a label with a quieter explanation under it. */
+.ec-menu__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.ec-menu__sub {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
 .ec-menu__item[data-highlighted] {
   background: var(--bg-hover);
 }
