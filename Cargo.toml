@@ -17,6 +17,9 @@ globset = "0.4"
 # silently compiles against its in-memory mock, which persists nothing, so
 # API keys would appear to save and then vanish.
 keyring = { version = "3", features = ["apple-native"] }
+# copyfile(3) with COPYFILE_CLONE for the backup store: an APFS clone is
+# instant and free until either copy diverges.
+libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }

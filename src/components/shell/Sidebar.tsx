@@ -8,6 +8,7 @@ import {
   Settings,
   User,
 } from "lucide-react";
+import * as api from "@/ipc/commands";
 import type { SessionMeta } from "@/ipc/types";
 import { holdSessionList, useAppStore } from "@/stores/appStore";
 import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
@@ -247,6 +248,17 @@ export function Sidebar({
                       }}
                     >
                       Rename
+                    </Menu.Item>
+                    <Menu.Item
+                      className="ec-menu__item"
+                      onSelect={() => {
+                        selectedRef.current = true;
+                        // Restore is Finder-level by design: copy the file
+                        // back out of the folder this opens.
+                        void api.revealBackups(session.id).catch(() => {});
+                      }}
+                    >
+                      Show file backups
                     </Menu.Item>
                     <Menu.Item
                       className="ec-menu__item is-danger"

@@ -10,6 +10,7 @@ use edge_core::keychain::model_account;
 use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
+use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::profiles::Profile;
@@ -301,9 +302,15 @@ fn build_runtime(
     }
     let guard = PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
         .map_err(|e| AppError::Message(e.to_string()))?;
+    // Clone-before-first-mutation backups live and die with the session.
+    let backup = Arc::new(BackupStore::new(
+        state.root.session_dir(session_id).join("backups"),
+        guard.roots().to_vec(),
+    ));
     let ctx = ToolCtx {
         guard,
         trasher: Arc::new(SystemTrasher),
+        backup,
     };
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -401,6 +408,44 @@ pub fn set_permission_mode(
     })?;
     state.update_settings(|s| s.last_permission_mode = mode)?;
     Ok(meta)
+}
+
+// ---------------------------------------------------------------- backups
+
+/// The Settings size line, in one number.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupStats {
+    pub total_bytes: u64,
+}
+
+#[tauri::command]
+pub fn backup_stats(state: State<'_, AppState>) -> AppResult<BackupStats> {
+    Ok(BackupStats {
+        total_bytes: edge_core::sandbox::backup::total_bytes(&state.root.sessions_dir()),
+    })
+}
+
+/// The Settings "Clear now": every session's backups, gone at once.
+/// Sessions themselves are untouched.
+#[tauri::command]
+pub fn clear_backups(state: State<'_, AppState>) -> AppResult<BackupStats> {
+    edge_core::sandbox::backup::clear(&state.root.sessions_dir());
+    backup_stats(state)
+}
+
+/// Open a session's backups folder in Finder — restore is Finder-level by
+/// design (copy the file back out). Opened, not revealed: revealing selects
+/// the folder inside the session directory, stranding the user among
+/// meta.json and session.jsonl, clicks away from their files.
+#[tauri::command]
+pub fn reveal_backups(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
+    // Ensure the session exists; never mint directories for arbitrary ids.
+    state.sessions.load_meta(&session_id)?;
+    let dir = state.root.session_dir(&session_id).join("backups");
+    std::fs::create_dir_all(&dir).map_err(|e| AppError::Message(e.to_string()))?;
+    tauri_plugin_opener::open_path(&dir, None::<&str>)
+        .map_err(|e| AppError::Message(e.to_string()))
 }
 
 // ----------------------------------------------------------------- grants

@@ -53,6 +53,14 @@ export function ApprovalCard({
         </p>
       ) : null}
 
+      {request.backupError != null ? (
+        <p className="ec-card__warn">
+          <AlertTriangle size={13} strokeWidth={1.75} />
+          This file couldn’t be backed up first — allowing changes it with no
+          copy to restore.
+        </p>
+      ) : null}
+
       {request.pausedAfter != null ? (
         // "Changes", not "files": the count is auto-approved write actions,
         // and twenty edits to one document must not read as twenty files.

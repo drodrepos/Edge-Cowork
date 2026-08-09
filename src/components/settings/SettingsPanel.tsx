@@ -478,6 +478,24 @@ function FoldersPane() {
   const grants = useAppStore((s) => s.grants);
   const revokeGrant = useAppStore((s) => s.revokeGrant);
   const [error, setError] = useState<string | null>(null);
+  // Retention is stated, not hidden: the pane owns the size figure.
+  const [backupBytes, setBackupBytes] = useState<number | null>(null);
+  const [clearing, setClearing] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .backupStats()
+      .then((s) => {
+        if (!cancelled) setBackupBytes(s.totalBytes);
+      })
+      .catch(() => {
+        // The line simply omits the size; the retention statement stands.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   return (
     <>
@@ -525,8 +543,40 @@ function FoldersPane() {
         </ul>
       )}
       {error ? <p className="ec-settings__error">{error}</p> : null}
+
+      <h2 className="ec-settings__h2">Backups</h2>
+      <p className="ec-settings__lede">
+        Backups of files the agent changed are kept for 30 days
+        {backupBytes != null ? ` · ${formatBytes(backupBytes)}` : ""}. Each
+        task's “Show file backups” opens its folder; restoring is copying a file
+        back out.
+      </p>
+      <Button
+        variant="outline"
+        disabled={clearing || backupBytes === 0}
+        onClick={async () => {
+          setClearing(true);
+          setError(null);
+          try {
+            setBackupBytes((await api.clearBackups()).totalBytes);
+          } catch (e) {
+            setError(String(e));
+          } finally {
+            setClearing(false);
+          }
+        }}
+      >
+        {clearing ? "Clearing…" : "Clear now"}
+      </Button>
     </>
   );
+}
+
+/** "12 KB", "3.4 MB" — coarse on purpose; this is a reassurance figure. */
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 /** "3:42 PM" today, "Aug 9" this year, "Aug 9, 2025" beyond. */

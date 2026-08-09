@@ -8,6 +8,8 @@
 //! Deletion never unlinks: it goes through [`Trasher`] so items land in the
 //! macOS Trash and stay recoverable.
 
+pub mod backup;
+
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};

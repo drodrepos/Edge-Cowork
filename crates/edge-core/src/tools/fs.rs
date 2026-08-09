@@ -114,6 +114,14 @@ impl Tool for WriteFile {
             .into_iter()
             .collect()
     }
+    fn mutation_targets(&self, args: &Value) -> Vec<String> {
+        // Overwriting replaces content; whether the file pre-exists is the
+        // backup store's question, not ours.
+        opt_str(args, "path")
+            .map(String::from)
+            .into_iter()
+            .collect()
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "Write {}",
@@ -177,6 +185,12 @@ impl Tool for EditFile {
         }
     }
     fn arg_paths(&self, args: &Value) -> Vec<String> {
+        opt_str(args, "path")
+            .map(String::from)
+            .into_iter()
+            .collect()
+    }
+    fn mutation_targets(&self, args: &Value) -> Vec<String> {
         opt_str(args, "path")
             .map(String::from)
             .into_iter()
@@ -513,6 +527,18 @@ impl Tool for MovePath {
             .filter_map(|k| opt_str(args, k).map(String::from))
             .collect()
     }
+    fn mutation_targets(&self, args: &Value) -> Vec<String> {
+        // Only an overwriting move destroys content — the destination's.
+        // The source lives on wherever it lands.
+        if opt_bool(args, "overwrite", false) {
+            opt_str(args, "destination")
+                .map(String::from)
+                .into_iter()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
     fn summarize(&self, args: &Value) -> String {
         let verb = if opt_bool(args, "copy", false) {
             "Copy"
@@ -714,19 +740,26 @@ mod tests {
     struct Fx {
         grant: TempDir,
         _graveyard: TempDir,
+        _backups: TempDir,
         ctx: ToolCtx,
     }
 
     fn fx() -> Fx {
         let grant = TempDir::new().unwrap();
         let graveyard = TempDir::new().unwrap();
+        let backups = TempDir::new().unwrap();
         let ctx = ToolCtx {
             guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
             trasher: Arc::new(MockTrasher::new(graveyard.path().to_path_buf())),
+            backup: Arc::new(crate::sandbox::backup::BackupStore::new(
+                backups.path().to_path_buf(),
+                vec![grant.path().to_path_buf()],
+            )),
         };
         Fx {
             grant,
             _graveyard: graveyard,
+            _backups: backups,
             ctx,
         }
     }

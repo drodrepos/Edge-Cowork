@@ -87,6 +87,21 @@ impl AppState {
         // Never propagates: a corrupt shortcut list must not brick launch.
         let grants = grants::load_or_set_aside(&root);
 
+        // The 30-day backup GC — old backup files only, never sessions.
+        // Off the main thread: launch must not wait on a directory walk.
+        {
+            let sessions_dir = root.sessions_dir();
+            std::thread::spawn(move || {
+                let deleted = edge_core::sandbox::backup::gc(
+                    &sessions_dir,
+                    edge_core::sandbox::backup::RETENTION,
+                );
+                if deleted > 0 {
+                    tracing::info!("backup GC removed {deleted} expired files");
+                }
+            });
+        }
+
         Ok(Self {
             sessions: SessionStore::new(root.clone()),
             secrets: Arc::new(KeychainStore),

@@ -191,6 +191,17 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         paused_after: Option<u32>,
+        /// The clone taken before this mutation, relative to the session's
+        /// backups folder. Absent for reads, creations, and old logs.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        backup_id: Option<String>,
+        /// Set when the backup could not be taken. Approving a card that
+        /// carries this is the explicit "proceed without backup" override —
+        /// the write is otherwise blocked, never silently unprotected.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        backup_error: Option<String>,
     },
     /// Written BEFORE the approved tool executes (decision-before-execution:
     /// a decision with no following Tool entry means "unknown outcome" and
@@ -644,6 +655,8 @@ mod tests {
                 summary: "List /g".into(),
                 risk: RiskTier::Read,
                 paused_after: None,
+                backup_id: None,
+                backup_error: None,
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),

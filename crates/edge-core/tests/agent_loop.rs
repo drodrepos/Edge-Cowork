@@ -11,6 +11,7 @@ use edge_core::agent::runtime::{RuntimeConfig, SessionRuntime};
 use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
 use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
+use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, Trasher};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
@@ -71,6 +72,10 @@ impl Harness {
             ToolCtx {
                 guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
                 trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+                backup: Arc::new(BackupStore::new(
+                    store.data_root().session_dir(&meta.id).join("backups"),
+                    vec![grant.path().to_path_buf()],
+                )),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -114,6 +119,13 @@ impl Harness {
             ToolCtx {
                 guard: PathGuard::new([self.grant.path().to_path_buf()]).unwrap(),
                 trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+                backup: Arc::new(BackupStore::new(
+                    self.store
+                        .data_root()
+                        .session_dir(&self.session_id)
+                        .join("backups"),
+                    vec![self.grant.path().to_path_buf()],
+                )),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -647,6 +659,8 @@ async fn crash_window_read_reruns_silently() {
                 summary: "Read a.txt".into(),
                 risk: RiskTier::Read,
                 paused_after: None,
+                backup_id: None,
+                backup_error: None,
             },
         )
         .unwrap();
@@ -743,6 +757,8 @@ async fn crash_window_write_reasks_the_user() {
                 summary: "Write w.md".into(),
                 risk: RiskTier::Write,
                 paused_after: None,
+                backup_id: None,
+                backup_error: None,
             },
         )
         .unwrap();
@@ -833,6 +849,8 @@ async fn crash_window_denied_completes_the_record() {
                 summary: "Write no.md".into(),
                 risk: RiskTier::Write,
                 paused_after: None,
+                backup_id: None,
+                backup_error: None,
             },
         )
         .unwrap();
@@ -1163,6 +1181,10 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
         ToolCtx {
             guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
             trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+            backup: Arc::new(BackupStore::new(
+                store.data_root().session_dir(&meta.id).join("backups"),
+                vec![grant.path().to_path_buf()],
+            )),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
         RuntimeConfig {
@@ -1267,6 +1289,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
             summary: "Write f0.md".into(),
             risk: RiskTier::Write,
             paused_after: None,
+            backup_id: None,
+            backup_error: None,
         },
     );
     append(
@@ -1294,6 +1318,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
             summary: "Write f21.md".into(),
             risk: RiskTier::Write,
             paused_after: Some(20),
+            backup_id: None,
+            backup_error: None,
         },
     );
 
@@ -1410,6 +1436,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
             summary: "Write h.md".into(),
             risk: RiskTier::Write,
             paused_after: None,
+            backup_id: None,
+            backup_error: None,
         },
     );
     h.reload(PermissionMode::AskToMakeChanges);
@@ -1469,6 +1497,8 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 summary: "Move a.md over b.md".into(),
                 risk: RiskTier::Delete,
                 paused_after: None,
+                backup_id: None,
+                backup_error: None,
             },
         )
         .unwrap();
@@ -1493,4 +1523,140 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
     assert_eq!(card.0, RiskTier::Delete, "per-arguments tier survives");
     assert!(card.1, "destructive styling survives");
     assert!(!card.2, "no Always-allow the gate would refuse");
+}
+
+/// The clone-before-first-mutation contract, end to end: an approved write
+/// to a pre-existing file leaves the original in the session's backups
+/// folder and records the backup id on the approval entry.
+#[tokio::test]
+async fn approved_write_backs_up_the_original_first() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "rewritten"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "original").unwrap();
+
+    h.rt.send_message("rewrite it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The file changed; the backup holds it as the session found it.
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("notes.md")).unwrap(),
+        "rewritten"
+    );
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    let grant_name = h.grant.path().file_name().unwrap().to_owned();
+    assert_eq!(
+        std::fs::read_to_string(backups.join(&grant_name).join("notes.md")).unwrap(),
+        "original"
+    );
+    // And the approval entry names the backup.
+    let backup_id = h.entries().iter().find_map(|e| match e {
+        SessionEntry::ApprovalRequest { backup_id, .. } => backup_id.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        backup_id.as_deref(),
+        Some(
+            std::path::Path::new(&grant_name)
+                .join("notes.md")
+                .to_str()
+                .unwrap()
+        )
+    );
+    h.assert_no_rejections().await;
+}
+
+/// A failed backup is never a silent skip: the card carries the error,
+/// approving it is the explicit override — and even a rule-covered write
+/// that would have run unattended is forced back onto a card.
+#[tokio::test]
+async fn failed_backup_blocks_the_write_behind_an_override_card() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("a.md").to_string_lossy(), "content": "new a"}),
+            ),
+            MockTurn::tool_call(
+                "w2",
+                "write_file",
+                &json!({"path": g.join("b.md").to_string_lossy(), "content": "new b"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.md"), "old a").unwrap();
+    std::fs::write(h.grant.path().join("b.md"), "old b").unwrap();
+    // Break the backup store: a *file* where its directory must go.
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+    std::fs::write(session_dir.join("backups"), b"in the way").unwrap();
+
+    h.rt.send_message("rewrite both").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let first = h.drain_events();
+    let err = first.iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest { backup_error, .. } => backup_error.clone(),
+        _ => None,
+    });
+    assert!(
+        err.expect("card carries the backup failure")
+            .contains("a.md"),
+        "the error names the file"
+    );
+
+    // Approve with "always allow": the override writes a.md un-backed-up,
+    // and the now rule-covered b.md must STILL come back as a card — a
+    // failed backup forces even auto-approved mutations to ask.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, true).await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
+        "new a"
+    );
+    let second = h.drain_events();
+    let err2 = second.iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest { backup_error, .. } => backup_error.clone(),
+        _ => None,
+    });
+    assert!(
+        err2.expect("rule-covered write still asks")
+            .contains("b.md"),
+        "second card names b.md"
+    );
+
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("b.md")).unwrap(),
+        "new b"
+    );
+    h.assert_no_rejections().await;
 }

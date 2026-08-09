@@ -26,6 +26,9 @@ pub struct PendingApproval {
     pub risk: RiskTier,
     /// Carried from the logged request: this card is the blast-radius pause.
     pub paused_after: Option<u32>,
+    /// Carried from the logged request: the pre-mutation backup failed and
+    /// approving means proceeding without one.
+    pub backup_error: Option<String>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -76,6 +79,7 @@ struct Request {
     summary: String,
     risk: RiskTier,
     paused_after: Option<u32>,
+    backup_error: Option<String>,
     call: Option<ToolCall>,
 }
 
@@ -200,6 +204,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 summary,
                 risk,
                 paused_after,
+                backup_id: _,
+                backup_error,
             } => {
                 // Which announced call this card is about. Only some calls
                 // are gated, so "first one with this id" is wrong whenever an
@@ -225,6 +231,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     summary: summary.clone(),
                     risk: *risk,
                     paused_after: *paused_after,
+                    backup_error: backup_error.clone(),
                     call: index.map(|i| turn_calls[i].clone()),
                 });
             }
@@ -274,6 +281,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 summary: r.summary.clone(),
                 risk: r.risk,
                 paused_after: r.paused_after,
+                backup_error: r.backup_error.clone(),
                 decided: decisions.get(&r.id).cloned(),
             })
         })
@@ -404,6 +412,8 @@ mod tests {
             summary: format!("Run {tool}"),
             risk: RiskTier::Write,
             paused_after: None,
+            backup_id: None,
+            backup_error: None,
         }
     }
 

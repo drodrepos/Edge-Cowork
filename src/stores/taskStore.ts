@@ -169,6 +169,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             destructive: event.destructive,
             canRemember: event.canRemember,
             pausedAfter: event.pausedAfter,
+            backupError: event.backupError,
           },
         });
         break;
@@ -448,6 +449,7 @@ function pendingFromLog(entries: SessionEntry[]): {
           entry.risk !== "shell" &&
           entry.paused_after == null,
         pausedAfter: entry.paused_after,
+        backupError: entry.backup_error,
       },
       pendingQuestions: null,
       status: "awaiting_approval",

@@ -9,6 +9,7 @@ import type {
   Appearance,
   AppSettings,
   AttachOutcome,
+  BackupStats,
   Bootstrap,
   DiscoveredEndpoint,
   GrantRecord,
@@ -113,6 +114,17 @@ export const setActiveProfile = (profileId: string) =>
 /** Applies from the next drive; also becomes the default for new tasks. */
 export const setPermissionMode = (sessionId: string, mode: PermissionMode) =>
   invoke<SessionMeta>("set_permission_mode", { sessionId, mode });
+
+// -- backups
+
+export const backupStats = () => invoke<BackupStats>("backup_stats");
+
+/** Deletes every session's backups; sessions themselves are untouched. */
+export const clearBackups = () => invoke<BackupStats>("clear_backups");
+
+/** Reveal a session's backups folder in Finder (restore is Finder-level). */
+export const revealBackups = (sessionId: string) =>
+  invoke<void>("reveal_backups", { sessionId });
 
 // -- folder grants
 

@@ -23,6 +23,7 @@ tracing.workspace = true
 trash.workspace = true
 ts-rs.workspace = true
 ulid.workspace = true
+libc.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]

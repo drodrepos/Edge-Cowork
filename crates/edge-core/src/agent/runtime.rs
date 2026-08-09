@@ -61,6 +61,8 @@ enum Pending {
         /// This card is the blast-radius pause; approving it resumes
         /// automatic rule approvals for the rest of the run.
         paused_after: Option<u32>,
+        /// The pre-mutation backup failed; approving proceeds without one.
+        backup_error: Option<String>,
     },
     Question {
         call: ToolCall,
@@ -161,6 +163,7 @@ impl SessionRuntime {
                     remaining: replayed.unresolved_calls.clone(),
                     prior_decision: a.decided.map(|d| d.decision),
                     paused_after: a.paused_after,
+                    backup_error: a.backup_error,
                 }),
                 SessionStatus::AwaitingApproval,
             ),
@@ -590,12 +593,30 @@ impl SessionRuntime {
 
             // Per-call tier: some tools are riskier with certain arguments.
             let tier = tool.tier_for(&call.arguments);
+
+            // Clone-before-first-mutation, before the call runs or is asked
+            // about. Success rides the approval entry as backup_id; failure
+            // is never a silent skip — even an auto-approved call is forced
+            // onto a card, and approving a card that carries the error is
+            // the explicit "proceed without backup" override.
+            let mut backup_id = None;
+            let mut backup_error = None;
+            for raw in tool.mutation_targets(&call.arguments) {
+                // Out-of-grant paths fail in execute with the sandbox's own
+                // error; nothing to protect here.
+                if let Ok(resolved) = self.ctx.guard.resolve(&raw) {
+                    match self.ctx.backup.ensure_backup(&resolved) {
+                        Ok(id) => backup_id = id,
+                        Err(e) => backup_error = Some(e.to_string()),
+                    }
+                }
+            }
+
             match self.gate.check(tool.name(), tier, &paths) {
-                GateDecision::Allow => {
+                GateDecision::Allow if backup_error.is_none() => {
                     self.execute_and_record(tool, &call).await?;
                 }
-                decision
-                @ (GateDecision::RequireApproval | GateDecision::PauseForReview { .. }) => {
+                decision => {
                     let paused_after = match decision {
                         GateDecision::PauseForReview { auto_approved } => Some(auto_approved),
                         _ => None,
@@ -612,6 +633,8 @@ impl SessionRuntime {
                             summary: summary.clone(),
                             risk: tier,
                             paused_after,
+                            backup_id,
+                            backup_error: backup_error.clone(),
                         },
                     )?;
                     self.emit(AgentEvent::PermissionRequest {
@@ -624,6 +647,7 @@ impl SessionRuntime {
                         destructive: tier == RiskTier::Delete,
                         can_remember: can_remember(tier, paused_after),
                         paused_after,
+                        backup_error: backup_error.clone(),
                     });
                     self.pending = Some(Pending::Approval {
                         request_id,
@@ -631,6 +655,7 @@ impl SessionRuntime {
                         remaining: queue.into_iter().collect(),
                         prior_decision: None,
                         paused_after,
+                        backup_error,
                     });
                     self.set_status(SessionStatus::AwaitingApproval)?;
                     return Ok(DispatchOutcome::Parked(SessionStatus::AwaitingApproval));
@@ -698,6 +723,9 @@ impl SessionRuntime {
             remaining,
             prior_decision,
             paused_after,
+            // Approving a card that carries a backup error IS the override;
+            // nothing extra to do here — the backup was simply never taken.
+            backup_error: _,
         }) = self.pending.take()
         else {
             // Reached when a card is answered that the engine no longer
@@ -819,6 +847,7 @@ impl SessionRuntime {
                 call,
                 prior_decision,
                 paused_after,
+                backup_error,
                 ..
             }) => {
                 // Per-arguments tier, exactly as dispatch computed it: the
@@ -860,6 +889,7 @@ impl SessionRuntime {
                             destructive: tier == RiskTier::Delete,
                             can_remember: can_remember(tier, paused_after),
                             paused_after,
+                            backup_error,
                         });
                         self.set_status(SessionStatus::AwaitingApproval)?;
                         Ok(SessionStatus::AwaitingApproval)

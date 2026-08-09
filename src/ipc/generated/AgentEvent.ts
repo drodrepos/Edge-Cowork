@@ -17,4 +17,9 @@ export type AgentEvent = { "type": "turnStarted", turnId: string, } | { "type": 
  * remembered rule auto-approved this run before the gate stopped
  * to check in.
  */
-pausedAfter?: number, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };
+pausedAfter?: number, 
+/**
+ * Set when the pre-mutation backup failed: approving this card is
+ * the explicit "proceed without backup" override.
+ */
+backupError?: string, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };

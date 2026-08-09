@@ -16,6 +16,7 @@ use thiserror::Error;
 
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
+use crate::sandbox::backup::BackupStore;
 use crate::sandbox::{PathGuard, SandboxError, Trasher};
 
 #[derive(Debug, Error)]
@@ -47,6 +48,10 @@ impl ToolError {
 pub struct ToolCtx {
     pub guard: PathGuard,
     pub trasher: Arc<dyn Trasher>,
+    /// Session-scoped clone-before-first-mutation store. The *runtime*
+    /// takes the backup before a mutating call runs or is asked about;
+    /// tools never write to it themselves.
+    pub backup: Arc<BackupStore>,
 }
 
 #[async_trait]
@@ -66,6 +71,14 @@ pub trait Tool: Send + Sync {
     /// approval card. Best effort; unresolved paths just don't match scoped
     /// remember-rules (safe default: approval required).
     fn arg_paths(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
+    /// Raw paths whose *current content* this call would replace — what the
+    /// runtime must back up before execution. Distinct from `arg_paths`:
+    /// reads and creations appear there but must never trigger a backup.
+    /// (Deletion is absent by design — `delete_path` goes to the Trash,
+    /// which is already the recovery copy.)
+    fn mutation_targets(&self, _args: &Value) -> Vec<String> {
         Vec::new()
     }
     /// One human line for the approval card ("Edit budget.xlsx").

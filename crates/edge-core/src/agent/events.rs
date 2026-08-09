@@ -52,6 +52,11 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         paused_after: Option<u32>,
+        /// Set when the pre-mutation backup failed: approving this card is
+        /// the explicit "proceed without backup" override.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        backup_error: Option<String>,
     },
     AskUser {
         call_id: String,
@@ -157,6 +162,7 @@ mod tests {
             destructive: false,
             can_remember: true,
             paused_after: None,
+            backup_error: None,
         })
         .unwrap();
         for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {

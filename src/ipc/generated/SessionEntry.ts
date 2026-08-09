@@ -21,4 +21,15 @@ queued: boolean, } | { "t": "assistant", id: string, ts: number, content?: strin
  * a remembered rule had auto-approved this run before the gate
  * stopped to check in. Absent on ordinary cards and in old logs.
  */
-paused_after?: number, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };
+paused_after?: number, 
+/**
+ * The clone taken before this mutation, relative to the session's
+ * backups folder. Absent for reads, creations, and old logs.
+ */
+backup_id?: string, 
+/**
+ * Set when the backup could not be taken. Approving a card that
+ * carries this is the explicit "proceed without backup" override —
+ * the write is otherwise blocked, never silently unprotected.
+ */
+backup_error?: string, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };

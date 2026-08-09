@@ -65,6 +65,11 @@ export interface AttachOutcome {
   grants: GrantRecord[];
 }
 
+/** The Settings backups size line, in one number. */
+export interface BackupStats {
+  totalBytes: number;
+}
+
 /** A gated tool call waiting on the user's decision. */
 export interface PendingApproval {
   requestId: string;
@@ -78,4 +83,7 @@ export interface PendingApproval {
   /** Set when this is the blast-radius pause card: mutations a remembered
       rule auto-approved this run before the gate stopped to check in. */
   pausedAfter?: number;
+  /** Set when the pre-mutation backup failed: approving this card is the
+      explicit "proceed without backup" override. */
+  backupError?: string;
 }
