@@ -9,6 +9,7 @@
 //! macOS Trash and stay recoverable.
 
 pub mod backup;
+pub mod seatbelt;
 
 use std::ffi::OsString;
 use std::fs;

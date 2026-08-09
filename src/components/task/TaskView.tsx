@@ -36,6 +36,10 @@ export function TaskView({
   const answer = useTaskStore((s) => s.answer);
   const settings = useAppStore((s) => s.settings);
   const model = activeModel(settings);
+  // The approval card's confinement line names this task's folders.
+  const session = useAppStore((s) =>
+    s.sessions.find((meta) => meta.id === sessionId),
+  );
 
   // Unsent text belongs to the task it was typed in: switching away must
   // neither destroy it nor carry it into another conversation.
@@ -206,6 +210,7 @@ export function TaskView({
           {pendingApproval ? (
             <ApprovalCard
               request={pendingApproval}
+              folders={session?.session_grants ?? []}
               onRespond={(approved, options) =>
                 void respondToApproval(approved, options)
               }

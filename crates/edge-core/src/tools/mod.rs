@@ -6,6 +6,7 @@
 
 pub mod fs;
 pub mod interaction;
+pub mod shell;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -52,6 +53,18 @@ pub struct ToolCtx {
     /// takes the backup before a mutating call runs or is asked about;
     /// tools never write to it themselves.
     pub backup: Arc<BackupStore>,
+    /// App-owned scratch space; shell commands get it as TMPDIR so their
+    /// temp files stay inside the sandbox's writable set.
+    pub tmp_dir: std::path::PathBuf,
+}
+
+/// Per-execution options the *runtime* decides — never the model.
+#[derive(Debug, Clone, Default)]
+pub struct ExecOpts {
+    /// The user approved an escalation card: run without Seatbelt
+    /// confinement. Only ever true on the explicit boundary-lift path;
+    /// tools other than the shell ignore it.
+    pub unconfined: bool,
 }
 
 #[async_trait]
@@ -81,9 +94,27 @@ pub trait Tool: Send + Sync {
     fn mutation_targets(&self, _args: &Value) -> Vec<String> {
         Vec::new()
     }
+    /// True when the runtime must clone the granted folder subtrees before
+    /// this call runs — shell children bypass PathGuard, and the tree clone
+    /// is what closes that gap.
+    fn clones_grant_tree(&self) -> bool {
+        false
+    }
     /// One human line for the approval card ("Edit budget.xlsx").
     fn summarize(&self, args: &Value) -> String;
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError>;
+    /// A boundary this call cannot honor, discovered BEFORE the card is
+    /// shown: `Some(reason)` routes the request to the escalation card,
+    /// where approving lifts the boundary explicitly. `None` for tools
+    /// with nothing to check.
+    async fn preflight(&self, _args: &Value, _ctx: &ToolCtx) -> Option<String> {
+        None
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        opts: &ExecOpts,
+    ) -> Result<Value, ToolError>;
 }
 
 #[derive(Default)]
@@ -108,6 +139,7 @@ impl ToolRegistry {
         r.register(Arc::new(fs::SearchFiles));
         r.register(Arc::new(fs::MovePath));
         r.register(Arc::new(fs::DeletePath));
+        r.register(Arc::new(shell::RunCommand));
         r.register(Arc::new(interaction::AskUser));
         r.register(Arc::new(interaction::UpdatePlan));
         r

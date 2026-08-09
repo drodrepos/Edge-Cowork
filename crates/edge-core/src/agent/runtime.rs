@@ -28,7 +28,7 @@ use crate::storage::sessions::{
 };
 use crate::storage::{new_id, now_ms};
 use crate::tools::interaction::{ASK_USER, AskUserArgs, PlanArgs, UPDATE_PLAN};
-use crate::tools::{Tool, ToolCtx, ToolRegistry};
+use crate::tools::{ExecOpts, Tool, ToolCtx, ToolRegistry};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -68,6 +68,8 @@ enum Pending {
         backup_fresh: bool,
         /// The pre-mutation backup failed; approving proceeds without one.
         backup_error: Option<String>,
+        /// Approving lifts this boundary (runs the shell unconfined).
+        escalation: Option<String>,
     },
     Question {
         call: ToolCall,
@@ -175,6 +177,7 @@ impl SessionRuntime {
                     backup_id: None,
                     backup_fresh: false,
                     backup_error: a.backup_error,
+                    escalation: a.escalation,
                 }),
                 SessionStatus::AwaitingApproval,
             ),
@@ -630,13 +633,27 @@ impl SessionRuntime {
 
             match self.gate.check(tool.name(), tier, &paths) {
                 GateDecision::Allow if backup_error.is_none() => {
-                    self.execute_and_record(tool, &call).await?;
+                    self.execute_and_record(tool, &call, &ExecOpts::default())
+                        .await?;
                 }
                 decision => {
                     let paused_after = match decision {
                         GateDecision::PauseForReview { auto_approved } => Some(auto_approved),
                         _ => None,
                     };
+                    let escalation = tool.preflight(&call.arguments, &self.ctx).await;
+                    // Shell children bypass PathGuard; the pre-command tree
+                    // clone closes that gap. Fresh always: on deny it is
+                    // discarded like any clone the denied request caused.
+                    if tool.clones_grant_tree() {
+                        match self.ctx.backup.clone_tree(&new_id()) {
+                            Ok(id) => {
+                                backup_id = Some(id);
+                                backup_fresh = true;
+                            }
+                            Err(e) => backup_error = Some(e.to_string()),
+                        }
+                    }
                     let request_id = new_id();
                     let summary = tool.summarize(&call.arguments);
                     self.store.append(
@@ -651,6 +668,7 @@ impl SessionRuntime {
                             paused_after,
                             backup_id: backup_id.clone(),
                             backup_error: backup_error.clone(),
+                            escalation: escalation.clone(),
                         },
                     )?;
                     self.emit(AgentEvent::PermissionRequest {
@@ -664,6 +682,7 @@ impl SessionRuntime {
                         can_remember: can_remember(tier, paused_after, backup_error.is_some()),
                         paused_after,
                         backup_error: backup_error.clone(),
+                        escalation: escalation.clone(),
                     });
                     self.pending = Some(Pending::Approval {
                         request_id,
@@ -674,6 +693,7 @@ impl SessionRuntime {
                         backup_id,
                         backup_fresh,
                         backup_error,
+                        escalation,
                     });
                     self.set_status(SessionStatus::AwaitingApproval)?;
                     return Ok(DispatchOutcome::Parked(SessionStatus::AwaitingApproval));
@@ -687,13 +707,14 @@ impl SessionRuntime {
         &mut self,
         tool: Arc<dyn Tool>,
         call: &ToolCall,
+        opts: &ExecOpts,
     ) -> Result<(), RuntimeError> {
         self.emit(AgentEvent::ToolStarted {
             call_id: call.id.clone(),
             tool: call.name.clone(),
             summary: tool.summarize(&call.arguments),
         });
-        let (status, result) = match tool.execute(call.arguments.clone(), &self.ctx).await {
+        let (status, result) = match tool.execute(call.arguments.clone(), &self.ctx, opts).await {
             Ok(v) => (ToolResultStatus::Ok, v),
             Err(e) => (ToolResultStatus::Error, e.to_result_value()),
         };
@@ -746,6 +767,7 @@ impl SessionRuntime {
             // Approving a card that carries a backup error IS the override;
             // nothing extra to do here — the backup was simply never taken.
             backup_error: _,
+            escalation,
         }) = self.pending.take()
         else {
             // Reached when a card is answered that the engine no longer
@@ -796,7 +818,14 @@ impl SessionRuntime {
                     .remember(t.name(), t.tier_for(&call.arguments), scope);
             }
             match tool {
-                Some(t) => self.execute_and_record(t, &call).await?,
+                Some(t) => {
+                    // An approved escalation card runs without confinement —
+                    // the user lifted that boundary for this one command.
+                    let opts = ExecOpts {
+                        unconfined: escalation.is_some(),
+                    };
+                    self.execute_and_record(t, &call, &opts).await?
+                }
                 None => self.record_tool_result(
                     &call.id,
                     &call.name,
@@ -874,6 +903,7 @@ impl SessionRuntime {
                 prior_decision,
                 paused_after,
                 backup_error,
+                escalation,
                 ..
             }) => {
                 // Per-arguments tier, exactly as dispatch computed it: the
@@ -916,6 +946,7 @@ impl SessionRuntime {
                             can_remember: can_remember(tier, paused_after, backup_error.is_some()),
                             paused_after,
                             backup_error,
+                            escalation,
                         });
                         self.set_status(SessionStatus::AwaitingApproval)?;
                         Ok(SessionStatus::AwaitingApproval)

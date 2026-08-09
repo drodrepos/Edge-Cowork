@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
-use crate::tools::{Tool, ToolCtx, ToolError};
+use crate::tools::{ExecOpts, Tool, ToolCtx, ToolError};
 
 pub const ASK_USER: &str = "ask_user";
 pub const UPDATE_PLAN: &str = "update_plan";
@@ -130,7 +130,12 @@ impl Tool for AskUser {
             .unwrap_or(0);
         format!("Ask you {n} question{}", if n == 1 { "" } else { "s" })
     }
-    async fn execute(&self, _args: Value, _ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        _args: Value,
+        _ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         Err(ToolError::Failed(
             "ask_user is handled by the app, not executed directly".into(),
         ))
@@ -241,7 +246,12 @@ impl Tool for UpdatePlan {
             .unwrap_or(0);
         format!("Update the plan ({n} steps)")
     }
-    async fn execute(&self, _args: Value, _ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        _args: Value,
+        _ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         Err(ToolError::Failed(
             "update_plan is handled by the app, not executed directly".into(),
         ))

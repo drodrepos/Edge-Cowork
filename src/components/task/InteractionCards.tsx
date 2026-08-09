@@ -19,9 +19,12 @@ import "./InteractionCards.css";
 
 export function ApprovalCard({
   request,
+  folders = [],
   onRespond,
 }: {
   request: PendingApproval;
+  /** The task's working folders, for the shell card's confinement line. */
+  folders?: string[];
   onRespond: (
     approved: boolean,
     options?: { message?: string; remember?: boolean },
@@ -29,10 +32,14 @@ export function ApprovalCard({
 }) {
   const [denying, setDenying] = useState(false);
   const [note, setNote] = useState("");
+  const escalated = request.escalation != null;
+  const folderNames = folders
+    .map((path) => path.split("/").filter(Boolean).pop() ?? path)
+    .join(", ");
 
   return (
     <section
-      className={`ec-card ec-card--approval${request.destructive ? " is-destructive" : ""}`}
+      className={`ec-card ec-card--approval${request.destructive ? " is-destructive" : ""}${escalated ? " is-escalation" : ""}`}
       aria-label="Permission needed"
     >
       <header className="ec-card__head">
@@ -51,6 +58,31 @@ export function ApprovalCard({
           <AlertTriangle size={13} strokeWidth={1.75} />
           Items go to the Trash and can be restored.
         </p>
+      ) : null}
+
+      {request.tier === "shell" && !escalated ? (
+        // The confinement statement is only printed because Seatbelt makes
+        // it literally true — see sandbox/seatbelt.rs.
+        <p className="ec-card__confine">
+          Runs offline
+          {folderNames
+            ? `, reading and changing files only in ${folderNames}`
+            : ""}
+          .
+        </p>
+      ) : null}
+
+      {escalated ? (
+        <div>
+          <p className="ec-card__warn">
+            <AlertTriangle size={13} strokeWidth={1.75} />
+            Its usual confinement can’t be applied here.
+          </p>
+          <p className="ec-card__pause">
+            {request.escalation} — allowing runs this command with full file and
+            network access.
+          </p>
+        </div>
       ) : null}
 
       {request.backupError != null ? (
@@ -126,11 +158,16 @@ export function ApprovalCard({
           ) : null}
           <button
             className="ec-btn ec-btn--filled"
-            // Destructive actions do not get a default-focused Allow.
-            autoFocus={!request.destructive}
+            // Destructive actions and boundary lifts never get a
+            // default-focused Allow — Enter must not approve them blind.
+            autoFocus={!request.destructive && !escalated}
             onClick={() => onRespond(true)}
           >
-            {request.pausedAfter != null ? "Keep approving" : "Allow"}
+            {escalated
+              ? "Allow without confinement"
+              : request.pausedAfter != null
+                ? "Keep approving"
+                : "Allow"}
           </button>
         </div>
       )}

@@ -40,6 +40,20 @@
   color: var(--danger);
 }
 
+/* The shell card's one-line promise; quiet because it states the normal
+   case. Only printed while Seatbelt makes it literally true. */
+.ec-card__confine {
+  margin: 0 0 var(--s2);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+/* The escalation card is visibly a different event: approving lifts a
+   boundary, so the frame itself changes — no ordinary approval is dashed. */
+.ec-card--approval.is-escalation {
+  border: 1px dashed var(--danger);
+}
+
 /* The blast-radius check-in: a calm note, not a warning — the user set the
    rule up; the gate is only pausing to confirm the batch is intended. */
 .ec-card__pause {

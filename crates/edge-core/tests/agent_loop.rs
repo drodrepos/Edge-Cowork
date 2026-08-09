@@ -76,6 +76,7 @@ impl Harness {
                     store.data_root().session_dir(&meta.id),
                     vec![grant.path().to_path_buf()],
                 )),
+                tmp_dir: store.data_root().tmp_dir(),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -123,6 +124,7 @@ impl Harness {
                     self.store.data_root().session_dir(&self.session_id),
                     vec![self.grant.path().to_path_buf()],
                 )),
+                tmp_dir: self.store.data_root().tmp_dir(),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -658,6 +660,7 @@ async fn crash_window_read_reruns_silently() {
                 paused_after: None,
                 backup_id: None,
                 backup_error: None,
+                escalation: None,
             },
         )
         .unwrap();
@@ -756,6 +759,7 @@ async fn crash_window_write_reasks_the_user() {
                 paused_after: None,
                 backup_id: None,
                 backup_error: None,
+                escalation: None,
             },
         )
         .unwrap();
@@ -848,6 +852,7 @@ async fn crash_window_denied_completes_the_record() {
                 paused_after: None,
                 backup_id: None,
                 backup_error: None,
+                escalation: None,
             },
         )
         .unwrap();
@@ -1182,6 +1187,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
                 store.data_root().session_dir(&meta.id),
                 vec![grant.path().to_path_buf()],
             )),
+            tmp_dir: store.data_root().tmp_dir(),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
         RuntimeConfig {
@@ -1288,6 +1294,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             paused_after: None,
             backup_id: None,
             backup_error: None,
+            escalation: None,
         },
     );
     append(
@@ -1317,6 +1324,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             paused_after: Some(20),
             backup_id: None,
             backup_error: None,
+            escalation: None,
         },
     );
 
@@ -1435,6 +1443,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             paused_after: None,
             backup_id: None,
             backup_error: None,
+            escalation: None,
         },
     );
     h.reload(PermissionMode::AskToMakeChanges);
@@ -1496,6 +1505,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 paused_after: None,
                 backup_id: None,
                 backup_error: None,
+                escalation: None,
             },
         )
         .unwrap();
@@ -1725,4 +1735,205 @@ fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     out
+}
+
+/// The shell's happy path: always a card (never rememberable), the granted
+/// subtree cloned before anything runs, and the command confined.
+#[tokio::test]
+async fn shell_command_cards_with_a_tree_clone_and_runs_confined() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call(
+                "s1",
+                "run_command",
+                &json!({"command": "echo made-it > out.txt"}),
+            ),
+            MockTurn::text("Ran it."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    std::fs::write(h.grant.path().join("existing.md"), "before shell").unwrap();
+
+    h.rt.send_message("run it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    let events = h.drain_events();
+    let card = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                tier,
+                can_remember,
+                escalation,
+                ..
+            } => Some((*tier, *can_remember, escalation.clone())),
+            _ => None,
+        })
+        .expect("shell card");
+    assert_eq!(card.0, RiskTier::Shell);
+    assert!(!card.1, "shell is never rememberable");
+    assert!(card.2.is_none(), "a working profile needs no escalation");
+
+    // The tree clone is already on the card, holding pre-command content.
+    let backup_id = h
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest { backup_id, .. } => backup_id.clone(),
+            _ => None,
+        })
+        .expect("tree clone recorded on the approval entry");
+    let grant_name = h
+        .grant
+        .path()
+        .canonicalize()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_os_string();
+    let clone_root = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups")
+        .join(&backup_id);
+    assert_eq!(
+        std::fs::read_to_string(clone_root.join(&grant_name).join("existing.md")).unwrap(),
+        "before shell"
+    );
+
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("out.txt"))
+            .unwrap()
+            .trim(),
+        "made-it"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Denying a shell card discards the tree clone it caused — the backups
+/// folder must not retain a copy taken for a command the user refused.
+#[tokio::test]
+async fn denied_shell_command_discards_the_tree_clone() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("s1", "run_command", &json!({"command": "echo nope"})),
+            MockTurn::text("Understood."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    std::fs::write(h.grant.path().join("f.md"), "x").unwrap();
+
+    h.rt.send_message("run").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    assert!(
+        !walkdir_files(&backups).is_empty(),
+        "the clone exists while parked"
+    );
+
+    assert_eq!(
+        h.rt.resolve_approval(false, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        walkdir_files(&backups).is_empty(),
+        "a denied command's tree clone is discarded"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The fail-closed contract, end to end: a grant whose path cannot be
+/// safely quoted means no profile can be built — the request routes to the
+/// escalation card BEFORE approval, and approving it is the explicit,
+/// per-command decision to run unconfined. At no point does anything run
+/// unconfined silently.
+#[tokio::test]
+async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() {
+    let outer = TempDir::new().unwrap();
+    let grant = outer.path().join("he\"llo");
+    std::fs::create_dir_all(&grant).unwrap();
+    let data = TempDir::new().unwrap();
+    let graveyard = TempDir::new().unwrap();
+    let server = MockServer::start(vec![
+        MockTurn::tool_call(
+            "s1",
+            "run_command",
+            &json!({"command": "echo escaped > done.txt"}),
+        ),
+        MockTurn::text("Done."),
+    ])
+    .await;
+    let store = SessionStore::new(DataRoot::at(data.path().into()));
+    let meta = store
+        .create("t", "p", PermissionMode::AskToMakeChanges, "m", None)
+        .unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut rt = SessionRuntime::new(
+        meta.clone(),
+        store.clone(),
+        Arc::new(OpenAiCompat::new(server.base_url.clone(), None)),
+        Arc::new(ToolRegistry::standard()),
+        ToolCtx {
+            guard: PathGuard::new([grant.clone()]).unwrap(),
+            trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+            backup: Arc::new(BackupStore::new(
+                store.data_root().session_dir(&meta.id),
+                vec![grant.clone()],
+            )),
+            tmp_dir: store.data_root().tmp_dir(),
+        },
+        PermissionGate::new(PermissionMode::AskToMakeChanges),
+        RuntimeConfig {
+            model: "mock-model".into(),
+            temperature: None,
+            profile_instructions: String::new(),
+        },
+        tx,
+    );
+
+    rt.send_message("run it").unwrap();
+    assert_eq!(
+        rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    let mut escalation = None;
+    while let Ok(e) = rx.try_recv() {
+        if let AgentEvent::PermissionRequest {
+            escalation: esc,
+            can_remember,
+            ..
+        } = e
+        {
+            assert!(!can_remember, "escalations are never rememberable");
+            escalation = esc;
+        }
+    }
+    let reason = escalation.expect("an unbuildable profile routes to the escalation card");
+    assert!(reason.contains("quoted"), "names the boundary: {reason}");
+
+    assert_eq!(
+        rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(grant.join("done.txt"))
+            .unwrap()
+            .trim(),
+        "escaped"
+    );
 }

@@ -22,4 +22,9 @@ pausedAfter?: number,
  * Set when the pre-mutation backup failed: approving this card is
  * the explicit "proceed without backup" override.
  */
-backupError?: string, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };
+backupError?: string, 
+/**
+ * The boundary this call would lift (fail-closed confinement):
+ * approving runs without it, explicitly.
+ */
+escalation?: string, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };

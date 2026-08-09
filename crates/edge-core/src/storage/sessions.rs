@@ -202,6 +202,12 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         backup_error: Option<String>,
+        /// Set when a boundary this call cannot honor was found before the
+        /// card (a confinement profile that will not apply): approving is
+        /// the explicit decision to lift that boundary. Never rememberable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        escalation: Option<String>,
     },
     /// Written BEFORE the approved tool executes (decision-before-execution:
     /// a decision with no following Tool entry means "unknown outcome" and
@@ -657,6 +663,7 @@ mod tests {
                 paused_after: None,
                 backup_id: None,
                 backup_error: None,
+                escalation: None,
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),

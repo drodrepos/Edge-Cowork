@@ -311,6 +311,7 @@ fn build_runtime(
         guard,
         trasher: Arc::new(SystemTrasher),
         backup,
+        tmp_dir: state.root.tmp_dir(),
     };
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

@@ -6,7 +6,9 @@ use serde_json::{Value, json};
 
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
-use crate::tools::{Tool, ToolCtx, ToolError, display_name, opt_bool, opt_str, opt_u64, req_str};
+use crate::tools::{
+    ExecOpts, Tool, ToolCtx, ToolError, display_name, opt_bool, opt_str, opt_u64, req_str,
+};
 
 const DEFAULT_READ_LIMIT: u64 = 1500;
 const SEARCH_FILE_CAP_BYTES: u64 = 1_000_000;
@@ -17,7 +19,7 @@ const GLOB_MATCH_CAP: usize = 500;
 const TRUNCATE_GUARD_MIN_EXISTING: u64 = 4096;
 const TRUNCATE_GUARD_MAX_NEW: usize = 64;
 
-fn schema(props: Value, required: &[&str]) -> Value {
+pub(crate) fn schema(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required})
 }
 
@@ -59,7 +61,12 @@ impl Tool for ReadFile {
             opt_str(args, "path").map(display_name).unwrap_or("a file")
         )
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
         let path = ctx.guard.resolve(raw)?;
         let text =
@@ -125,7 +132,12 @@ impl Tool for WriteFile {
             opt_str(args, "path").map(display_name).unwrap_or("a file")
         )
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
         let content = args
             .get("content")
@@ -196,7 +208,12 @@ impl Tool for EditFile {
             opt_str(args, "path").map(display_name).unwrap_or("a file")
         )
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
         let old_text = req_str(&args, "old_text")?;
         let new_text = args
@@ -278,7 +295,12 @@ impl Tool for ListDir {
                 .unwrap_or("a folder")
         )
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
         let path = ctx.guard.resolve(raw)?;
         let mut entries = Vec::new();
@@ -346,7 +368,12 @@ impl Tool for GlobFiles {
             opt_str(args, "pattern").unwrap_or("a pattern")
         )
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let pattern = req_str(&args, "pattern")?;
         let raw = req_str(&args, "path")?;
         let root = ctx.guard.resolve(raw)?;
@@ -418,7 +445,12 @@ impl Tool for SearchFiles {
             opt_str(args, "query").unwrap_or("a pattern")
         )
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let query = req_str(&args, "query")?;
         let raw = req_str(&args, "path")?;
         let max_results = opt_u64(&args, "max_results").unwrap_or(50) as usize;
@@ -552,7 +584,12 @@ impl Tool for MovePath {
             base
         }
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let source_raw = req_str(&args, "source")?;
         let dest_raw = req_str(&args, "destination")?;
         let copy = opt_bool(&args, "copy", false);
@@ -697,7 +734,12 @@ impl Tool for DeletePath {
             n => format!("Move {n} items to Trash"),
         }
     }
-    async fn execute(&self, args: Value, ctx: &ToolCtx) -> Result<Value, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolCtx,
+        _opts: &ExecOpts,
+    ) -> Result<Value, ToolError> {
         let raws = self.arg_paths(&args);
         if raws.is_empty() {
             return Err(ToolError::InvalidArgs(
@@ -749,6 +791,7 @@ mod tests {
                 backups.path().to_path_buf(),
                 vec![grant.path().to_path_buf()],
             )),
+            tmp_dir: backups.path().join("tmp"),
         };
         Fx {
             grant,
@@ -763,7 +806,8 @@ mod tests {
     }
 
     async fn run(tool: &dyn Tool, fx: &Fx, args: serde_json::Value) -> Result<Value, ToolError> {
-        tool.execute(args, &fx.ctx).await
+        tool.execute(args, &fx.ctx, &crate::tools::ExecOpts::default())
+            .await
     }
 
     #[tokio::test]
@@ -1273,11 +1317,12 @@ mod tests {
                 "search_files",
                 "move_path",
                 "delete_path",
+                "run_command",
                 "ask_user",
                 "update_plan"
             ]
         );
-        assert_eq!(r.defs().len(), 10);
+        assert_eq!(r.defs().len(), 11);
         assert!(r.get("read_file").is_some());
         assert!(r.get("nonexistent").is_none());
     }

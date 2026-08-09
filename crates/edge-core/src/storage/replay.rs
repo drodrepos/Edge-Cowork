@@ -29,6 +29,8 @@ pub struct PendingApproval {
     /// Carried from the logged request: the pre-mutation backup failed and
     /// approving means proceeding without one.
     pub backup_error: Option<String>,
+    /// Carried from the logged request: approving lifts this boundary.
+    pub escalation: Option<String>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -80,6 +82,7 @@ struct Request {
     risk: RiskTier,
     paused_after: Option<u32>,
     backup_error: Option<String>,
+    escalation: Option<String>,
     call: Option<ToolCall>,
 }
 
@@ -206,6 +209,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 paused_after,
                 backup_id: _,
                 backup_error,
+                escalation,
             } => {
                 // Which announced call this card is about. Only some calls
                 // are gated, so "first one with this id" is wrong whenever an
@@ -232,6 +236,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     risk: *risk,
                     paused_after: *paused_after,
                     backup_error: backup_error.clone(),
+                    escalation: escalation.clone(),
                     call: index.map(|i| turn_calls[i].clone()),
                 });
             }
@@ -282,6 +287,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 risk: r.risk,
                 paused_after: r.paused_after,
                 backup_error: r.backup_error.clone(),
+                escalation: r.escalation.clone(),
                 decided: decisions.get(&r.id).cloned(),
             })
         })
@@ -414,6 +420,7 @@ mod tests {
             paused_after: None,
             backup_id: None,
             backup_error: None,
+            escalation: None,
         }
     }
 

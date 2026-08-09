@@ -376,6 +376,39 @@ describe("open", () => {
     expect(state.pendingApproval?.canRemember).toBe(true);
   });
 
+  it("restores a parked escalation card with its boundary", async () => {
+    // Quitting on an escalation card must bring back the same visibly
+    // special card — the lifted boundary and its reason included.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "run it", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [{ id: "c1", name: "run_command", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      {
+        t: "approval_request",
+        ts: 3,
+        id: "r1",
+        call_id: "c1",
+        tool: "run_command",
+        summary: "Run: echo hi",
+        risk: "shell",
+        escalation: 'a sandbox path cannot be safely quoted: /g/he"llo',
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_approval");
+    expect(state.pendingApproval?.escalation).toContain("safely quoted");
+    expect(state.pendingApproval?.canRemember).toBe(false);
+  });
+
   it("restores a parked blast-radius pause card with its count", async () => {
     // Quitting on the pause card must bring the same card back — including
     // the batch size, and without the "Always allow" the rule already has.

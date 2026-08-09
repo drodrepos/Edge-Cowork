@@ -32,4 +32,10 @@ backup_id?: string,
  * carries this is the explicit "proceed without backup" override —
  * the write is otherwise blocked, never silently unprotected.
  */
-backup_error?: string, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };
+backup_error?: string, 
+/**
+ * Set when a boundary this call cannot honor was found before the
+ * card (a confinement profile that will not apply): approving is
+ * the explicit decision to lift that boundary. Never rememberable.
+ */
+escalation?: string, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };

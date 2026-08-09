@@ -205,13 +205,50 @@ impl BackupStore {
         Ok(Some(BackupOutcome { id, fresh: true }))
     }
 
+    /// Clone every granted folder subtree under `backups/<label>/…` before
+    /// a shell command runs — shell children bypass PathGuard, and this is
+    /// what makes their damage restorable. On APFS `clonefile(2)` makes the
+    /// tree near-free; elsewhere it degrades to a real copy. Cloned files
+    /// keep old mtimes, so each is re-stamped or the GC would reap the
+    /// clone the day it was born.
+    pub fn clone_tree(&self, label: &str) -> Result<String, BackupError> {
+        let mut index = self.load_index()?;
+        let base = self.dir.join(label);
+        let fail = |root: &Path, message: String| BackupError::Failed {
+            file: root.display().to_string(),
+            message,
+        };
+        for root in &self.roots {
+            let prefix = Self::prefix_for(&mut index, root);
+            let dest = base.join(&prefix);
+            std::fs::create_dir_all(dest.parent().unwrap_or(&base))
+                .map_err(|e| fail(root, e.to_string()))?;
+            clone_dir(root, &dest).map_err(|e| fail(root, e))?;
+            for entry in walkdir::WalkDir::new(&dest).into_iter().flatten() {
+                if entry.file_type().is_file() {
+                    let _ = std::fs::File::options()
+                        .write(true)
+                        .open(entry.path())
+                        .and_then(|f| f.set_modified(std::time::SystemTime::now()));
+                }
+            }
+        }
+        self.save_index(&index)?;
+        Ok(label.to_string())
+    }
+
     /// Undo a fresh clone whose approval the user denied: the copy exists
     /// solely because of a request they refused, so retaining it for 30
     /// days would keep exactly what they said no to. Best-effort — the
     /// denial itself must never fail on cleanup.
     pub fn discard(&self, id: &str) {
         let target = self.dir.join(id);
-        let _ = std::fs::remove_file(&target);
+        if target.is_dir() {
+            // A denied shell command's tree clone goes as one unit.
+            let _ = std::fs::remove_dir_all(&target);
+        } else {
+            let _ = std::fs::remove_file(&target);
+        }
         // Prune directories the removal emptied, up to the backups root.
         let mut parent = target.parent();
         while let Some(p) = parent {
@@ -312,6 +349,43 @@ fn read_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
+}
+
+/// Clone a directory tree: `clonefile(2)` (instant on APFS), falling back
+/// to a plain recursive copy across volumes or filesystems.
+fn clone_dir(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_from =
+            std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let c_to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        if unsafe { clonefile(c_from.as_ptr(), c_to.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+    }
+    for entry in walkdir::WalkDir::new(from).into_iter().flatten() {
+        let rel = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
+        let dest = to.join(rel);
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+        } else if entry.file_type().is_file() {
+            if let Some(p) = dest.parent() {
+                std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+            }
+            std::fs::copy(entry.path(), &dest).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn clonefile(
+        from: *const libc::c_char,
+        to: *const libc::c_char,
+        flags: libc::c_int,
+    ) -> libc::c_int;
 }
 
 /// `copyfile(3)` with `COPYFILE_CLONE | COPYFILE_ALL`; falls back to a real
@@ -512,6 +586,41 @@ mod tests {
             std::fs::read_to_string(data.path().join("S1/backups").join(&again.id)).unwrap(),
             "before deny"
         );
+    }
+
+    /// The pre-shell tree clone: every root lands under the label, stamped
+    /// so the GC ages it from clone time, and a denial discards it whole.
+    #[test]
+    fn clone_tree_copies_roots_survives_gc_and_discards_as_one_unit() {
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("docs/deep.md", "tree content");
+        // Age the source so an mtime-inheriting clone would be born expired.
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(60 * 86_400))
+            .unwrap();
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        let label = s.clone_tree("shell-1").unwrap();
+        let backups = data.path().join("S1/backups");
+        let grant_name = grant
+            .path()
+            .canonicalize()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let cloned = backups.join(&label).join(&grant_name).join("docs/deep.md");
+        assert_eq!(std::fs::read_to_string(&cloned).unwrap(), "tree content");
+
+        // Re-stamped at clone time: a 30-day GC keeps the day-old clone.
+        assert_eq!(gc(data.path(), RETENTION), 0);
+        assert!(cloned.exists());
+
+        s.discard(&label);
+        assert!(!backups.join(&label).exists(), "discarded as one unit");
     }
 
     #[test]

@@ -88,4 +88,7 @@ export interface PendingApproval {
   /** Set when the pre-mutation backup failed: approving this card is the
       explicit "proceed without backup" override. */
   backupError?: string;
+  /** The boundary approving would lift (fail-closed confinement): this is
+      the escalation card, visually distinct and never rememberable. */
+  escalation?: string;
 }

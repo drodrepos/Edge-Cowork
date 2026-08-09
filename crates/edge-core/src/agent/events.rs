@@ -57,6 +57,11 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         backup_error: Option<String>,
+        /// The boundary this call would lift (fail-closed confinement):
+        /// approving runs without it, explicitly.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        escalation: Option<String>,
     },
     AskUser {
         call_id: String,
@@ -163,6 +168,7 @@ mod tests {
             can_remember: true,
             paused_after: None,
             backup_error: None,
+            escalation: None,
         })
         .unwrap();
         for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {
