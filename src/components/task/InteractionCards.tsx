@@ -54,8 +54,10 @@ export function ApprovalCard({
       ) : null}
 
       {request.pausedAfter != null ? (
+        // "Changes", not "files": the count is auto-approved write actions,
+        // and twenty edits to one document must not read as twenty files.
         <p className="ec-card__pause">
-          This turn has already changed {request.pausedAfter} files
+          This turn has already made {request.pausedAfter} changes
           automatically. Allowing continues without asking for the rest of this
           turn.
         </p>

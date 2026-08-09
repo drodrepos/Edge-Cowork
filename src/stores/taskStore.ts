@@ -441,7 +441,8 @@ function pendingFromLog(entries: SessionEntry[]): {
         summary: entry.summary,
         args: null,
         destructive: entry.risk === "delete",
-        // The pause card's rule already exists; no second "Always allow".
+        // Re-derives permission::can_remember (Rust) — the log carries no
+        // can_remember field, so restored cards recompute it. Keep in step.
         canRemember:
           entry.risk !== "delete" &&
           entry.risk !== "shell" &&

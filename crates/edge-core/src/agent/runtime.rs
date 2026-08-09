@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::events::AgentEvent;
 use crate::agent::prompt::{self, PromptEnv};
-use crate::permission::{GateDecision, PermissionGate, RiskTier};
+use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
 use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, StopReason, ToolCall, Usage};
 use crate::provider::Provider;
 use crate::storage::replay::{self, PendingInteraction, ReplayState};
@@ -203,7 +203,32 @@ impl SessionRuntime {
                     .remember(tool.name(), tool.tier_for(&call.arguments), scope);
             }
         }
+        // The blast radius is turn-scoped, but this gate lives for one
+        // drive. A run still in flight restores its count and resume flag
+        // from the log — denying the pause card must not refill the budget,
+        // and "keep approving" must hold across parks and restarts. An idle
+        // session starts its next run fresh, exactly as run_ended() would
+        // have left it.
+        if rt.pending.is_some() || rt.status == SessionStatus::Interrupted {
+            let rule_writes = replayed
+                .unattended_calls
+                .iter()
+                .filter(|c| {
+                    rt.registry
+                        .get(&c.name)
+                        .is_some_and(|t| t.tier_for(&c.arguments) == RiskTier::Write)
+                })
+                .count() as u32;
+            rt.gate
+                .restore_run_state(rule_writes, replayed.bulk_resumed);
+        }
         Ok(rt)
+    }
+
+    /// Read-only view of the gate — how tests (and any future inspector UI)
+    /// see the restored permission state without a mutation path.
+    pub fn gate(&self) -> &PermissionGate {
+        &self.gate
     }
 
     /// The folder an "always allow" rule should cover: the directory holding
@@ -597,11 +622,7 @@ impl SessionRuntime {
                         summary,
                         args: call.arguments.clone(),
                         destructive: tier == RiskTier::Delete,
-                        // The pause card's rule already exists; offering
-                        // "Always allow" there would read as a second,
-                        // stronger promise the gate does not make.
-                        can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell)
-                            && paused_after.is_none(),
+                        can_remember: can_remember(tier, paused_after),
                         paused_after,
                     });
                     self.pending = Some(Pending::Approval {
@@ -800,10 +821,13 @@ impl SessionRuntime {
                 paused_after,
                 ..
             }) => {
+                // Per-arguments tier, exactly as dispatch computed it: the
+                // static tier() would restore an argument-escalated call
+                // (an overwriting move is a deletion) as an ordinary write.
                 let tier = self
                     .registry
                     .get(&call.name)
-                    .map(|t| t.tier())
+                    .map(|t| t.tier_for(&call.arguments))
                     .unwrap_or(RiskTier::Write);
                 match prior_decision {
                     // Approved read that never recorded a result: safe to
@@ -834,8 +858,7 @@ impl SessionRuntime {
                             summary,
                             args: call.arguments.clone(),
                             destructive: tier == RiskTier::Delete,
-                            can_remember: !matches!(tier, RiskTier::Delete | RiskTier::Shell)
-                                && paused_after.is_none(),
+                            can_remember: can_remember(tier, paused_after),
                             paused_after,
                         });
                         self.set_status(SessionStatus::AwaitingApproval)?;

@@ -29,7 +29,11 @@ export function PermissionModeChip({ sessionId }: { sessionId: string }) {
   const setPermissionMode = useAppStore((s) => s.setPermissionMode);
   const setError = useAppStore((s) => s.setError);
 
-  const current = session?.permission_mode ?? "ask_to_make_changes";
+  // No session, no chip: a hardcoded fallback here would be a second,
+  // independent statement of the backend's default — and a wrong label on
+  // a permission control misstates what the gate will actually do.
+  if (!session) return null;
+  const current = session.permission_mode;
   const label = MODES.find((m) => m.value === current)?.label ?? current;
 
   return (

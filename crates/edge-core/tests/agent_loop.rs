@@ -1202,3 +1202,295 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
         SessionEntry::User { content, queued: false, .. } if content == "retry"
     )));
 }
+
+/// Reviewer reproductions (2026-08-09): every drive command rebuilds the
+/// runtime — and with it the gate — so the blast-radius budget refilled on
+/// each card answer and "keep approving" was forgotten at the next park.
+/// The log knows better; load must ask it.
+#[tokio::test]
+async fn blast_radius_state_survives_reload_while_parked() {
+    fn append(h: &Harness, e: &SessionEntry) {
+        h.store.append(&h.session_id, e).unwrap();
+    }
+    fn write_result(h: &Harness, call_id: &str) {
+        append(
+            h,
+            &SessionEntry::Tool {
+                call_id: call_id.into(),
+                ts: 5,
+                name: "write_file".into(),
+                status: ToolResultStatus::Ok,
+                result: json!({}),
+            },
+        );
+    }
+
+    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+    let calls: Vec<ToolCall> = (0..22)
+        .map(|i| ToolCall {
+            id: format!("c{i}"),
+            name: "write_file".into(),
+            arguments: json!({"path": h.grant_path(&format!("f{i}.md")), "content": "x"}),
+        })
+        .collect();
+
+    append(
+        &h,
+        &SessionEntry::User {
+            id: "u1".into(),
+            ts: 1,
+            content: "go".into(),
+            queued: false,
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::Assistant {
+            id: "a1".into(),
+            ts: 2,
+            content: None,
+            tool_calls: calls.clone(),
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+        },
+    );
+    // The rule came from an explicit click on the first call's card…
+    append(
+        &h,
+        &SessionEntry::ApprovalRequest {
+            id: "r0".into(),
+            ts: 3,
+            call_id: "c0".into(),
+            tool: "write_file".into(),
+            summary: "Write f0.md".into(),
+            risk: RiskTier::Write,
+            paused_after: None,
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::ApprovalDecision {
+            request_id: "r0".into(),
+            ts: 4,
+            decision: ApprovalOutcome::Approved,
+            message: None,
+            remember: true,
+        },
+    );
+    // …which then covered twenty writes unattended…
+    for i in 0..21 {
+        write_result(&h, &format!("c{i}"));
+    }
+    // …and the twenty-second call parked on the pause card.
+    append(
+        &h,
+        &SessionEntry::ApprovalRequest {
+            id: "rp".into(),
+            ts: 6,
+            call_id: "c21".into(),
+            tool: "write_file".into(),
+            summary: "Write f21.md".into(),
+            risk: RiskTier::Write,
+            paused_after: Some(20),
+        },
+    );
+
+    // Parked on the pause card, the budget is spent — denying it must not
+    // hand the model twenty more silent writes.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.gate().rule_mutations(), 20);
+    assert!(!h.rt.gate().is_bulk_resumed());
+
+    // The user approves the card, and the run later parks on a question:
+    // "keep approving" must still be in force in the next drive's gate.
+    append(
+        &h,
+        &SessionEntry::ApprovalDecision {
+            request_id: "rp".into(),
+            ts: 7,
+            decision: ApprovalOutcome::Approved,
+            message: None,
+            remember: false,
+        },
+    );
+    write_result(&h, "c21");
+    append(
+        &h,
+        &SessionEntry::Assistant {
+            id: "a2".into(),
+            ts: 9,
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "q1".into(),
+                name: "ask_user".into(),
+                arguments: json!({"questions": []}),
+            }],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+        },
+    );
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert!(h.rt.gate().is_bulk_resumed());
+
+    // The run completes: the next run starts fresh, exactly as run_ended()
+    // leaves a live gate.
+    append(
+        &h,
+        &SessionEntry::Tool {
+            call_id: "q1".into(),
+            ts: 10,
+            name: "ask_user".into(),
+            status: ToolResultStatus::Ok,
+            result: json!({"skipped": true}),
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::Assistant {
+            id: "a3".into(),
+            ts: 11,
+            content: Some("done".into()),
+            tool_calls: vec![],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+        },
+    );
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.gate().rule_mutations(), 0);
+    assert!(!h.rt.gate().is_bulk_resumed());
+
+    // A later run in the same session counts only its own writes.
+    append(
+        &h,
+        &SessionEntry::User {
+            id: "u2".into(),
+            ts: 12,
+            content: "more".into(),
+            queued: false,
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::Assistant {
+            id: "a4".into(),
+            ts: 13,
+            content: None,
+            tool_calls: vec![
+                ToolCall {
+                    id: "c30".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": h.grant_path("g.md"), "content": "y"}),
+                },
+                ToolCall {
+                    id: "c31".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": h.grant_path("h.md"), "content": "z"}),
+                },
+            ],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+        },
+    );
+    write_result(&h, "c30");
+    append(
+        &h,
+        &SessionEntry::ApprovalRequest {
+            id: "r31".into(),
+            ts: 14,
+            call_id: "c31".into(),
+            tool: "write_file".into(),
+            summary: "Write h.md".into(),
+            risk: RiskTier::Write,
+            paused_after: None,
+        },
+    );
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.gate().rule_mutations(), 1);
+}
+
+/// Reviewer reproduction (2026-08-09): resume() recomputed a restored
+/// card's tier with the static tier(), so an overwriting move — a deletion
+/// by arguments — came back after a restart as an ordinary, rememberable
+/// write with focus on Allow.
+#[tokio::test]
+async fn restored_card_keeps_the_argument_escalated_tier() {
+    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+    let args = json!({
+        "source": h.grant_path("a.md"),
+        "destination": h.grant_path("b.md"),
+        "overwrite": true,
+    });
+    h.store
+        .append(
+            &h.session_id,
+            &SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "move it".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &h.session_id,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "move_path".into(),
+                    arguments: args,
+                }],
+                model: "m".into(),
+                usage: None,
+                stop: None,
+                interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &h.session_id,
+            &SessionEntry::ApprovalRequest {
+                id: "r1".into(),
+                ts: 3,
+                call_id: "c1".into(),
+                tool: "move_path".into(),
+                summary: "Move a.md over b.md".into(),
+                risk: RiskTier::Delete,
+                paused_after: None,
+            },
+        )
+        .unwrap();
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    let status = h.rt.resume().await.unwrap();
+    assert_eq!(status, SessionStatus::AwaitingApproval);
+
+    let events = h.drain_events();
+    let card = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                tier,
+                destructive,
+                can_remember,
+                ..
+            } => Some((*tier, *destructive, *can_remember)),
+            _ => None,
+        })
+        .expect("the parked card is re-emitted on resume");
+    assert_eq!(card.0, RiskTier::Delete, "per-arguments tier survives");
+    assert!(card.1, "destructive styling survives");
+    assert!(!card.2, "no Always-allow the gate would refuse");
+}

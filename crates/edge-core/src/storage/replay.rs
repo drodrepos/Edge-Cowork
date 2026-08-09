@@ -56,6 +56,13 @@ pub struct ReplayState {
     /// Calls the user approved with "always allow", so the gate can be
     /// rebuilt after a restart.
     pub remembered_calls: Vec<ToolCall>,
+    /// Calls the current run executed without an approval card (mode- or
+    /// rule-approved), since the run's starting (non-queued) user message.
+    /// The runtime filters these by tier to restore the blast-radius count.
+    pub unattended_calls: Vec<ToolCall>,
+    /// True when this run's blast-radius pause card was approved — "keep
+    /// approving for the rest of this turn" must survive drive rebuilds.
+    pub bulk_resumed: bool,
 }
 
 /// One logged approval request, with the call it referred to captured at
@@ -113,15 +120,27 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     // before another user turn appears.
     let mut deferred_users: Vec<String> = Vec::new();
 
+    // Blast-radius state for the run in flight. A non-queued user message
+    // is a run boundary (queued ones are consumed mid-run); the gate resets
+    // there, so the replayed state must too.
+    let mut unattended_calls: Vec<ToolCall> = Vec::new();
+    let mut bulk_resumed = false;
+
     for entry in entries {
         match entry {
-            SessionEntry::User { content, .. } => {
+            SessionEntry::User {
+                content, queued, ..
+            } => {
                 if resolved.len() == turn_calls.len() {
                     messages.push(ChatMessage::user(content.clone()));
                 } else {
                     deferred_users.push(content.clone());
                 }
                 has_user_tail = true;
+                if !queued {
+                    unattended_calls.clear();
+                    bulk_resumed = false;
+                }
             }
             SessionEntry::Assistant {
                 content,
@@ -161,6 +180,11 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     .find(|i| turn_calls[*i].id == *call_id && !resolved.contains(i))
                 {
                     resolved.insert(i);
+                    // A result with no approval card claiming the call means
+                    // it ran unattended (by mode or by a remembered rule).
+                    if !claimed.contains(&i) {
+                        unattended_calls.push(turn_calls[i].clone());
+                    }
                 }
                 if resolved.len() == turn_calls.len() {
                     for c in deferred_users.drain(..) {
@@ -219,6 +243,17 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                         remember: *remember,
                     },
                 );
+                // Approving the pause card resumes bulk work for the rest
+                // of the run; the flag must outlive the drive that set it.
+                if *decision == ApprovalOutcome::Approved
+                    && requests
+                        .iter()
+                        .rev()
+                        .find(|r| r.id == *request_id)
+                        .is_some_and(|r| r.paused_after.is_some())
+                {
+                    bulk_resumed = true;
+                }
             }
             SessionEntry::Event { .. } => {}
         }
@@ -288,6 +323,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         unresolved_calls,
         has_user_tail,
         remembered_calls,
+        unattended_calls,
+        bulk_resumed,
     }
 }
 

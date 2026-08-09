@@ -55,6 +55,14 @@ pub enum GateDecision {
     },
 }
 
+/// Whether an approval card may offer "Always allow". One place owns this:
+/// unconditional-approval tiers never remember, and the blast-radius pause
+/// card's rule already exists. (`taskStore.ts` re-derives this for cards
+/// restored from old logs; keep the two in step.)
+pub fn can_remember(tier: RiskTier, paused_after: Option<u32>) -> bool {
+    !matches!(tier, RiskTier::Delete | RiskTier::Shell) && paused_after.is_none()
+}
+
 #[derive(Debug, Error, PartialEq)]
 pub enum PermissionError {
     #[error("'{0}' actions always require approval and cannot be remembered")]
@@ -171,6 +179,23 @@ impl PermissionGate {
     /// rules flow freely for the rest of this run.
     pub fn resume_bulk(&mut self) {
         self.bulk_resumed = true;
+    }
+
+    /// Rebuild the turn-scoped state after a drive rebuild or restart. The
+    /// gate object lives for one drive; the session log is what survives —
+    /// without this, denying the pause card handed the model a fresh budget
+    /// and an approved "keep approving" was forgotten at the next park.
+    pub fn restore_run_state(&mut self, rule_mutations: u32, bulk_resumed: bool) {
+        self.rule_mutations = rule_mutations;
+        self.bulk_resumed = bulk_resumed;
+    }
+
+    pub fn rule_mutations(&self) -> u32 {
+        self.rule_mutations
+    }
+
+    pub fn is_bulk_resumed(&self) -> bool {
+        self.bulk_resumed
     }
 
     /// A run settled. The next run starts with a fresh blast radius and no
