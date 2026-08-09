@@ -196,12 +196,7 @@ pub fn load(root: &DataRoot) -> Result<AppSettings, StorageError> {
 }
 
 pub fn save(root: &DataRoot, settings: &AppSettings) -> Result<(), StorageError> {
-    fs::create_dir_all(root.root())?;
-    let path = root.root().join("settings.json");
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(settings)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::storage::write_json_atomic(&root.root().join("settings.json"), settings)
 }
 
 #[cfg(test)]

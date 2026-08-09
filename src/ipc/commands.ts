@@ -8,6 +8,7 @@ import type {
   AgentEvent,
   Appearance,
   AppSettings,
+  AttachOutcome,
   Bootstrap,
   DiscoveredEndpoint,
   GrantRecord,
@@ -116,12 +117,13 @@ export const listGrants = () => invoke<GrantRecord[]>("list_grants");
 export const revokeGrant = (path: string) =>
   invoke<GrantRecord[]>("revoke_grant", { path });
 
-/** `persist` is the dialog's "Always allow". Returns the updated meta. */
+/** `persist` is the dialog's "Always allow". One reply carries both the
+    updated meta and the refreshed grant list. */
 export const attachFolder = (
   sessionId: string,
   path: string,
   persist: boolean,
-) => invoke<SessionMeta>("attach_folder", { sessionId, path, persist });
+) => invoke<AttachOutcome>("attach_folder", { sessionId, path, persist });
 
 export const detachFolder = (sessionId: string, path: string) =>
   invoke<SessionMeta>("detach_folder", { sessionId, path });

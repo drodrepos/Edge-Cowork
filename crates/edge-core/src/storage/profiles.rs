@@ -59,12 +59,7 @@ pub fn load(root: &DataRoot) -> Result<Vec<Profile>, StorageError> {
 }
 
 pub fn save(root: &DataRoot, profiles: &[Profile]) -> Result<(), StorageError> {
-    fs::create_dir_all(root.root())?;
-    let path = root.root().join("profiles.json");
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(profiles)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::storage::write_json_atomic(&root.root().join("profiles.json"), profiles)
 }
 
 /// Load profiles, creating the default one on first run. The app always has

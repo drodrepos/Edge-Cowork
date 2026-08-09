@@ -84,7 +84,8 @@ impl AppState {
 
         let settings = settings::load(&root)?;
         let profiles = profiles::load_or_init(&root)?;
-        let grants = grants::load(&root)?;
+        // Never propagates: a corrupt shortcut list must not brick launch.
+        let grants = grants::load_or_set_aside(&root);
 
         Ok(Self {
             sessions: SessionStore::new(root.clone()),
@@ -98,86 +99,91 @@ impl AppState {
         })
     }
 
-    pub fn settings(&self) -> AppResult<AppSettings> {
-        Ok(self
-            .settings
+    /// Read one cached store (settings, profiles, grants share the shape).
+    fn read_store<T: Clone>(cache: &Mutex<T>, what: &str) -> AppResult<T> {
+        Ok(cache
             .lock()
-            .map_err(|_| AppError::Message("settings lock poisoned".into()))?
+            .map_err(|_| AppError::Message(format!("{what} lock poisoned")))?
             .clone())
     }
 
-    pub fn appearance(&self) -> AppResult<Appearance> {
-        Ok(self
-            .settings
+    /// Mutate-and-persist with commit-after-write: the change is applied to
+    /// a copy and only committed to the cache once the save succeeds, so a
+    /// failed save leaves memory and disk agreeing rather than diverging.
+    /// A closure that changes nothing writes nothing — a no-op must not
+    /// create or rewrite the file on disk.
+    fn update_store<T, F, R>(
+        cache: &Mutex<T>,
+        what: &str,
+        save: impl FnOnce(&T) -> AppResult<()>,
+        mutate: F,
+    ) -> AppResult<R>
+    where
+        T: Clone + PartialEq,
+        F: FnOnce(&mut T) -> R,
+    {
+        let mut guard = cache
             .lock()
-            .map_err(|_| AppError::Message("settings lock poisoned".into()))?
-            .appearance)
+            .map_err(|_| AppError::Message(format!("{what} lock poisoned")))?;
+        let mut candidate = guard.clone();
+        let out = mutate(&mut candidate);
+        if candidate != *guard {
+            save(&candidate)?;
+            *guard = candidate;
+        }
+        Ok(out)
     }
 
-    /// Mutate settings and persist in one step. The change is applied to a
-    /// copy and only committed to the cache once the write succeeds, so a
-    /// failed save leaves memory and disk agreeing rather than diverging.
+    pub fn settings(&self) -> AppResult<AppSettings> {
+        Self::read_store(&self.settings, "settings")
+    }
+
+    pub fn appearance(&self) -> AppResult<Appearance> {
+        Ok(self.settings()?.appearance)
+    }
+
     pub fn update_settings<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut AppSettings) -> T,
     {
-        let mut guard = self
-            .settings
-            .lock()
-            .map_err(|_| AppError::Message("settings lock poisoned".into()))?;
-        let mut candidate = guard.clone();
-        let out = f(&mut candidate);
-        settings::save(&self.root, &candidate)?;
-        *guard = candidate;
-        Ok(out)
+        Self::update_store(
+            &self.settings,
+            "settings",
+            |s| Ok(settings::save(&self.root, s)?),
+            f,
+        )
     }
 
     pub fn profiles(&self) -> AppResult<Vec<Profile>> {
-        Ok(self
-            .profiles
-            .lock()
-            .map_err(|_| AppError::Message("profiles lock poisoned".into()))?
-            .clone())
+        Self::read_store(&self.profiles, "profiles")
     }
 
-    /// Same commit-after-write discipline as [`AppState::update_settings`].
     pub fn update_profiles<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut Vec<Profile>) -> T,
     {
-        let mut guard = self
-            .profiles
-            .lock()
-            .map_err(|_| AppError::Message("profiles lock poisoned".into()))?;
-        let mut candidate = guard.clone();
-        let out = f(&mut candidate);
-        profiles::save(&self.root, &candidate)?;
-        *guard = candidate;
-        Ok(out)
+        Self::update_store(
+            &self.profiles,
+            "profiles",
+            |p| Ok(profiles::save(&self.root, p)?),
+            f,
+        )
     }
 
     pub fn grants(&self) -> AppResult<Vec<GrantRecord>> {
-        Ok(self
-            .grants
-            .lock()
-            .map_err(|_| AppError::Message("grants lock poisoned".into()))?
-            .clone())
+        Self::read_store(&self.grants, "grants")
     }
 
-    /// Same commit-after-write discipline as [`AppState::update_settings`].
     pub fn update_grants<F, T>(&self, f: F) -> AppResult<T>
     where
         F: FnOnce(&mut Vec<GrantRecord>) -> T,
     {
-        let mut guard = self
-            .grants
-            .lock()
-            .map_err(|_| AppError::Message("grants lock poisoned".into()))?;
-        let mut candidate = guard.clone();
-        let out = f(&mut candidate);
-        grants::save(&self.root, &candidate)?;
-        *guard = candidate;
-        Ok(out)
+        Self::update_store(
+            &self.grants,
+            "grants",
+            |g| Ok(grants::save(&self.root, g)?),
+            f,
+        )
     }
 
     /// The profile new sessions belong to: the active one, else the first.
@@ -227,5 +233,57 @@ impl AppState {
             }
             None => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use edge_core::keychain::InMemoryStore;
+    use edge_core::storage::grants;
+    use tempfile::TempDir;
+
+    fn state_at(tmp: &TempDir) -> AppState {
+        let root = DataRoot::at(tmp.path().into());
+        AppState {
+            sessions: SessionStore::new(root.clone()),
+            secrets: Arc::new(InMemoryStore::new()),
+            settings: Mutex::new(AppSettings::default()),
+            profiles: Mutex::new(Vec::new()),
+            grants: Mutex::new(Vec::new()),
+            running: Arc::new(Mutex::new(HashMap::new())),
+            next_run_id: AtomicU64::new(1),
+            root,
+        }
+    }
+
+    /// Reviewer reproduction (2026-08-09): every session-only attach ran
+    /// grants::touch (a no-op for unpersisted folders) and still rewrote —
+    /// and first created — grants.json for users who never chose "Always
+    /// allow".
+    #[test]
+    fn update_grants_skips_the_write_when_nothing_changed() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let path = state.root.root().join("grants.json");
+
+        state
+            .update_grants(|g| {
+                grants::touch(g, "/session-only");
+            })
+            .unwrap();
+        assert!(!path.exists(), "a no-op must not create the file");
+
+        state.update_grants(|g| grants::upsert(g, "/kept")).unwrap();
+        assert!(path.exists());
+
+        // A no-op revoke afterwards leaves the file untouched.
+        let before = std::fs::read(&path).unwrap();
+        state
+            .update_grants(|g| {
+                grants::revoke(g, "/never-granted");
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 }

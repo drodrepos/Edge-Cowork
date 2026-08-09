@@ -406,6 +406,17 @@ pub fn revoke_grant(state: State<'_, AppState>, path: String) -> AppResult<Vec<G
     mru_grants(&state)
 }
 
+/// What an attach returns: the task's new scope plus the refreshed
+/// persistent-grant list, in one round trip — two calls would give the
+/// frontend a window in which the two disagree.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachOutcome {
+    pub meta: SessionMeta,
+    /// Most recently used first.
+    pub grants: Vec<GrantRecord>,
+}
+
 /// Attach a folder to a task — the only way any folder enters any sandbox.
 /// `persist` is the dialog's "Always allow": it additionally records the
 /// folder in grants.json so future attaches skip the dialog.
@@ -415,7 +426,7 @@ pub fn attach_folder(
     session_id: String,
     path: String,
     persist: bool,
-) -> AppResult<SessionMeta> {
+) -> AppResult<AttachOutcome> {
     let canonical = std::fs::canonicalize(&path)
         .map_err(|e| AppError::Message(format!("That folder can't be used: {e}")))?;
     if !canonical.is_dir() {
@@ -438,11 +449,13 @@ pub fn attach_folder(
     }
     let canonical = canonical.to_string_lossy().into_owned();
 
-    let mut meta = state.sessions.load_meta(&session_id)?;
-    if !meta.session_grants.contains(&canonical) {
-        meta.session_grants.push(canonical.clone());
-        state.sessions.save_meta(&meta)?;
-    }
+    // Session must exist before anything is persisted anywhere.
+    state.sessions.load_meta(&session_id)?;
+
+    // grants.json is written first: it is the fallible step, and it must
+    // fail *before* the sandbox widens, not after — a task whose scope grew
+    // while the command reported an error would leave the model with access
+    // the chip never showed.
     state.update_grants(|g| {
         if persist {
             grants::upsert(g, &canonical);
@@ -452,21 +465,38 @@ pub fn attach_folder(
             grants::touch(g, &canonical);
         }
     })?;
-    state.sessions.load_meta(&session_id).map_err(Into::into)
+    let meta = state.sessions.update_meta(&session_id, |meta| {
+        if meta.session_grants.contains(&canonical) {
+            false
+        } else {
+            meta.session_grants.push(canonical.clone());
+            true
+        }
+    })?;
+    Ok(AttachOutcome {
+        meta,
+        grants: mru_grants(&state)?,
+    })
 }
 
 /// Remove a folder from a task's scope. The next turn's sandbox and prompt
-/// no longer include it; grants.json is untouched.
+/// no longer include it; grants.json is untouched. A detach of a folder
+/// that isn't attached writes nothing — it must not bump the task in the
+/// recency-ordered sidebar.
 #[tauri::command]
 pub fn detach_folder(
     state: State<'_, AppState>,
     session_id: String,
     path: String,
 ) -> AppResult<SessionMeta> {
-    let mut meta = state.sessions.load_meta(&session_id)?;
-    meta.session_grants.retain(|p| p != &path);
-    state.sessions.save_meta(&meta)?;
-    state.sessions.load_meta(&session_id).map_err(Into::into)
+    state
+        .sessions
+        .update_meta(&session_id, |meta| {
+            let before = meta.session_grants.len();
+            meta.session_grants.retain(|p| p != &path);
+            meta.session_grants.len() != before
+        })
+        .map_err(Into::into)
 }
 
 #[tauri::command]

@@ -54,7 +54,15 @@ export function FolderChip({ sessionId }: { sessionId: string }) {
   };
 
   const chooseFolder = async () => {
-    const picked = await open({ directory: true, multiple: false });
+    let picked: string | string[] | null;
+    try {
+      picked = await open({ directory: true, multiple: false });
+    } catch (e) {
+      // A dialog failure with no feedback would make the menu item look
+      // simply dead.
+      setError(String(e));
+      return;
+    }
     if (typeof picked !== "string") return;
     // A folder already marked "Always allow" attaches without ceremony —
     // that is the promise the button made. (Comparison is against the

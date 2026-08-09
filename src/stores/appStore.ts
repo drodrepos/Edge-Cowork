@@ -153,13 +153,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   attachFolder: async (sessionId, path, persist) => {
-    const updated = await api.attachFolder(sessionId, path, persist);
+    // One await, then one synchronous set: reading get().sessions across a
+    // second await applied a pre-await snapshot over whatever a concurrent
+    // refresh had put there, and a rejected second call skipped the meta
+    // update entirely.
+    const { meta, grants } = await api.attachFolder(sessionId, path, persist);
     listEpoch += 1;
     set({
-      sessions: get().sessions.map((s) => (s.id === sessionId ? updated : s)),
-      // Attaching refreshes MRU order and may add a persistent grant; the
-      // backend owns both, so re-read rather than guessing timestamps.
-      grants: await api.listGrants(),
+      sessions: get().sessions.map((s) => (s.id === sessionId ? meta : s)),
+      grants,
     });
   },
 

@@ -224,11 +224,19 @@ impl SessionEntry {
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     root: DataRoot,
+    /// Serializes every load-modify-save of an existing meta.json (shared
+    /// across clones). The run loop settles status while the user attaches
+    /// or detaches folders; without this, each writer saves its own stale
+    /// copy and silently undoes the other's change.
+    meta_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl SessionStore {
     pub fn new(root: DataRoot) -> Self {
-        Self { root }
+        Self {
+            root,
+            meta_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+        }
     }
 
     pub fn data_root(&self) -> &DataRoot {
@@ -273,13 +281,36 @@ impl SessionStore {
         Ok(meta)
     }
 
+    /// Write a meta wholesale, bumping `updated_at`. For metas this call
+    /// site newly created (`create`, `branch`); mutating an *existing*
+    /// session's meta must go through [`SessionStore::update_meta`], which
+    /// holds the lock across the read.
     pub fn save_meta(&self, meta: &SessionMeta) -> Result<(), StorageError> {
         let mut m = meta.clone();
         m.updated_at = now_ms();
-        let tmp = self.meta_path(&meta.id).with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_vec_pretty(&m)?)?;
-        fs::rename(&tmp, self.meta_path(&meta.id))?;
-        Ok(())
+        crate::storage::write_json_atomic(&self.meta_path(&meta.id), &m)
+    }
+
+    /// Load-modify-save under the store's meta lock — the only safe way to
+    /// change an existing meta.json. The closure returns whether it changed
+    /// anything: a no-op writes nothing, so `updated_at` (the sidebar's
+    /// recency order) only moves when something real happened. Returns the
+    /// meta as it stands after the call either way.
+    pub fn update_meta<F>(&self, id: &str, f: F) -> Result<SessionMeta, StorageError>
+    where
+        F: FnOnce(&mut SessionMeta) -> bool,
+    {
+        let lock = std::sync::Arc::clone(&self.meta_lock);
+        // A poisoned lock means another thread panicked mid-update; the
+        // disk state is still coherent (writes are atomic), so recover.
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut meta = self.load_meta(id)?;
+        if f(&mut meta) {
+            self.save_meta(&meta)?;
+            // Re-read so the caller sees the updated_at the save stamped.
+            meta = self.load_meta(id)?;
+        }
+        Ok(meta)
     }
 
     pub fn load_meta(&self, id: &str) -> Result<SessionMeta, StorageError> {
@@ -392,11 +423,11 @@ impl SessionStore {
     /// also ends automatic titling — including when they happen to type the
     /// placeholder text itself.
     pub fn rename(&self, id: &str, title: &str) -> Result<SessionMeta, StorageError> {
-        let mut meta = self.load_meta(id)?;
-        meta.title = title.to_string();
-        meta.auto_titled = false;
-        self.save_meta(&meta)?;
-        Ok(meta)
+        self.update_meta(id, |meta| {
+            meta.title = title.to_string();
+            meta.auto_titled = false;
+            true
+        })
     }
 
     /// Give an unnamed session a title derived from its first message. Does
@@ -405,20 +436,22 @@ impl SessionStore {
     /// in `rename`, or every follow-up message would rename the task and a
     /// long conversation would end up called "yes".
     pub fn auto_title(&self, id: &str, title: &str) -> Result<(), StorageError> {
-        let mut meta = self.load_meta(id)?;
-        if !meta.auto_titled || title.is_empty() {
-            return Ok(());
-        }
-        meta.title = title.to_string();
-        meta.auto_titled = false;
-        self.save_meta(&meta)
+        self.update_meta(id, |meta| {
+            if !meta.auto_titled || title.is_empty() {
+                return false;
+            }
+            meta.title = title.to_string();
+            meta.auto_titled = false;
+            true
+        })?;
+        Ok(())
     }
 
     pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<SessionMeta, StorageError> {
-        let mut meta = self.load_meta(id)?;
-        meta.status = status;
-        self.save_meta(&meta)?;
-        Ok(meta)
+        self.update_meta(id, |meta| {
+            meta.status = status;
+            true
+        })
     }
 
     /// Delete the session directory from disk (the sidebar delete).
@@ -517,6 +550,59 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = SessionStore::new(DataRoot::at(tmp.path().into()));
         (tmp, s)
+    }
+
+    /// Reviewer reproduction (2026-08-09): the run loop settles status while
+    /// the user attaches folders. Two unlocked load-modify-save cycles each
+    /// saved a stale copy of meta.json, silently undoing the other's change
+    /// — a detached folder came back, or an attach vanished.
+    #[test]
+    fn concurrent_meta_updates_do_not_lose_writes() {
+        let (_tmp, store) = store();
+        let meta = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+
+        let attacher = {
+            let store = store.clone();
+            let id = meta.id.clone();
+            std::thread::spawn(move || {
+                for i in 0..50 {
+                    store
+                        .update_meta(&id, |m| {
+                            m.session_grants.push(format!("/f{i}"));
+                            true
+                        })
+                        .unwrap();
+                }
+            })
+        };
+        let settler = {
+            let store = store.clone();
+            let id = meta.id.clone();
+            std::thread::spawn(move || {
+                for i in 0..50 {
+                    let status = if i % 2 == 0 {
+                        SessionStatus::Running
+                    } else {
+                        SessionStatus::Idle
+                    };
+                    store.set_status(&id, status).unwrap();
+                }
+            })
+        };
+        attacher.join().unwrap();
+        settler.join().unwrap();
+
+        let final_meta = store.load_meta(&meta.id).unwrap();
+        assert_eq!(
+            final_meta.session_grants.len(),
+            50,
+            "every attach must survive the race with status writes"
+        );
+        // The settler's last write is Idle, and no interleaving can revive
+        // an older status: each locked update rereads the latest state.
+        assert_eq!(final_meta.status, SessionStatus::Idle);
     }
 
     fn sample_entries() -> Vec<SessionEntry> {

@@ -55,6 +55,16 @@ export interface Bootstrap {
   appVersion: string;
 }
 
+/**
+ * attach_folder's reply: the task's new scope plus the refreshed grant
+ * list in one round trip, so the two can never disagree mid-update.
+ */
+export interface AttachOutcome {
+  meta: SessionMeta;
+  /** Most recently used first. */
+  grants: GrantRecord[];
+}
+
 /** A gated tool call waiting on the user's decision. */
 export interface PendingApproval {
   requestId: string;

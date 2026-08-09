@@ -48,15 +48,26 @@ pub fn load(root: &DataRoot) -> Result<Vec<GrantRecord>, StorageError> {
 }
 
 pub fn save(root: &DataRoot, grants: &[GrantRecord]) -> Result<(), StorageError> {
-    fs::create_dir_all(root.root())?;
-    let path = root.root().join("grants.json");
-    let tmp = path.with_extension("json.tmp");
     let file = GrantsFile {
         grants: grants.to_vec(),
     };
-    fs::write(&tmp, serde_json::to_vec_pretty(&file)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    crate::storage::write_json_atomic(&root.root().join("grants.json"), &file)
+}
+
+/// Launch-path load: a corrupt grants.json must not stop the app from
+/// starting — it holds quick-pick shortcuts, not task data. The unreadable
+/// file is set aside as grants.json.corrupt for recovery (never deleted,
+/// never silently overwritten) and the app continues with no grants.
+pub fn load_or_set_aside(root: &DataRoot) -> Vec<GrantRecord> {
+    match load(root) {
+        Ok(grants) => grants,
+        Err(e) => {
+            tracing::warn!("grants.json unreadable ({e}); setting it aside as grants.json.corrupt");
+            let path = root.root().join("grants.json");
+            let _ = fs::rename(&path, root.root().join("grants.json.corrupt"));
+            Vec::new()
+        }
+    }
 }
 
 /// Add a grant, or refresh `last_used_at` if the folder is already granted.
@@ -122,6 +133,31 @@ mod tests {
         fs::create_dir_all(root.root()).unwrap();
         fs::write(root.root().join("grants.json"), b"{not json").unwrap();
         assert!(load(&root).is_err());
+    }
+
+    /// Reviewer reproduction (2026-08-09): one malformed byte in grants.json
+    /// made AppState::bootstrap fail inside tauri setup — the app exited at
+    /// launch with no window and no recovery path.
+    #[test]
+    fn launch_path_sets_a_corrupt_file_aside_and_continues() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::at(tmp.path().into());
+        fs::create_dir_all(root.root()).unwrap();
+        fs::write(root.root().join("grants.json"), b"{not json").unwrap();
+
+        assert_eq!(load_or_set_aside(&root), Vec::new());
+        // The bytes survive for recovery; the live path is clear again.
+        assert_eq!(
+            fs::read(root.root().join("grants.json.corrupt")).unwrap(),
+            b"{not json"
+        );
+        assert!(!root.root().join("grants.json").exists());
+
+        // And the store works from here: a fresh save round-trips.
+        let mut grants = Vec::new();
+        upsert(&mut grants, "/a");
+        save(&root, &grants).unwrap();
+        assert_eq!(load(&root).unwrap(), grants);
     }
 
     #[test]

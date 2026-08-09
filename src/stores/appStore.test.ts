@@ -190,12 +190,12 @@ describe("deleteSession", () => {
 });
 
 describe("folder grants", () => {
-  it("attach updates the task's folders and re-reads the grant list", async () => {
+  it("attach updates the task's folders and the grant list from one reply", async () => {
     const updated = { ...meta("A", "t"), session_grants: ["/g/reports"] };
-    (api.attachFolder as Mock).mockResolvedValue(updated);
-    (api.listGrants as Mock).mockResolvedValue([
-      { path: "/g/reports", granted_at: 1, last_used_at: 2 },
-    ]);
+    (api.attachFolder as Mock).mockResolvedValue({
+      meta: updated,
+      grants: [{ path: "/g/reports", granted_at: 1, last_used_at: 2 }],
+    });
     useAppStore.setState({ sessions: [meta("A", "t")], grants: [] });
 
     await useAppStore.getState().attachFolder("A", "/g/reports", true);
@@ -203,11 +203,41 @@ describe("folder grants", () => {
     expect(useAppStore.getState().sessions[0].session_grants).toEqual([
       "/g/reports",
     ]);
-    // The backend owns MRU order and timestamps; the store must show its
-    // answer, not a local guess.
+    // The backend owns MRU order and timestamps, and hands both back in the
+    // attach reply — a second read would open a window where they disagree.
     expect(useAppStore.getState().grants.map((g) => g.path)).toEqual([
       "/g/reports",
     ]);
+    expect(api.listGrants).not.toHaveBeenCalled();
+  });
+
+  it("keeps a refresh that lands while an attach is in flight", async () => {
+    // Reviewer reproduction (2026-08-09): a run elsewhere settles while the
+    // user attaches a folder; applying a sessions snapshot taken before the
+    // await reverted that session's fresh title and status.
+    let resolveAttach!: (v: unknown) => void;
+    (api.attachFolder as Mock).mockImplementation(
+      () => new Promise((r) => (resolveAttach = r)),
+    );
+    useAppStore.setState({
+      sessions: [meta("A", "t"), meta("B", "old title")],
+    });
+
+    const attach = useAppStore.getState().attachFolder("A", "/g", false);
+    // The refresh lands mid-attach.
+    useAppStore.setState({
+      sessions: [meta("A", "t"), meta("B", "new title")],
+    });
+
+    resolveAttach({
+      meta: { ...meta("A", "t"), session_grants: ["/g"] },
+      grants: [],
+    });
+    await attach;
+
+    const sessions = useAppStore.getState().sessions;
+    expect(sessions.find((s) => s.id === "B")?.title).toBe("new title");
+    expect(sessions.find((s) => s.id === "A")?.session_grants).toEqual(["/g"]);
   });
 
   it("detach narrows the task but leaves persistent grants standing", async () => {
