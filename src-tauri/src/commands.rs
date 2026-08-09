@@ -304,7 +304,7 @@ fn build_runtime(
         .map_err(|e| AppError::Message(e.to_string()))?;
     // Clone-before-first-mutation backups live and die with the session.
     let backup = Arc::new(BackupStore::new(
-        state.root.session_dir(session_id).join("backups"),
+        state.root.session_dir(session_id),
         guard.roots().to_vec(),
     ));
     let ctx = ToolCtx {
@@ -412,26 +412,44 @@ pub fn set_permission_mode(
 
 // ---------------------------------------------------------------- backups
 
-/// The Settings size line, in one number.
+/// The Settings backups line: the size figure, and the retention window
+/// so the copy can never drift from what the GC actually enforces.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupStats {
     pub total_bytes: u64,
+    pub retention_days: u32,
 }
 
+fn stats_for(sessions_dir: &std::path::Path) -> BackupStats {
+    BackupStats {
+        total_bytes: edge_core::sandbox::backup::total_bytes(sessions_dir),
+        retention_days: (edge_core::sandbox::backup::RETENTION.as_secs() / 86_400) as u32,
+    }
+}
+
+/// On a blocking thread: this walks every session's backup tree, which can
+/// hold real gigabytes on non-APFS volumes.
 #[tauri::command]
-pub fn backup_stats(state: State<'_, AppState>) -> AppResult<BackupStats> {
-    Ok(BackupStats {
-        total_bytes: edge_core::sandbox::backup::total_bytes(&state.root.sessions_dir()),
-    })
+pub async fn backup_stats(state: State<'_, AppState>) -> AppResult<BackupStats> {
+    let dir = state.root.sessions_dir();
+    tokio::task::spawn_blocking(move || stats_for(&dir))
+        .await
+        .map_err(join_err)
 }
 
 /// The Settings "Clear now": every session's backups, gone at once.
-/// Sessions themselves are untouched.
+/// Sessions themselves are untouched. Blocking thread for the same reason
+/// as the stats walk.
 #[tauri::command]
-pub fn clear_backups(state: State<'_, AppState>) -> AppResult<BackupStats> {
-    edge_core::sandbox::backup::clear(&state.root.sessions_dir());
-    backup_stats(state)
+pub async fn clear_backups(state: State<'_, AppState>) -> AppResult<BackupStats> {
+    let dir = state.root.sessions_dir();
+    tokio::task::spawn_blocking(move || {
+        edge_core::sandbox::backup::clear(&dir);
+        stats_for(&dir)
+    })
+    .await
+    .map_err(join_err)
 }
 
 /// Open a session's backups folder in Finder — restore is Finder-level by
@@ -444,8 +462,7 @@ pub fn reveal_backups(state: State<'_, AppState>, session_id: String) -> AppResu
     state.sessions.load_meta(&session_id)?;
     let dir = state.root.session_dir(&session_id).join("backups");
     std::fs::create_dir_all(&dir).map_err(|e| AppError::Message(e.to_string()))?;
-    tauri_plugin_opener::open_path(&dir, None::<&str>)
-        .map_err(|e| AppError::Message(e.to_string()))
+    tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| AppError::Message(e.to_string()))
 }
 
 // ----------------------------------------------------------------- grants

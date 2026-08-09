@@ -56,11 +56,13 @@ pub enum GateDecision {
 }
 
 /// Whether an approval card may offer "Always allow". One place owns this:
-/// unconditional-approval tiers never remember, and the blast-radius pause
-/// card's rule already exists. (`taskStore.ts` re-derives this for cards
+/// unconditional-approval tiers never remember; the blast-radius pause
+/// card's rule already exists; and a backup-error card may exist *because*
+/// a rule already allowed the call — remembering there is a visible no-op
+/// that cannot stop the cards. (`taskStore.ts` re-derives this for cards
 /// restored from old logs; keep the two in step.)
-pub fn can_remember(tier: RiskTier, paused_after: Option<u32>) -> bool {
-    !matches!(tier, RiskTier::Delete | RiskTier::Shell) && paused_after.is_none()
+pub fn can_remember(tier: RiskTier, paused_after: Option<u32>, backup_error: bool) -> bool {
+    !matches!(tier, RiskTier::Delete | RiskTier::Shell) && paused_after.is_none() && !backup_error
 }
 
 #[derive(Debug, Error, PartialEq)]

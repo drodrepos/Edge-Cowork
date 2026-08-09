@@ -65,9 +65,11 @@ export interface AttachOutcome {
   grants: GrantRecord[];
 }
 
-/** The Settings backups size line, in one number. */
+/** The Settings backups line: size plus the retention window the GC
+    actually enforces — stated from one source so copy can never drift. */
 export interface BackupStats {
   totalBytes: number;
+  retentionDays: number;
 }
 
 /** A gated tool call waiting on the user's decision. */

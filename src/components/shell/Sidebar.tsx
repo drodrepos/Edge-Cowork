@@ -254,8 +254,11 @@ export function Sidebar({
                       onSelect={() => {
                         selectedRef.current = true;
                         // Restore is Finder-level by design: copy the file
-                        // back out of the folder this opens.
-                        void api.revealBackups(session.id).catch(() => {});
+                        // back out of the folder this opens. A failure must
+                        // say so — a silent no-op reads as "backups gone".
+                        void api
+                          .revealBackups(session.id)
+                          .catch((e) => setError(String(e)));
                       }}
                     >
                       Show file backups

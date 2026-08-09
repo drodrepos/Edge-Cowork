@@ -115,12 +115,9 @@ impl Tool for WriteFile {
             .collect()
     }
     fn mutation_targets(&self, args: &Value) -> Vec<String> {
-        // Overwriting replaces content; whether the file pre-exists is the
-        // backup store's question, not ours.
-        opt_str(args, "path")
-            .map(String::from)
-            .into_iter()
-            .collect()
+        // The one path this tool takes is also the one it overwrites;
+        // whether the file pre-exists is the backup store's question.
+        self.arg_paths(args)
     }
     fn summarize(&self, args: &Value) -> String {
         format!(
@@ -191,10 +188,7 @@ impl Tool for EditFile {
             .collect()
     }
     fn mutation_targets(&self, args: &Value) -> Vec<String> {
-        opt_str(args, "path")
-            .map(String::from)
-            .into_iter()
-            .collect()
+        self.arg_paths(args)
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

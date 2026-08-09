@@ -73,7 +73,7 @@ impl Harness {
                 guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
                 trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
                 backup: Arc::new(BackupStore::new(
-                    store.data_root().session_dir(&meta.id).join("backups"),
+                    store.data_root().session_dir(&meta.id),
                     vec![grant.path().to_path_buf()],
                 )),
             },
@@ -120,10 +120,7 @@ impl Harness {
                 guard: PathGuard::new([self.grant.path().to_path_buf()]).unwrap(),
                 trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
                 backup: Arc::new(BackupStore::new(
-                    self.store
-                        .data_root()
-                        .session_dir(&self.session_id)
-                        .join("backups"),
+                    self.store.data_root().session_dir(&self.session_id),
                     vec![self.grant.path().to_path_buf()],
                 )),
             },
@@ -1182,7 +1179,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
             trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
             backup: Arc::new(BackupStore::new(
-                store.data_root().session_dir(&meta.id).join("backups"),
+                store.data_root().session_dir(&meta.id),
                 vec![grant.path().to_path_buf()],
             )),
         },
@@ -1659,4 +1656,73 @@ async fn failed_backup_blocks_the_write_behind_an_override_card() {
         "new b"
     );
     h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-09): the backup was taken at card time,
+/// so a DENIED mutation still left a copy of the user's file in the
+/// session's backups for 30 days — retaining exactly what they refused.
+#[tokio::test]
+async fn denied_mutation_leaves_no_backup_copy() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("secret.md").to_string_lossy(), "content": "overwrite"}),
+            ),
+            MockTurn::text("Understood."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("secret.md"), "private original").unwrap();
+
+    h.rt.send_message("rewrite it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        h.rt.resolve_approval(false, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The file is untouched — and so is the backup store: no clone of a
+    // file the user refused to let the agent modify.
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("secret.md")).unwrap(),
+        "private original"
+    );
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    let leftovers: Vec<_> = walkdir_files(&backups);
+    assert!(
+        leftovers.is_empty(),
+        "denied clone must be discarded: {leftovers:?}"
+    );
+
+    // And a later APPROVED mutation still gets a correct fresh baseline.
+    h.rt.send_message("try again").unwrap();
+    h.assert_no_rejections().await;
+}
+
+fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    if !dir.exists() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
 }

@@ -61,6 +61,11 @@ enum Pending {
         /// This card is the blast-radius pause; approving it resumes
         /// automatic rule approvals for the rest of the run.
         paused_after: Option<u32>,
+        /// The backup taken for this request, and whether THIS request
+        /// caused the clone — a denial discards only a fresh clone, never a
+        /// baseline an earlier approved mutation captured.
+        backup_id: Option<String>,
+        backup_fresh: bool,
         /// The pre-mutation backup failed; approving proceeds without one.
         backup_error: Option<String>,
     },
@@ -163,6 +168,12 @@ impl SessionRuntime {
                     remaining: replayed.unresolved_calls.clone(),
                     prior_decision: a.decided.map(|d| d.decision),
                     paused_after: a.paused_after,
+                    // Freshness is unknowable after a restart, so a denial
+                    // then keeps the clone (bounded residue; the GC gets it)
+                    // rather than risking a baseline some earlier approved
+                    // mutation captured.
+                    backup_id: None,
+                    backup_fresh: false,
                     backup_error: a.backup_error,
                 }),
                 SessionStatus::AwaitingApproval,
@@ -599,14 +610,19 @@ impl SessionRuntime {
             // is never a silent skip — even an auto-approved call is forced
             // onto a card, and approving a card that carries the error is
             // the explicit "proceed without backup" override.
-            let mut backup_id = None;
+            let mut backup_id: Option<String> = None;
+            let mut backup_fresh = false;
             let mut backup_error = None;
             for raw in tool.mutation_targets(&call.arguments) {
                 // Out-of-grant paths fail in execute with the sandbox's own
                 // error; nothing to protect here.
                 if let Ok(resolved) = self.ctx.guard.resolve(&raw) {
                     match self.ctx.backup.ensure_backup(&resolved) {
-                        Ok(id) => backup_id = id,
+                        Ok(Some(b)) => {
+                            backup_id = Some(b.id);
+                            backup_fresh = b.fresh;
+                        }
+                        Ok(None) => {}
                         Err(e) => backup_error = Some(e.to_string()),
                     }
                 }
@@ -633,7 +649,7 @@ impl SessionRuntime {
                             summary: summary.clone(),
                             risk: tier,
                             paused_after,
-                            backup_id,
+                            backup_id: backup_id.clone(),
                             backup_error: backup_error.clone(),
                         },
                     )?;
@@ -645,7 +661,7 @@ impl SessionRuntime {
                         summary,
                         args: call.arguments.clone(),
                         destructive: tier == RiskTier::Delete,
-                        can_remember: can_remember(tier, paused_after),
+                        can_remember: can_remember(tier, paused_after, backup_error.is_some()),
                         paused_after,
                         backup_error: backup_error.clone(),
                     });
@@ -655,6 +671,8 @@ impl SessionRuntime {
                         remaining: queue.into_iter().collect(),
                         prior_decision: None,
                         paused_after,
+                        backup_id,
+                        backup_fresh,
                         backup_error,
                     });
                     self.set_status(SessionStatus::AwaitingApproval)?;
@@ -723,6 +741,8 @@ impl SessionRuntime {
             remaining,
             prior_decision,
             paused_after,
+            backup_id,
+            backup_fresh,
             // Approving a card that carries a backup error IS the override;
             // nothing extra to do here — the backup was simply never taken.
             backup_error: _,
@@ -785,6 +805,12 @@ impl SessionRuntime {
                 )?,
             }
         } else {
+            // The denial must not leave behind the clone this very request
+            // caused: retaining a copy of a file the user refused to let
+            // the agent touch would be surveillance by accident.
+            if backup_fresh && let Some(id) = &backup_id {
+                self.ctx.backup.discard(id);
+            }
             let msg = message.unwrap_or_else(|| "The user declined this action.".to_string());
             self.record_tool_result(
                 &call.id,
@@ -887,7 +913,7 @@ impl SessionRuntime {
                             summary,
                             args: call.arguments.clone(),
                             destructive: tier == RiskTier::Delete,
-                            can_remember: can_remember(tier, paused_after),
+                            can_remember: can_remember(tier, paused_after, backup_error.is_some()),
                             paused_after,
                             backup_error,
                         });

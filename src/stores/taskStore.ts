@@ -447,7 +447,8 @@ function pendingFromLog(entries: SessionEntry[]): {
         canRemember:
           entry.risk !== "delete" &&
           entry.risk !== "shell" &&
-          entry.paused_after == null,
+          entry.paused_after == null &&
+          entry.backup_error == null,
         pausedAfter: entry.paused_after,
         backupError: entry.backup_error,
       },

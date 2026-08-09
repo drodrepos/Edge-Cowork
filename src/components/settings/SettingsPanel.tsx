@@ -13,6 +13,7 @@ import { useEditorDirty } from "@/lib/editGuard";
 import * as api from "@/ipc/commands";
 import type {
   Appearance,
+  BackupStats,
   DiscoveredEndpoint,
   ModelConfig,
   Profile,
@@ -478,8 +479,9 @@ function FoldersPane() {
   const grants = useAppStore((s) => s.grants);
   const revokeGrant = useAppStore((s) => s.revokeGrant);
   const [error, setError] = useState<string | null>(null);
-  // Retention is stated, not hidden: the pane owns the size figure.
-  const [backupBytes, setBackupBytes] = useState<number | null>(null);
+  // Retention is stated, not hidden — and stated from the backend's own
+  // number, so this copy can never promise a window the GC doesn't keep.
+  const [backupStats, setBackupStats] = useState<BackupStats | null>(null);
   const [clearing, setClearing] = useState(false);
 
   useEffect(() => {
@@ -487,10 +489,10 @@ function FoldersPane() {
     api
       .backupStats()
       .then((s) => {
-        if (!cancelled) setBackupBytes(s.totalBytes);
+        if (!cancelled) setBackupStats(s);
       })
       .catch(() => {
-        // The line simply omits the size; the retention statement stands.
+        // The section simply omits the figures until a retry.
       });
     return () => {
       cancelled = true;
@@ -546,19 +548,20 @@ function FoldersPane() {
 
       <h2 className="ec-settings__h2">Backups</h2>
       <p className="ec-settings__lede">
-        Backups of files the agent changed are kept for 30 days
-        {backupBytes != null ? ` · ${formatBytes(backupBytes)}` : ""}. Each
-        task's “Show file backups” opens its folder; restoring is copying a file
-        back out.
+        Before the agent first changes a file, a copy is kept for{" "}
+        {backupStats?.retentionDays ?? 30} days
+        {backupStats != null ? ` · ${formatBytes(backupStats.totalBytes)}` : ""}
+        . Nothing is restored automatically: open a task's “Show file backups”
+        and copy the file back where you want it.
       </p>
       <Button
         variant="outline"
-        disabled={clearing || backupBytes === 0}
+        disabled={clearing || backupStats?.totalBytes === 0}
         onClick={async () => {
           setClearing(true);
           setError(null);
           try {
-            setBackupBytes((await api.clearBackups()).totalBytes);
+            setBackupStats(await api.clearBackups());
           } catch (e) {
             setError(String(e));
           } finally {
