@@ -10,7 +10,7 @@ use std::sync::Mutex;
 
 use thiserror::Error;
 
-pub const SERVICE: &str = "com.edgecowork.app";
+pub const SERVICE: &str = "io.github.drodrepos.edgecowork";
 
 #[derive(Debug, Error)]
 pub enum SecretError {

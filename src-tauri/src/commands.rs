@@ -6,11 +6,12 @@ use std::sync::Arc;
 
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{RuntimeConfig, SessionRuntime};
+use edge_core::keychain::model_account;
 use edge_core::permission::PermissionGate;
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
-use edge_core::secrets::model_account;
+use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::profiles::Profile;
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
@@ -35,6 +36,8 @@ pub struct Bootstrap {
     pub settings: AppSettings,
     pub profiles: Vec<Profile>,
     pub sessions: Vec<SessionMeta>,
+    /// Persistent folder grants, most recently used first.
+    pub grants: Vec<GrantRecord>,
     pub active_profile_id: String,
     pub app_version: String,
 }
@@ -45,6 +48,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
         settings: state.settings()?,
         profiles: state.profiles()?,
         sessions: state.sessions.list()?,
+        grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
     })
@@ -283,9 +287,20 @@ fn build_runtime(
         None
     };
 
-    // M2 grants no folders yet; the folder-scoped task flow lands in M3, and
-    // until then the sandbox simply has nothing in scope.
-    let guard = PathGuard::new([]).map_err(|e| AppError::Message(e.to_string()))?;
+    // The task's sandbox is exactly the folders the user attached to it. A
+    // folder that has vanished since (moved, renamed, volume ejected) fails
+    // loudly by name — silently narrowing scope would leave the model
+    // believing it still has access the sandbox no longer gives it.
+    for folder in &meta.session_grants {
+        if !std::path::Path::new(folder).is_dir() {
+            return Err(AppError::Message(format!(
+                "A working folder for this task no longer exists: {folder}. \
+                 Restore it, or remove it from the task's folders."
+            )));
+        }
+    }
+    let guard = PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
+        .map_err(|e| AppError::Message(e.to_string()))?;
     let ctx = ToolCtx {
         guard,
         trasher: Arc::new(SystemTrasher),
@@ -365,6 +380,93 @@ pub fn set_active_profile(state: State<'_, AppState>, profile_id: String) -> App
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> AppResult<AppSettings> {
     state.settings()
+}
+
+// ----------------------------------------------------------------- grants
+
+fn mru_grants(state: &State<'_, AppState>) -> AppResult<Vec<GrantRecord>> {
+    let mut list = state.grants()?;
+    grants::sort_mru(&mut list);
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn list_grants(state: State<'_, AppState>) -> AppResult<Vec<GrantRecord>> {
+    mru_grants(&state)
+}
+
+/// Remove a persistent grant. Existing sessions that attached this folder
+/// keep their access — the user granted it to them explicitly; what revoking
+/// removes is the no-dialog shortcut for future attaches.
+#[tauri::command]
+pub fn revoke_grant(state: State<'_, AppState>, path: String) -> AppResult<Vec<GrantRecord>> {
+    state.update_grants(|g| {
+        grants::revoke(g, &path);
+    })?;
+    mru_grants(&state)
+}
+
+/// Attach a folder to a task — the only way any folder enters any sandbox.
+/// `persist` is the dialog's "Always allow": it additionally records the
+/// folder in grants.json so future attaches skip the dialog.
+#[tauri::command]
+pub fn attach_folder(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    persist: bool,
+) -> AppResult<SessionMeta> {
+    let canonical = std::fs::canonicalize(&path)
+        .map_err(|e| AppError::Message(format!("That folder can't be used: {e}")))?;
+    if !canonical.is_dir() {
+        return Err(AppError::Message(
+            "Only folders can be attached to a task.".into(),
+        ));
+    }
+    // The app's own data root can never be in scope, from either direction:
+    // a grant inside it, or an ancestor that contains it, would let the
+    // model rewrite grants.json, settings.json, or the session logs — the
+    // files this boundary is made of.
+    let data_root =
+        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
+    if canonical.starts_with(&data_root) || data_root.starts_with(&canonical) {
+        return Err(AppError::Message(
+            "That folder contains Edge Cowork's own data, so it can't be a working folder. \
+             Choose a more specific folder."
+                .into(),
+        ));
+    }
+    let canonical = canonical.to_string_lossy().into_owned();
+
+    let mut meta = state.sessions.load_meta(&session_id)?;
+    if !meta.session_grants.contains(&canonical) {
+        meta.session_grants.push(canonical.clone());
+        state.sessions.save_meta(&meta)?;
+    }
+    state.update_grants(|g| {
+        if persist {
+            grants::upsert(g, &canonical);
+        } else {
+            // Quick-picking an already-persisted folder counts as use; a
+            // session-only attach must never create a standing grant.
+            grants::touch(g, &canonical);
+        }
+    })?;
+    state.sessions.load_meta(&session_id).map_err(Into::into)
+}
+
+/// Remove a folder from a task's scope. The next turn's sandbox and prompt
+/// no longer include it; grants.json is untouched.
+#[tauri::command]
+pub fn detach_folder(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> AppResult<SessionMeta> {
+    let mut meta = state.sessions.load_meta(&session_id)?;
+    meta.session_grants.retain(|p| p != &path);
+    state.sessions.save_meta(&meta)?;
+    state.sessions.load_meta(&session_id).map_err(Into::into)
 }
 
 #[tauri::command]

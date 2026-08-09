@@ -19,6 +19,10 @@ vi.mock("@/ipc/commands", () => ({
   listSessions: vi.fn(),
   deleteSession: vi.fn(),
   createSession: vi.fn(),
+  attachFolder: vi.fn(),
+  detachFolder: vi.fn(),
+  listGrants: vi.fn(),
+  revokeGrant: vi.fn(),
 }));
 
 import * as api from "@/ipc/commands";
@@ -40,6 +44,7 @@ const meta = (id: string, title: string): SessionMeta => ({
   status: "idle",
   permission_mode: "ask_to_make_changes",
   model_label: "m",
+  session_grants: [],
   created_at: 1,
   updated_at: 1,
 });
@@ -57,7 +62,9 @@ describe("sidebar freshness", () => {
   it("re-reads the session list when a run changes state", async () => {
     // A send can retitle the session and a settled run bumps updated_at;
     // without this refresh the sidebar shows stale titles forever.
-    (api.listSessions as Mock).mockResolvedValue([meta("A", "Sort my downloads")]);
+    (api.listSessions as Mock).mockResolvedValue([
+      meta("A", "Sort my downloads"),
+    ]);
 
     useTaskStore.setState({ status: "running" });
     useTaskStore.setState({ status: "idle" });
@@ -105,7 +112,10 @@ describe("list ordering", () => {
     resolveScan([meta("A", "a")]);
     await scan;
 
-    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["B", "A"]);
+    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual([
+      "B",
+      "A",
+    ]);
   });
 
   it("does not re-sort the list while a row is being renamed", async () => {
@@ -124,18 +134,29 @@ describe("list ordering", () => {
     resolveScan([meta("B", "b"), meta("A", "a")]); // re-sorted on disk
     await scan;
 
-    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["A", "B"]);
+    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual([
+      "A",
+      "B",
+    ]);
 
     // Releasing the hold lets the deferred read through.
-    (api.listSessions as Mock).mockResolvedValue([meta("B", "b"), meta("A", "a")]);
+    (api.listSessions as Mock).mockResolvedValue([
+      meta("B", "b"),
+      meta("A", "a"),
+    ]);
     holdSessionList(false);
     await vi.waitFor(() =>
-      expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["B", "A"]),
+      expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual([
+        "B",
+        "A",
+      ]),
     );
   });
 
   it("applies a scan when nothing has changed under it", async () => {
-    (api.listSessions as Mock).mockResolvedValue([meta("A", "renamed on disk")]);
+    (api.listSessions as Mock).mockResolvedValue([
+      meta("A", "renamed on disk"),
+    ]);
     useAppStore.setState({ sessions: [] });
     await useAppStore.getState().refreshSessions();
     expect(useAppStore.getState().sessions.map((s) => s.title)).toEqual([
@@ -165,5 +186,53 @@ describe("deleteSession", () => {
 
     expect(useTaskStore.getState().sessionId).toBe("A");
     expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["A"]);
+  });
+});
+
+describe("folder grants", () => {
+  it("attach updates the task's folders and re-reads the grant list", async () => {
+    const updated = { ...meta("A", "t"), session_grants: ["/g/reports"] };
+    (api.attachFolder as Mock).mockResolvedValue(updated);
+    (api.listGrants as Mock).mockResolvedValue([
+      { path: "/g/reports", granted_at: 1, last_used_at: 2 },
+    ]);
+    useAppStore.setState({ sessions: [meta("A", "t")], grants: [] });
+
+    await useAppStore.getState().attachFolder("A", "/g/reports", true);
+
+    expect(useAppStore.getState().sessions[0].session_grants).toEqual([
+      "/g/reports",
+    ]);
+    // The backend owns MRU order and timestamps; the store must show its
+    // answer, not a local guess.
+    expect(useAppStore.getState().grants.map((g) => g.path)).toEqual([
+      "/g/reports",
+    ]);
+  });
+
+  it("detach narrows the task but leaves persistent grants standing", async () => {
+    (api.detachFolder as Mock).mockResolvedValue(meta("A", "t"));
+    const standing = [{ path: "/g/reports", granted_at: 1, last_used_at: 2 }];
+    useAppStore.setState({
+      sessions: [{ ...meta("A", "t"), session_grants: ["/g/reports"] }],
+      grants: standing,
+    });
+
+    await useAppStore.getState().detachFolder("A", "/g/reports");
+
+    expect(useAppStore.getState().sessions[0].session_grants).toEqual([]);
+    expect(useAppStore.getState().grants).toEqual(standing);
+    expect(api.listGrants).not.toHaveBeenCalled();
+  });
+
+  it("revoke replaces the grant list with the backend's answer", async () => {
+    (api.revokeGrant as Mock).mockResolvedValue([]);
+    useAppStore.setState({
+      grants: [{ path: "/g/reports", granted_at: 1, last_used_at: 2 }],
+    });
+
+    await useAppStore.getState().revokeGrant("/g/reports");
+
+    expect(useAppStore.getState().grants).toEqual([]);
   });
 });

@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use edge_core::secrets::{KeychainStore, SecretStore};
+use edge_core::keychain::{KeychainStore, SecretStore};
+use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::profiles::{self, Profile};
 use edge_core::storage::sessions::SessionStore;
@@ -70,6 +71,7 @@ pub struct AppState {
     pub secrets: Arc<dyn SecretStore>,
     settings: Mutex<AppSettings>,
     profiles: Mutex<Vec<Profile>>,
+    grants: Mutex<Vec<GrantRecord>>,
     running: RunTable,
     next_run_id: AtomicU64,
 }
@@ -82,12 +84,14 @@ impl AppState {
 
         let settings = settings::load(&root)?;
         let profiles = profiles::load_or_init(&root)?;
+        let grants = grants::load(&root)?;
 
         Ok(Self {
             sessions: SessionStore::new(root.clone()),
             secrets: Arc::new(KeychainStore),
             settings: Mutex::new(settings),
             profiles: Mutex::new(profiles),
+            grants: Mutex::new(grants),
             running: Arc::new(Mutex::new(HashMap::new())),
             next_run_id: AtomicU64::new(1),
             root,
@@ -148,6 +152,30 @@ impl AppState {
         let mut candidate = guard.clone();
         let out = f(&mut candidate);
         profiles::save(&self.root, &candidate)?;
+        *guard = candidate;
+        Ok(out)
+    }
+
+    pub fn grants(&self) -> AppResult<Vec<GrantRecord>> {
+        Ok(self
+            .grants
+            .lock()
+            .map_err(|_| AppError::Message("grants lock poisoned".into()))?
+            .clone())
+    }
+
+    /// Same commit-after-write discipline as [`AppState::update_settings`].
+    pub fn update_grants<F, T>(&self, f: F) -> AppResult<T>
+    where
+        F: FnOnce(&mut Vec<GrantRecord>) -> T,
+    {
+        let mut guard = self
+            .grants
+            .lock()
+            .map_err(|_| AppError::Message("grants lock poisoned".into()))?;
+        let mut candidate = guard.clone();
+        let out = f(&mut candidate);
+        grants::save(&self.root, &candidate)?;
         *guard = candidate;
         Ok(out)
     }

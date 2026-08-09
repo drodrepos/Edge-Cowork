@@ -20,6 +20,7 @@ export type { AskOption } from "./generated/AskOption";
 export type { AskQuestion } from "./generated/AskQuestion";
 export type { AskUserArgs } from "./generated/AskUserArgs";
 export type { DiscoveredEndpoint } from "./generated/DiscoveredEndpoint";
+export type { GrantRecord } from "./generated/GrantRecord";
 export type { ModelConfig } from "./generated/ModelConfig";
 export type { ModelKind } from "./generated/ModelKind";
 export type { PermissionMode } from "./generated/PermissionMode";
@@ -38,6 +39,7 @@ export type { ToolResultStatus } from "./generated/ToolResultStatus";
 export type { Usage } from "./generated/Usage";
 
 import type { AppSettings } from "./generated/AppSettings";
+import type { GrantRecord } from "./generated/GrantRecord";
 import type { Profile } from "./generated/Profile";
 import type { RiskTier } from "./generated/RiskTier";
 import type { SessionMeta } from "./generated/SessionMeta";
@@ -47,6 +49,8 @@ export interface Bootstrap {
   settings: AppSettings;
   profiles: Profile[];
   sessions: SessionMeta[];
+  /** Persistent folder grants, most recently used first. */
+  grants: GrantRecord[];
   activeProfileId: string;
   appVersion: string;
 }

@@ -11,6 +11,7 @@ import { useTaskStore } from "@/stores/taskStore";
 import type {
   Appearance,
   AppSettings,
+  GrantRecord,
   ModelConfig,
   Profile,
   SessionMeta,
@@ -29,6 +30,8 @@ interface AppStore {
   settings: AppSettings | null;
   profiles: Profile[];
   sessions: SessionMeta[];
+  /** Persistent folder grants, most recently used first. */
+  grants: GrantRecord[];
   activeProfileId: string;
   /** Sidebar filter: null shows every profile's sessions. */
   profileFilter: string | null;
@@ -43,6 +46,13 @@ interface AppStore {
   setProfileFilter: (profileId: string | null) => void;
   saveProfile: (profile: Profile) => Promise<void>;
   setActiveProfile: (profileId: string) => Promise<void>;
+  attachFolder: (
+    sessionId: string,
+    path: string,
+    persist: boolean,
+  ) => Promise<void>;
+  detachFolder: (sessionId: string, path: string) => Promise<void>;
+  revokeGrant: (path: string) => Promise<void>;
   saveModel: (config: ModelConfig) => Promise<void>;
   deleteModel: (configId: string) => Promise<void>;
   setActiveModel: (configId: string) => Promise<void>;
@@ -56,6 +66,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   settings: null,
   profiles: [],
   sessions: [],
+  grants: [],
   activeProfileId: "",
   profileFilter: null,
   error: null,
@@ -68,6 +79,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       settings: data.settings,
       profiles: data.profiles,
       sessions: data.sessions,
+      grants: data.grants,
       activeProfileId: data.activeProfileId,
     });
   },
@@ -126,18 +138,43 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setProfileFilter: (profileId) => set({ profileFilter: profileId }),
 
-  saveProfile: async (profile) => set({ profiles: await api.saveProfile(profile) }),
+  saveProfile: async (profile) =>
+    set({ profiles: await api.saveProfile(profile) }),
 
   setActiveProfile: async (profileId) => {
     await api.setActiveProfile(profileId);
     const settings = get().settings;
     set({
       activeProfileId: profileId,
-      settings: settings ? { ...settings, active_profile_id: profileId } : settings,
+      settings: settings
+        ? { ...settings, active_profile_id: profileId }
+        : settings,
     });
   },
 
-  saveModel: async (config) => set({ settings: await api.saveModelConfig(config) }),
+  attachFolder: async (sessionId, path, persist) => {
+    const updated = await api.attachFolder(sessionId, path, persist);
+    listEpoch += 1;
+    set({
+      sessions: get().sessions.map((s) => (s.id === sessionId ? updated : s)),
+      // Attaching refreshes MRU order and may add a persistent grant; the
+      // backend owns both, so re-read rather than guessing timestamps.
+      grants: await api.listGrants(),
+    });
+  },
+
+  detachFolder: async (sessionId, path) => {
+    const updated = await api.detachFolder(sessionId, path);
+    listEpoch += 1;
+    set({
+      sessions: get().sessions.map((s) => (s.id === sessionId ? updated : s)),
+    });
+  },
+
+  revokeGrant: async (path) => set({ grants: await api.revokeGrant(path) }),
+
+  saveModel: async (config) =>
+    set({ settings: await api.saveModelConfig(config) }),
 
   deleteModel: async (configId) =>
     set({ settings: await api.deleteModelConfig(configId) }),
@@ -223,5 +260,8 @@ export function resetSessionListScheduler() {
 /** The model new tasks will use, if one is configured. */
 export function activeModel(settings: AppSettings | null): ModelConfig | null {
   if (!settings?.active_model_id) return null;
-  return settings.model_configs.find((m) => m.id === settings.active_model_id) ?? null;
+  return (
+    settings.model_configs.find((m) => m.id === settings.active_model_id) ??
+    null
+  );
 }

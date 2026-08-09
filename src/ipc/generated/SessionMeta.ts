@@ -16,4 +16,10 @@ auto_titled: boolean, status: SessionStatus, permission_mode: PermissionMode,
 /**
  * Display label of the model config used (not a secret).
  */
-model_label: string, created_at: number, updated_at: number, };
+model_label: string, 
+/**
+ * Canonical paths of the folders attached to this task — the sandbox
+ * scope. Only explicit user action (the grant dialog or the quick-pick)
+ * adds to it; sessions from before folder grants load as empty.
+ */
+session_grants: Array<string>, created_at: number, updated_at: number, };

@@ -10,6 +10,7 @@ import type {
   AppSettings,
   Bootstrap,
   DiscoveredEndpoint,
+  GrantRecord,
   ModelConfig,
   Profile,
   SessionEntry,
@@ -106,6 +107,24 @@ export const deleteProfile = (profileId: string) =>
 
 export const setActiveProfile = (profileId: string) =>
   invoke<void>("set_active_profile", { profileId });
+
+// -- folder grants
+
+export const listGrants = () => invoke<GrantRecord[]>("list_grants");
+
+/** Removes the persistent grant only; sessions that attached it keep access. */
+export const revokeGrant = (path: string) =>
+  invoke<GrantRecord[]>("revoke_grant", { path });
+
+/** `persist` is the dialog's "Always allow". Returns the updated meta. */
+export const attachFolder = (
+  sessionId: string,
+  path: string,
+  persist: boolean,
+) => invoke<SessionMeta>("attach_folder", { sessionId, path, persist });
+
+export const detachFolder = (sessionId: string, path: string) =>
+  invoke<SessionMeta>("detach_folder", { sessionId, path });
 
 // -- settings and models
 

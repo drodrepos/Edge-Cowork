@@ -1,5 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { Cloud, Monitor, Plus, RefreshCw, Trash2, X } from "lucide-react";
+import {
+  Cloud,
+  Folder,
+  Monitor,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+} from "lucide-react";
 import { pushEscapeLayer } from "@/lib/escapeStack";
 import { useEditorDirty } from "@/lib/editGuard";
 import * as api from "@/ipc/commands";
@@ -10,6 +18,7 @@ import type {
   Profile,
 } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
+import { folderName } from "@/components/task/FolderChip";
 import {
   Button,
   ConfirmDialog,
@@ -19,7 +28,7 @@ import {
 } from "@/components/ui/primitives";
 import "./SettingsPanel.css";
 
-export type Pane = "models" | "profiles" | "appearance";
+export type Pane = "models" | "folders" | "profiles" | "appearance";
 
 /**
  * Claim Escape while an editor is open, so it closes just that editor and
@@ -83,6 +92,7 @@ export function SettingsPanel({
           {(
             [
               ["models", "Models"],
+              ["folders", "Folder Access"],
               ["profiles", "Profiles"],
               ["appearance", "Appearance"],
             ] as [Pane, string][]
@@ -103,6 +113,7 @@ export function SettingsPanel({
 
         <div className="ec-settings__pane">
           {pane === "models" ? <ModelsPane /> : null}
+          {pane === "folders" ? <FoldersPane /> : null}
           {pane === "profiles" ? <ProfilesPane /> : null}
           {pane === "appearance" ? <AppearancePane /> : null}
         </div>
@@ -160,10 +171,15 @@ function ModelsPane() {
     <>
       <h2 className="ec-settings__h2">On this Mac</h2>
       <p className="ec-settings__lede">
-        Edge Cowork looks for model servers running on your computer. Start
-        one, then scan to pick up the models it offers.
+        Edge Cowork looks for model servers running on your computer. Start one,
+        then scan to pick up the models it offers.
       </p>
-      <Button variant="outline" icon={RefreshCw} onClick={scan} disabled={scanning}>
+      <Button
+        variant="outline"
+        icon={RefreshCw}
+        onClick={scan}
+        disabled={scanning}
+      >
         {scanning ? "Scanning…" : "Scan for local models"}
       </Button>
 
@@ -176,7 +192,9 @@ function ModelsPane() {
 
       {found?.map((endpoint) => (
         <div key={endpoint.base_url} className="ec-settings__found">
-          <span className="ec-settings__foundurl mono">{endpoint.base_url}</span>
+          <span className="ec-settings__foundurl mono">
+            {endpoint.base_url}
+          </span>
           {endpoint.model_ids.map((id) => (
             <button
               key={id}
@@ -306,7 +324,10 @@ function ModelEditor({
   const contextValid =
     Number.isInteger(draft.context_window) && draft.context_window >= 1024;
   const valid =
-    draft.label.trim() && draft.base_url.trim() && draft.model.trim() && contextValid;
+    draft.label.trim() &&
+    draft.base_url.trim() &&
+    draft.model.trim() &&
+    contextValid;
 
   // A typed API key or any changed field is unsaved work; pane switches
   // consult this so they can confirm before unmounting it.
@@ -343,7 +364,10 @@ function ModelEditor({
         />
       </Field>
 
-      <Field label="Model" hint="The model name the provider expects on the wire.">
+      <Field
+        label="Model"
+        hint="The model name the provider expects on the wire."
+      >
         <input
           className="ec-input mono"
           value={draft.model}
@@ -442,6 +466,85 @@ function ModelEditor({
 
 // --------------------------------------------------------------- profiles
 
+// ---------------------------------------------------------- folder access
+
+/**
+ * View and revoke standing grants — deliberately nothing else. Granting
+ * happens where the folder is used, in the task's own chip and dialog;
+ * a Settings pane that could mint blanket access would undo the promise
+ * that every grant was made in context.
+ */
+function FoldersPane() {
+  const grants = useAppStore((s) => s.grants);
+  const revokeGrant = useAppStore((s) => s.revokeGrant);
+  const [error, setError] = useState<string | null>(null);
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">Folder Access</h2>
+      <p className="ec-settings__lede">
+        Folders you marked “Always allow” — any task can attach them without
+        asking you again. Revoking one only removes that shortcut: tasks it was
+        already attached to keep the access you gave them.
+      </p>
+
+      {grants.length === 0 ? (
+        <p className="ec-settings__lede">
+          Nothing here yet. When you attach a folder to a task, choosing “Always
+          allow” adds it to this list.
+        </p>
+      ) : (
+        <ul className="ec-settings__models">
+          {grants.map((grant) => (
+            <li key={grant.path} className="ec-model">
+              <span className="ec-model__icon">
+                <Folder size={15} strokeWidth={1.75} />
+              </span>
+              <span className="ec-model__text" title={grant.path}>
+                <span className="ec-model__label">
+                  {folderName(grant.path)}
+                </span>
+                <span className="ec-model__sub">
+                  {grant.path} · last used {formatWhen(grant.last_used_at)}
+                </span>
+              </span>
+              <Button
+                onClick={async () => {
+                  setError(null);
+                  try {
+                    await revokeGrant(grant.path);
+                  } catch (e) {
+                    setError(String(e));
+                  }
+                }}
+              >
+                Revoke
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {error ? <p className="ec-settings__error">{error}</p> : null}
+    </>
+  );
+}
+
+/** "3:42 PM" today, "Aug 9" this year, "Aug 9, 2025" beyond. */
+function formatWhen(ms: number): string {
+  const then = new Date(ms);
+  const now = new Date();
+  if (then.toDateString() === now.toDateString()) {
+    return then.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+  return then.toLocaleDateString([], {
+    month: "short",
+    day: "numeric",
+    year: then.getFullYear() === now.getFullYear() ? undefined : "numeric",
+  });
+}
+
+// --------------------------------------------------------------- profiles
+
 function ProfilesPane() {
   const profiles = useAppStore((s) => s.profiles);
   const activeProfileId = useAppStore((s) => s.activeProfileId);
@@ -461,7 +564,8 @@ function ProfilesPane() {
   useEditorDirty(
     draft !== null &&
       (original
-        ? draft.name !== original.name || draft.instructions !== original.instructions
+        ? draft.name !== original.name ||
+          draft.instructions !== original.instructions
         : draft.name.trim() !== "" || draft.instructions.trim() !== ""),
   );
 
@@ -469,8 +573,8 @@ function ProfilesPane() {
     <>
       <h2 className="ec-settings__h2">Profiles</h2>
       <p className="ec-settings__lede">
-        Each profile carries its own instructions — what you want the
-        assistant to know, and how you want it to respond.
+        Each profile carries its own instructions — what you want the assistant
+        to know, and how you want it to respond.
       </p>
 
       <ul className="ec-settings__models">

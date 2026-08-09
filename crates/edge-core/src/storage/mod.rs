@@ -5,6 +5,7 @@
 //! truth; everything else (in-memory runtime state, the SQLite sidebar
 //! index) is derived and rebuildable from it.
 
+pub mod grants;
 pub mod index;
 pub mod paths;
 pub mod profiles;

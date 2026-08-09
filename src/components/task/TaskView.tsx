@@ -6,6 +6,7 @@ import { activeModel, useAppStore } from "@/stores/appStore";
 import { mergeLiveActions, useTaskStore } from "@/stores/taskStore";
 import { EmptyState, IconButton } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
+import { FolderChip } from "./FolderChip";
 import "./TaskView.css";
 
 export function TaskView({
@@ -54,7 +55,10 @@ export function TaskView({
   const parked = Boolean(pendingApproval || pendingQuestions);
   // A resumed run re-announces a call the transcript already lists; show one
   // row for it, not two in disagreeing states.
-  const { items: shownItems, live: freshLive } = mergeLiveActions(items, liveActions);
+  const { items: shownItems, live: freshLive } = mergeLiveActions(
+    items,
+    liveActions,
+  );
 
   // Opening a task restores its own draft and starts at the bottom.
   useEffect(() => {
@@ -74,7 +78,13 @@ export function TaskView({
   useEffect(() => {
     const el = scrollRef.current;
     if (el && followRef.current) el.scrollTop = el.scrollHeight;
-  }, [items.length, streaming, liveActions.length, pendingApproval, pendingQuestions]);
+  }, [
+    items.length,
+    streaming,
+    liveActions.length,
+    pendingApproval,
+    pendingQuestions,
+  ]);
 
   // Grow the composer with its content. `field-sizing: content` does this
   // in CSS on newer WebKit; this measurement covers the macOS 14 engines
@@ -130,7 +140,8 @@ export function TaskView({
         onScroll={() => {
           const el = scrollRef.current;
           if (!el) return;
-          followRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+          followRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 48;
         }}
       >
         <div
@@ -151,7 +162,9 @@ export function TaskView({
           {shownItems.map((item) =>
             item.kind === "user" ? (
               <div key={item.key} className="ec-msg-group ec-msg-group--user">
-                <div className="ec-msg ec-msg--user selectable">{item.text}</div>
+                <div className="ec-msg ec-msg--user selectable">
+                  {item.text}
+                </div>
                 <div className="ec-msg__tools">
                   <CopyButton text={item.text} label="Copy your message" />
                 </div>
@@ -251,14 +264,19 @@ export function TaskView({
             onKeyDown={(e) => {
               // `isComposing` matters for IME input: Enter there confirms a
               // candidate rather than meaning "send".
-              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+              if (
+                e.key === "Enter" &&
+                !e.shiftKey &&
+                !e.nativeEvent.isComposing
+              ) {
                 e.preventDefault();
                 void submit();
               }
             }}
           />
           <div className="ec-composer__footer">
-            <button className="ec-composer__model" onClick={onOpenSettings}>
+            <FolderChip sessionId={sessionId} />
+            <button className="ec-composer__chip" onClick={onOpenSettings}>
               {model?.kind === "cloud" ? (
                 <Cloud size={14} strokeWidth={1.75} />
               ) : (
@@ -351,7 +369,12 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 function ActionList({
   actions,
 }: {
-  actions: { callId: string; summary: string; status?: string; note?: string }[];
+  actions: {
+    callId: string;
+    summary: string;
+    status?: string;
+    note?: string;
+  }[];
 }) {
   return (
     <ul className="ec-actions">
@@ -382,7 +405,9 @@ function ActionList({
             </span>
             <span className="ec-actions__label">{action.summary}</span>
             {failed ? (
-              <span className="ec-actions__note">{action.note ?? "failed"}</span>
+              <span className="ec-actions__note">
+                {action.note ?? "failed"}
+              </span>
             ) : null}
             {denied ? (
               <span className="ec-actions__note ec-actions__note--denied">

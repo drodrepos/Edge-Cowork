@@ -331,7 +331,7 @@
   flex: 1;
 }
 
-.ec-composer__model {
+.ec-composer__chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -342,8 +342,15 @@
   color: var(--text-secondary);
   font-size: 12px;
 }
-.ec-composer__model:hover {
+.ec-composer__chip:hover {
   color: var(--text-primary);
+}
+/* Folder names come from the user's disk and can be arbitrarily long. */
+.ec-composer__chip-label {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ec-composer__send {

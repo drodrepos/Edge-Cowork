@@ -100,6 +100,11 @@ pub struct SessionMeta {
     pub permission_mode: PermissionMode,
     /// Display label of the model config used (not a secret).
     pub model_label: String,
+    /// Canonical paths of the folders attached to this task — the sandbox
+    /// scope. Only explicit user action (the grant dialog or the quick-pick)
+    /// adds to it; sessions from before folder grants load as empty.
+    #[serde(default)]
+    pub session_grants: Vec<String>,
     #[ts(type = "number")]
     pub created_at: u64,
     #[ts(type = "number")]
@@ -257,6 +262,7 @@ impl SessionStore {
             status: SessionStatus::Idle,
             permission_mode,
             model_label: model_label.to_string(),
+            session_grants: Vec::new(),
             created_at: now_ms(),
             updated_at: now_ms(),
         };
@@ -480,6 +486,10 @@ impl SessionStore {
             status: SessionStatus::Idle,
             permission_mode: parent_meta.permission_mode,
             model_label: parent_meta.model_label.clone(),
+            // The copied transcript was produced with the parent's folder
+            // access; a branch that couldn't see those folders would replay
+            // work it can no longer continue.
+            session_grants: parent_meta.session_grants.clone(),
             created_at: now_ms(),
             updated_at: now_ms(),
         };
