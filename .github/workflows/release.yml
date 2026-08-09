@@ -41,19 +41,47 @@ jobs:
 
       - run: npm ci
 
+      # Cheap consistency guards, run before the ~30-minute build spends
+      # anything: the tag must match the app version, and the updater
+      # endpoint compiled into every shipped binary must point at the
+      # repository this release publishes to.
+      - name: Check tag and updater endpoint match this release
+        run: |
+          VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match tauri.conf.json version $VERSION."
+            exit 1
+          fi
+          ENDPOINT=$(node -p "require('./src-tauri/tauri.release.conf.json').plugins.updater.endpoints[0]")
+          case "$ENDPOINT" in
+            "https://github.com/$GITHUB_REPOSITORY/"*) ;;
+            *)
+              echo "::error::Updater endpoint ($ENDPOINT) does not point at $GITHUB_REPOSITORY."
+              echo "Installed apps would poll a different repository than this release publishes to."
+              exit 1
+              ;;
+          esac
+
       # The updater key is ours (no Apple involvement) and exists from day
       # one, so unlike the Apple secrets below it is required: without it the
       # .app.tar.gz updater artifact cannot be signed and shipping would
-      # silently strand every installed copy off the update path.
-      - name: Require updater signing key
+      # silently strand every installed copy off the update path. A real test
+      # signature rather than an is-set check, so a malformed key or a
+      # mismatched passphrase fails here in seconds, not deep inside the
+      # build with an opaque error.
+      - name: Preflight the updater signing key
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
             echo "::error::TAURI_SIGNING_PRIVATE_KEY secret is not set."
             echo "Generate/export with: npm run tauri -- signer generate"
             exit 1
           fi
+          echo preflight > /tmp/sign-preflight.txt
+          npm run tauri -- signer sign /tmp/sign-preflight.txt > /dev/null
+          rm -f /tmp/sign-preflight.txt /tmp/sign-preflight.txt.sig
 
       # Signing identity. Absent secrets produce an unsigned build rather
       # than a failed one, so the workflow stays runnable before enrollment
@@ -93,11 +121,12 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         # The release overlay adds what dev builds must not carry: updater
         # artifact generation (which demands the signing key) and the updater
-        # plugin's pubkey + endpoint.
-        run: >
-          npm run tauri build --
-          --target universal-apple-darwin
-          --config src-tauri/tauri.release.conf.json
+        # plugin's pubkey + endpoint. The rm guards against rust-cache
+        # restoring a previous run's bundle artifacts — the stage step's
+        # globs must match exactly the files this build produced.
+        run: |
+          rm -rf target/universal-apple-darwin/release/bundle
+          npm run tauri build -- --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
 
       # Fails loudly if a signed build did not actually end up signed and
       # stapled — the whole point of running this early.
@@ -123,24 +152,23 @@ jobs:
         id: assets
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match tauri.conf.json version $VERSION."
-            exit 1
-          fi
+          BASE="EdgeCowork_${VERSION}_universal"
           BUNDLE=target/universal-apple-darwin/release/bundle
           mkdir -p dist-release
-          cp "$BUNDLE"/dmg/*.dmg "dist-release/EdgeCowork_${VERSION}_universal.dmg"
-          cp "$BUNDLE"/macos/*.app.tar.gz "dist-release/EdgeCowork_${VERSION}_universal.app.tar.gz"
-          cp "$BUNDLE"/macos/*.app.tar.gz.sig "dist-release/EdgeCowork_${VERSION}_universal.app.tar.gz.sig"
+          cp "$BUNDLE"/dmg/*.dmg "dist-release/$BASE.dmg"
+          cp "$BUNDLE"/macos/*.app.tar.gz "dist-release/$BASE.app.tar.gz"
+          cp "$BUNDLE"/macos/*.app.tar.gz.sig "dist-release/$BASE.app.tar.gz.sig"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
 
       - name: Compose latest.json
         run: |
           VERSION="${{ steps.assets.outputs.version }}"
+          BASE="${{ steps.assets.outputs.base }}"
           node scripts/make-latest-json.mjs \
             "$VERSION" \
-            "dist-release/EdgeCowork_${VERSION}_universal.app.tar.gz.sig" \
-            "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/EdgeCowork_${VERSION}_universal.app.tar.gz" \
+            "dist-release/$BASE.app.tar.gz.sig" \
+            "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/$BASE.app.tar.gz" \
             > dist-release/latest.json
           cat dist-release/latest.json
 

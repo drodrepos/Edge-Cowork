@@ -35,7 +35,9 @@ const manifest = {
   version,
   notes: notes ?? "See the release notes on GitHub.",
   pub_date: new Date().toISOString(),
-  minimum_safe_version: process.env.MINIMUM_SAFE_VERSION ?? "1.0.0",
+  // `||`, not `??`: an unset GitHub Actions variable arrives as "", and an
+  // empty minimum_safe_version would break the client-side version gate.
+  minimum_safe_version: process.env.MINIMUM_SAFE_VERSION || "1.0.0",
   platforms: {
     "darwin-aarch64": entry,
     "darwin-x86_64": entry,

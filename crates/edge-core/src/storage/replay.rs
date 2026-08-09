@@ -363,6 +363,18 @@ mod tests {
         }
     }
 
+    /// Every decision field except the message, which only one scenario
+    /// carries and spells out in full.
+    fn decision(request_id: &str, outcome: ApprovalOutcome, remember: bool) -> SessionEntry {
+        SessionEntry::ApprovalDecision {
+            request_id: request_id.into(),
+            ts: 0,
+            decision: outcome,
+            message: None,
+            remember,
+        }
+    }
+
     #[test]
     fn completed_history_produces_clean_wire_messages() {
         let entries = vec![
@@ -406,13 +418,7 @@ mod tests {
             user("u1", "write it"),
             assistant_calls("a1", vec![call("c1", "write_file")]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: false,
-            },
+            decision("r1", ApprovalOutcome::Approved, false),
         ];
         let state = replay(&entries);
         match state.pending {
@@ -434,13 +440,7 @@ mod tests {
             user("u1", "write it"),
             assistant_calls("a1", vec![call("c1", "write_file")]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: false,
-            },
+            decision("r1", ApprovalOutcome::Approved, false),
             tool_ok("c1", "write_file"),
             // Second turn, same call id as the first.
             user("u2", "again"),
@@ -517,13 +517,7 @@ mod tests {
             user("u1", "write it"),
             assistant_calls("a1", vec![approved.clone()]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: true,
-            },
+            decision("r1", ApprovalOutcome::Approved, true),
             tool_ok("c1", "write_file"),
             user("u2", "and again"),
             assistant_calls("a2", vec![later_same_id]),
@@ -711,13 +705,7 @@ mod tests {
             user("u1", "write it"),
             assistant_calls("a1", vec![call("c1", "write_file")]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: false,
-            },
+            decision("r1", ApprovalOutcome::Approved, false),
             tool_ok("c1", "write_file"),
         ];
         let state = replay(&entries);
@@ -790,13 +778,7 @@ mod tests {
             user("u1", "organize"),
             assistant_calls("a1", vec![call("c1", "list_dir")]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: false,
-            },
+            decision("r1", ApprovalOutcome::Approved, false),
             tool_ok("c1", "list_dir"),
             assistant_calls(
                 "a2",
@@ -872,13 +854,7 @@ mod tests {
 
         // Once the result lands it takes its place after the tool message.
         let mut resolved = entries.clone();
-        resolved.push(SessionEntry::ApprovalDecision {
-            request_id: "r1".into(),
-            ts: 0,
-            decision: ApprovalOutcome::Approved,
-            message: None,
-            remember: false,
-        });
+        resolved.push(decision("r1", ApprovalOutcome::Approved, false));
         resolved.push(tool_ok("c1", "write_file"));
         let state = replay(&resolved);
         let roles: Vec<Role> = state.messages.iter().map(|m| m.role).collect();
@@ -910,13 +886,7 @@ mod tests {
                 content: "queued while parked".into(),
                 queued: true,
             },
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: false,
-            },
+            decision("r1", ApprovalOutcome::Approved, false),
             tool_ok("c1", "write_file"),
             tool_ok("c2", "read_file"),
             assistant_text("a2", "done"),
@@ -944,23 +914,11 @@ mod tests {
             user("u1", "write two files"),
             assistant_calls("a1", vec![call("c1", "write_file")]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: true,
-            },
+            decision("r1", ApprovalOutcome::Approved, true),
             tool_ok("c1", "write_file"),
             assistant_calls("a2", vec![call("c2", "write_file")]),
             request("r2", "c2"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r2".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Approved,
-                message: None,
-                remember: false,
-            },
+            decision("r2", ApprovalOutcome::Approved, false),
             tool_ok("c2", "write_file"),
         ];
         let state = replay(&entries);
@@ -972,13 +930,7 @@ mod tests {
             user("u1", "x"),
             assistant_calls("a1", vec![call("c1", "write_file")]),
             request("r1", "c1"),
-            SessionEntry::ApprovalDecision {
-                request_id: "r1".into(),
-                ts: 0,
-                decision: ApprovalOutcome::Denied,
-                message: None,
-                remember: true,
-            },
+            decision("r1", ApprovalOutcome::Denied, true),
         ];
         assert!(replay(&denied).remembered_calls.is_empty());
     }

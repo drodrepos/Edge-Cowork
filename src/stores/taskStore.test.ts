@@ -46,6 +46,23 @@ const assistantWithCall = (id: string, callId: string): SessionEntry => ({
   interrupted: false,
 });
 
+const approvalRequest = (id: string, callId: string, summary: string): SessionEntry => ({
+  t: "approval_request",
+  ts: 0,
+  id,
+  call_id: callId,
+  tool: "write_file",
+  summary,
+  risk: "write",
+});
+
+const toolResult = (
+  callId: string,
+  name: string,
+  status: "ok" | "error" | "denied" = "ok",
+  result: unknown = {},
+): SessionEntry => ({ t: "tool", ts: 0, call_id: callId, name, status, result });
+
 beforeEach(() => {
   vi.clearAllMocks();
   useTaskStore.getState().clear();
@@ -58,16 +75,8 @@ describe("toItems", () => {
     const entries: SessionEntry[] = [
       { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       assistantWithCall("a1", "c1"),
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write report.md",
-        risk: "write",
-      },
-      { t: "tool", ts: 0, call_id: "c1", name: "write_file", status: "ok", result: {} },
+      approvalRequest("r1", "c1", "Write report.md"),
+      toolResult("c1", "write_file"),
     ];
 
     const items = toItems(entries);
@@ -93,23 +102,9 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      {
-        t: "tool",
-        ts: 0,
-        call_id: "c1",
-        name: "write_file",
-        status: "error",
-        result: { error: { type: "outside_working_folders" } },
-      },
-      { t: "tool", ts: 0, call_id: "c2", name: "read_file", status: "ok", result: {} },
-      {
-        t: "tool",
-        ts: 0,
-        call_id: "c3",
-        name: "delete_path",
-        status: "denied",
-        result: {},
-      },
+      toolResult("c1", "write_file", "error", { error: { type: "outside_working_folders" } }),
+      toolResult("c2", "read_file"),
+      toolResult("c3", "delete_path", "denied"),
     ]);
 
     const actions = items[0].actions ?? [];
@@ -124,27 +119,11 @@ describe("toItems", () => {
     const items = toItems([
       { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       assistantWithCall("a1", "c1"),
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write first.md",
-        risk: "write",
-      },
-      { t: "tool", ts: 0, call_id: "c1", name: "write_file", status: "error", result: {} },
+      approvalRequest("r1", "c1", "Write first.md"),
+      toolResult("c1", "write_file", "error"),
       { t: "user", id: "u2", ts: 3, content: "again", queued: false },
       assistantWithCall("a2", "c1"),
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r2",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write second.md",
-        risk: "write",
-      },
+      approvalRequest("r2", "c1", "Write second.md"),
     ]);
 
     const turns = items.filter((i) => i.kind === "assistant");
@@ -174,15 +153,8 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
-      {
-        t: "tool",
-        ts: 0,
-        call_id: "c1",
-        name: "write_file",
-        status: "error",
-        result: { error: { type: "io_error" } },
-      },
+      toolResult("c1", "read_file"),
+      toolResult("c1", "write_file", "error", { error: { type: "io_error" } }),
     ]);
 
     const actions = items[0].actions ?? [];
@@ -206,16 +178,8 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write report.md",
-        risk: "write",
-      },
+      toolResult("c1", "read_file"),
+      approvalRequest("r1", "c1", "Write report.md"),
     ]);
 
     const actions = items[0].actions ?? [];
@@ -237,22 +201,8 @@ describe("toItems", () => {
         model: "m",
         interrupted: false,
       },
-      {
-        t: "tool",
-        ts: 0,
-        call_id: "c1",
-        name: "write_file",
-        status: "error",
-        result: { error: { type: "invalid_arguments" } },
-      },
-      {
-        t: "tool",
-        ts: 0,
-        call_id: "c2",
-        name: "write_file",
-        status: "error",
-        result: { error: { type: "something_new" } },
-      },
+      toolResult("c1", "write_file", "error", { error: { type: "invalid_arguments" } }),
+      toolResult("c2", "write_file", "error", { error: { type: "something_new" } }),
     ]);
 
     const actions = items[0].actions ?? [];
@@ -385,15 +335,7 @@ describe("open", () => {
     (api.getTranscript as Mock).mockResolvedValue([
       { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       assistantWithCall("a1", "c1"),
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write report.md",
-        risk: "write",
-      },
+      approvalRequest("r1", "c1", "Write report.md"),
     ]);
 
     await useTaskStore.getState().open("A");
@@ -408,26 +350,10 @@ describe("open", () => {
     // rather than treating the first call's result as an answer.
     (api.getTranscript as Mock).mockResolvedValue([
       assistantWithCall("a1", "c1"),
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write first.md",
-        risk: "write",
-      },
-      { t: "tool", ts: 0, call_id: "c1", name: "write_file", status: "ok", result: {} },
+      approvalRequest("r1", "c1", "Write first.md"),
+      toolResult("c1", "write_file"),
       assistantWithCall("a2", "c1"),
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r2",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write second.md",
-        risk: "write",
-      },
+      approvalRequest("r2", "c1", "Write second.md"),
     ]);
 
     await useTaskStore.getState().open("A");
@@ -509,7 +435,7 @@ describe("open", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
+      toolResult("c1", "read_file"),
     ]);
 
     await useTaskStore.getState().open("A");
@@ -534,16 +460,8 @@ describe("open", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", ts: 0, call_id: "c1", name: "read_file", status: "ok", result: {} },
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "write_file",
-        summary: "Write report.md",
-        risk: "write",
-      },
+      toolResult("c1", "read_file"),
+      approvalRequest("r1", "c1", "Write report.md"),
     ]);
 
     await useTaskStore.getState().open("A");
@@ -632,7 +550,7 @@ describe("open", () => {
         model: "m",
         interrupted: false,
       },
-      { t: "tool", ts: 0, call_id: "q1", name: "ask_user", status: "ok", result: {} },
+      toolResult("q1", "ask_user"),
     ]);
 
     await useTaskStore.getState().open("A");
