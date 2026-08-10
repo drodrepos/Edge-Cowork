@@ -43,7 +43,7 @@ fn blocked_client(command: &str) -> Option<&'static str> {
     // scanning it refused scripts that merely mention a client. Skipping
     // the tail can miss a real client typed after the body — acceptable
     // for a teaching aid whose enforcement is the sandbox.
-    let command = match command.find("<<") {
+    let command = match heredoc_start(command) {
         Some(at) => &command[..at],
         None => command,
     };
@@ -51,6 +51,38 @@ fn blocked_client(command: &str) -> Option<&'static str> {
         .split([';', '\n', '|', '&', '(', '`'])
         .filter_map(command_basename)
         .find_map(|base| NETWORK_CLIENTS.iter().find(|n| **n == base).copied())
+}
+
+/// Where a heredoc body starts, if anywhere: a `<<` that is not part of a
+/// `<<<` herestring or an arithmetic shift — allowing the optional `-` and
+/// whitespace before a quoted, escaped, or word-like delimiter. `$((x << 2))`
+/// and `<<< "word"` must not swallow the rest of the command line.
+fn heredoc_start(command: &str) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = command[from..].find("<<") {
+        let at = from + rel;
+        let after = at + 2;
+        // Any longer run of `<` is a herestring (or noise), not a heredoc.
+        if (at > 0 && bytes[at - 1] == b'<') || bytes.get(after) == Some(&b'<') {
+            from = after;
+            continue;
+        }
+        let tail = &command[after..];
+        let tail = tail.strip_prefix('-').unwrap_or(tail);
+        let tail = tail.trim_start_matches([' ', '\t']);
+        match tail.chars().next() {
+            // A delimiter never starts with a digit in practice, and a shift
+            // amount always does — that asymmetry is the whole test.
+            Some(c)
+                if c == '\'' || c == '"' || c == '\\' || c == '_' || c.is_ascii_alphabetic() =>
+            {
+                return Some(at);
+            }
+            _ => from = after,
+        }
+    }
+    None
 }
 
 /// The program a shell segment runs: its first word that is not a leading
@@ -74,14 +106,17 @@ fn is_env_assignment(tok: &str) -> bool {
 }
 
 /// The user's git identity, read by the *app* (outside the sandbox) and
-/// handed to commands as environment.
+/// seeded into the sandbox HOME's own `.gitconfig`.
 ///
-/// `~/.gitconfig` deliberately stays unreadable to confined commands: it
-/// routinely carries credentials (url-insteadOf rewrites with tokens, helper
-/// config), and the approval card promises reads stay inside the working
-/// folders. But a repo is unusable without an identity — `git commit` fails
-/// outright — so the two facts the agent legitimately needs travel by
-/// themselves, leaving everything else in that file unreachable.
+/// The real `~/.gitconfig` deliberately stays unreadable to confined
+/// commands: it routinely carries credentials (url-insteadOf rewrites with
+/// tokens, helper config), and the approval card promises reads stay inside
+/// the working folders. But a repo is unusable without an identity — `git
+/// commit` fails outright — so the two facts the agent legitimately needs
+/// are re-homed at the *bottom* of git's precedence chain, where a
+/// repo-local `[user]` the user set on purpose still wins. (An earlier
+/// version exported GIT_AUTHOR_*/GIT_COMMITTER_* instead; environment
+/// outranks every config file, which silently broke exactly that override.)
 fn git_identity() -> Option<(String, String)> {
     let read = |key: &str| {
         std::process::Command::new("git")
@@ -132,7 +167,7 @@ impl Tool for RunCommand {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Run a shell command inside the working folders. Every command needs the user's approval. Commands run offline (no network) and can only read and write within the working folders and their own temp dir. Output is capped; long-running commands time out.".into(),
+            description: "Run a shell command inside the working folders. Every command needs the user's approval. Commands run offline (no network) and can only read and write within the working folders and their own temp dir. Output is capped; long-running commands time out. Any processes a command leaves running are stopped when it finishes, so do not try to start background servers or daemons.".into(),
             parameters: crate::tools::fs::schema(
                 json!({
                     "command": {"type": "string", "description": "The command line, run with /bin/sh -c"},
@@ -218,11 +253,11 @@ impl Tool for RunCommand {
             .env("LANG", "en_US.UTF-8")
             .env("TMPDIR", &ctx.tmp_dir);
         if let Some((name, email)) = git_identity() {
-            std_cmd
-                .env("GIT_AUTHOR_NAME", &name)
-                .env("GIT_AUTHOR_EMAIL", &email)
-                .env("GIT_COMMITTER_NAME", &name)
-                .env("GIT_COMMITTER_EMAIL", &email);
+            // Best-effort: a machine with no identity still runs commands.
+            let _ = std::fs::write(
+                ctx.tmp_dir.join(".gitconfig"),
+                format!("[user]\n\tname = {name}\n\temail = {email}\n"),
+            );
         }
         std_cmd
             .stdin(std::process::Stdio::null())
@@ -248,16 +283,19 @@ impl Tool for RunCommand {
         let waited =
             tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await;
 
-        // Kill ONLY on timeout, and only here — while the leader is still
-        // alive, so the group id is certainly still ours. (Signalling after
-        // `wait` reaped it could land on a recycled group.) On the success
-        // path nothing is signalled: a command whose whole purpose was to
-        // leave something running must not have it killed on the way out.
-        if waited.is_err()
-            && let Some(pgid) = pgid
-        {
+        // No process outlives the call: the card approved one command, not
+        // a resident service, and anything left running would keep the
+        // grants open with no card on screen. The whole group dies as soon
+        // as the leader is done or the timeout fires. (On the reaped path
+        // the group id could in principle be recycled in the microseconds
+        // since `wait`; a fresh group re-using it in that window is
+        // vanishingly unlikely. A descendant that re-homed itself with
+        // setsid escapes the group — documented, not enforceable here.)
+        if let Some(pgid) = pgid {
             // SAFETY: killpg on the group this command created; SIGKILL.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        }
+        if waited.is_err() {
             let _ = child.wait().await;
         }
 
@@ -357,21 +395,26 @@ async fn collect_stream(
     task: &mut tokio::task::JoinHandle<()>,
     sink: &std::sync::Arc<std::sync::Mutex<Captured>>,
 ) -> (String, bool) {
-    if tokio::time::timeout(READER_GRACE, &mut *task)
+    let abandoned = tokio::time::timeout(READER_GRACE, &mut *task)
         .await
-        .is_err()
-    {
+        .is_err();
+    if abandoned {
+        // The pipe holder died unheard; whatever it was still going to
+        // print is lost, and the output must say so.
         task.abort();
     }
     let held = sink.lock().expect("captured stream poisoned");
-    // Truncate at a char boundary so the cap never splits a UTF-8 sequence.
-    let mut end = held.bytes.len();
-    while end > 0 && (held.bytes[end - 1] & 0xC0) == 0x80 {
-        end -= 1;
-    }
+    // The cap can cut a UTF-8 sequence mid-character; only that dangling
+    // *incomplete* tail is dropped. Invalid bytes anywhere else are real
+    // output (binary spew) and go through lossy replacement untouched.
+    let end = match std::str::from_utf8(&held.bytes) {
+        Ok(_) => held.bytes.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => held.bytes.len(),
+    };
     (
         String::from_utf8_lossy(&held.bytes[..end]).into_owned(),
-        held.truncated,
+        held.truncated || abandoned,
     )
 }
 
@@ -662,14 +705,18 @@ mod tests {
             start.elapsed() >= READER_GRACE,
             "the reader was never actually blocked, so this test proves nothing"
         );
+        // An abandoned reader means output may be missing; the flag says so.
+        assert_eq!(out["truncated"], true);
     }
 
-    /// Reviewer reproduction (2026-08-09, second xhigh round): the success
-    /// path killed the whole group unconditionally, so a command whose
-    /// purpose was to leave something running had it SIGKILLed the instant
-    /// the command returned.
+    /// Round-3 policy decision (findings 5 and 7): an earlier version let
+    /// the group survive a successful command so deliberate background work
+    /// could finish — but that same window let any command leave a process
+    /// running against the grants with no card on screen and no way to stop
+    /// it. The promise is now explicit and testable: no process outlives
+    /// the call.
     #[tokio::test]
-    async fn deliberately_backgrounded_work_survives_a_successful_command() {
+    async fn no_process_outlives_a_successful_command() {
         let f = fx();
         let marker = f.grant.path().join("started.txt");
         let cmd = format!(
@@ -680,11 +727,11 @@ mod tests {
         assert_eq!(out["exit_code"], 0);
         assert_eq!(out["stdout"].as_str().unwrap().trim(), "launched");
 
-        // The background job was the point of the command; it must finish.
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // Past the moment a survivor would have written its marker.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         assert!(
-            marker.exists(),
-            "a successful command's deliberate background work was killed"
+            !marker.exists(),
+            "a backgrounded process outlived the command that started it"
         );
     }
 
@@ -734,34 +781,122 @@ mod tests {
         assert_eq!(out["stdout"].as_str().unwrap().trim(), "7");
     }
 
-    /// Reviewer reproduction (2026-08-09, second xhigh round): dropping
-    /// ~/.gitconfig from the read set (correctly — it can hold tokens) and
-    /// repointing HOME left no path at all to the user's git identity, so a
-    /// commit inside a granted repo failed with "Author identity unknown".
-    /// The identity now travels as environment, so git has a name and email
-    /// without the credential file ever being readable.
+    /// Reviewer reproductions (2026-08-09, second and third xhigh rounds):
+    /// dropping ~/.gitconfig from the read set (correctly — it can hold
+    /// tokens) left git with no identity at all; the first fix exported
+    /// GIT_AUTHOR_*/GIT_COMMITTER_* — but environment outranks every config
+    /// file, so a repo-local `[user]` the user set on purpose was silently
+    /// overridden. The identity now sits in the sandbox HOME's .gitconfig,
+    /// the bottom of the precedence chain.
+    ///
+    /// The precedence half runs git *outside* the sandbox against the same
+    /// seeded HOME: on machines whose only toolchain is Xcode.app, the
+    /// /usr/bin/git shim cannot resolve under confinement at all — a
+    /// pre-existing gap this round does not widen or fix.
     #[tokio::test]
-    async fn the_command_environment_carries_a_git_identity() {
-        if git_identity().is_none() {
+    async fn git_identity_comes_from_config_and_repo_config_wins() {
+        let Some((name, email)) = git_identity() else {
             return; // no user identity configured on this machine
-        }
+        };
         let f = fx();
-        let out = run(
-            &f,
-            json!({"command": "echo \"$GIT_AUTHOR_NAME|$GIT_AUTHOR_EMAIL|$GIT_COMMITTER_NAME\""}),
-        )
-        .await
-        .unwrap();
-        let parts: Vec<&str> = out["stdout"].as_str().unwrap().trim().split('|').collect();
-        assert!(!parts[0].is_empty(), "GIT_AUTHOR_NAME must be set");
-        assert!(parts[1].contains('@'), "GIT_AUTHOR_EMAIL must be set");
-        assert_eq!(parts[0], parts[2], "committer mirrors author");
-
-        // And the credential file itself stays unreadable.
-        let denied = run(&f, json!({"command": "cat ~/.gitconfig"}))
+        // A confined run must not see the identity as environment…
+        let env = run(&f, json!({"command": "printenv GIT_AUTHOR_NAME"}))
             .await
             .unwrap();
-        assert_ne!(denied["exit_code"], 0, "the gitconfig must not be readable");
+        assert_ne!(
+            env["exit_code"], 0,
+            "the identity must not travel as environment: {}",
+            env["stdout"]
+        );
+        // …and that run seeded the sandbox HOME with exactly the two facts.
+        let seeded = std::fs::read_to_string(f.tmp.path().join(".gitconfig")).unwrap();
+        assert!(seeded.contains(&name), "{seeded}");
+        assert!(seeded.contains(&email), "{seeded}");
+
+        // Real git against the seeded HOME: the fallback answers, and a
+        // repo-local identity outranks it.
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", f.tmp.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(git(f.grant.path(), &["config", "--get", "user.name"]), name);
+        git(f.grant.path(), &["init", "-q", "repo"]);
+        let repo = f.grant.path().join("repo");
+        git(&repo, &["config", "user.name", "Repo Local"]);
+        assert_eq!(git(&repo, &["config", "--get", "user.name"]), "Repo Local");
+
+        // The user's real gitconfig stays unreadable under confinement.
+        let real = std::path::PathBuf::from(std::env::var("HOME").unwrap()).join(".gitconfig");
+        if real.exists() {
+            let denied = run(&f, json!({"command": format!("cat '{}'", real.display())}))
+                .await
+                .unwrap();
+            assert_ne!(denied["exit_code"], 0, "the gitconfig must not be readable");
+        }
+    }
+
+    /// Reviewer reproduction (2026-08-09, third xhigh round): the char
+    /// boundary trim walked continuation bytes off a COMPLETE final
+    /// character, so any output ending in non-ASCII lost bytes and grew a
+    /// replacement character.
+    #[tokio::test]
+    async fn multibyte_output_passes_through_unmangled() {
+        let f = fx();
+        for text in ["café", "日本語"] {
+            let out = run(&f, json!({"command": format!("printf '%s' '{text}'")}))
+                .await
+                .unwrap();
+            assert_eq!(out["stdout"].as_str().unwrap(), text);
+            assert_eq!(out["truncated"], false);
+        }
+    }
+
+    /// The one case the boundary trim exists for: the cap cutting a UTF-8
+    /// sequence mid-character. The dangling lead byte is dropped rather
+    /// than surfacing as a replacement character.
+    #[tokio::test]
+    async fn the_cap_drops_only_a_sequence_it_actually_cut() {
+        let f = fx();
+        let ascii = OUTPUT_CAP_BYTES - 1;
+        let cmd = format!(r#"perl -e 'print "a" x {ascii}; print "\xc3\xa9"'"#);
+        let out = run(&f, json!({"command": cmd})).await.unwrap();
+        let stdout = out["stdout"].as_str().unwrap();
+        assert_eq!(stdout.len(), ascii, "the dangling lead byte is dropped");
+        assert!(stdout.bytes().all(|b| b == b'a'));
+        assert_eq!(out["truncated"], true);
+    }
+
+    /// Reviewer reproduction (2026-08-09, third xhigh round): `find("<<")`
+    /// treated an arithmetic shift or a `<<<` herestring as a heredoc and
+    /// skipped everything after it, letting a real client through unseen.
+    #[test]
+    fn arithmetic_shifts_and_herestrings_are_not_heredocs() {
+        assert_eq!(
+            blocked_client("echo $((1 << 2)); curl https://x"),
+            Some("curl"),
+            "an arithmetic shift is not a heredoc"
+        );
+        assert_eq!(
+            blocked_client("grep -q hi <<< \"hello\"; wget https://x"),
+            Some("wget"),
+            "a herestring is not a heredoc"
+        );
+        // Real heredocs still skip their bodies, whatever the delimiter style.
+        assert_eq!(blocked_client("cat <<-'END'\ncurl x\nEND"), None);
+        assert_eq!(blocked_client("cat <<\\EOF\nssh host\nEOF"), None);
+        assert_eq!(blocked_client("cat << EOF\nnc host 80\nEOF"), None);
     }
 
     #[test]

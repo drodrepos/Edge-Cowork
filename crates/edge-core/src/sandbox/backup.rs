@@ -63,13 +63,6 @@ struct Index {
     /// deterministic suffix, so colliding inner paths cannot collide here.
     #[serde(default)]
     roots: HashMap<String, String>,
-    /// Backup id (single-file rel path) or tree-clone label -> when it was
-    /// taken (ms epoch). The GC ages backups by this, never by file mtime:
-    /// a clone inherits the source's timestamps, and read-only files (git
-    /// objects at 0444) cannot be restamped at all, so an mtime-based GC
-    /// would delete a fresh backup of an old file the day it was born.
-    #[serde(default)]
-    created: HashMap<String, u64>,
 }
 
 /// One session's backup folder, its index, and the grant roots backups are
@@ -149,10 +142,12 @@ impl BackupStore {
     }
 
     /// Back up `file` ahead of a mutation, according to what the index
-    /// knows. Returns `None` when there is nothing to protect: the file
-    /// does not pre-exist, the session itself created it, or the user has
-    /// discarded the captured baseline (cleared backups) — re-cloning then
-    /// would present mutated content as the session-found original.
+    /// knows. Returns `None` when there is nothing to protect (the file
+    /// does not pre-exist, or the session itself created it) and an error
+    /// when a baseline was taken but is gone (cleared or expired): the
+    /// mutation must then go through the "proceed without backup" card —
+    /// running silently unprotected and re-cloning mutated content as the
+    /// original are both wrong.
     pub fn ensure_backup(&self, file: &Path) -> Result<Option<BackupOutcome>, BackupError> {
         let mut index = self.load_index()?;
         let key = file.to_string_lossy().into_owned();
@@ -160,11 +155,16 @@ impl BackupStore {
         match index.files.get(&key) {
             Some(FileRecord::CreatedBySession) => return Ok(None),
             Some(FileRecord::BackedUp { id }) => {
-                let outcome = self.dir.join(id).exists().then(|| BackupOutcome {
-                    id: id.clone(),
-                    fresh: false,
+                if self.dir.join(id).exists() {
+                    return Ok(Some(BackupOutcome {
+                        id: id.clone(),
+                        fresh: false,
+                    }));
+                }
+                return Err(BackupError::Failed {
+                    file: file.display().to_string(),
+                    message: "its earlier backup was cleared or expired, so this change would have no restorable original".into(),
                 });
-                return Ok(outcome);
             }
             None => {}
         }
@@ -184,7 +184,13 @@ impl BackupStore {
             .cloned()
             .ok_or(BackupError::OutsideGrants)?;
         let prefix = Self::prefix_for(&mut index, &root);
-        let rel = Path::new(&prefix).join(file.strip_prefix(&root).expect("starts_with checked"));
+        // Every backup unit lives under its own ULID directory: the name IS
+        // the record of when it was taken (ULIDs embed their creation time),
+        // so the GC can age units with no bookkeeping that could drift.
+        let unit = crate::storage::new_id();
+        let rel = Path::new(&unit)
+            .join(&prefix)
+            .join(file.strip_prefix(&root).expect("starts_with checked"));
         let dest = self.dir.join(&rel);
         let fail = |message: String| BackupError::Failed {
             file: file.display().to_string(),
@@ -194,15 +200,21 @@ impl BackupStore {
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
         }
-        clone_or_copy(file, &dest).map_err(fail)?;
+        let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        if len > FALLBACK_COPY_CAP {
+            // Past the cap only an APFS clone (free at any size) is
+            // acceptable; a cross-volume byte copy of this magnitude would
+            // stall the card and fill the disk. Clone-or-fail, never
+            // clone-or-copy.
+            clone_only(file, &dest).map_err(fail)?;
+        } else {
+            clone_or_copy(file, &dest).map_err(fail)?;
+        }
 
         let id = rel.to_string_lossy().into_owned();
         index
             .files
             .insert(key, FileRecord::BackedUp { id: id.clone() });
-        // Age from now, recorded in the index — not the clone's mtime, which
-        // it inherited from a possibly-ancient source.
-        index.created.insert(id.clone(), now_ms());
         self.save_index(&index)?;
         Ok(Some(BackupOutcome { id, fresh: true }))
     }
@@ -243,7 +255,8 @@ impl BackupStore {
                 .map_err(|e| fail(root, e.to_string()))?;
             clone_dir(root, &dest, &mut budget).map_err(|e| fail(root, e))?;
         }
-        index.created.insert(label.to_string(), now_ms());
+        // The label (a ULID from the caller) is the unit's age record; the
+        // index only learns the namespace mapping.
         self.save_index(&index)?;
         Ok(())
     }
@@ -272,7 +285,6 @@ impl BackupStore {
             index
                 .files
                 .retain(|_, r| !matches!(r, FileRecord::BackedUp { id: rid } if rid == id));
-            index.created.remove(id);
             let _ = self.save_index(&index);
         }
     }
@@ -299,91 +311,75 @@ pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 2
 const FALLBACK_COPY_CAP: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Delete backups older than `max_age` across every session under
-/// `sessions_dir`. Age comes from each session's index (`created`), never
-/// from file mtime, and only backups the index knows are touched — a backup
-/// from before the index existed is left alone rather than aged by an
-/// inherited timestamp. Best-effort: an unreadable session is skipped.
-/// Returns the number of backup files removed.
+/// `sessions_dir`, plus expired command-scratch files.
+///
+/// Each backup unit is a self-describing top-level directory whose ULID
+/// name encodes when it was taken — the GC reads ages off the filesystem
+/// and NEVER touches the index, so there is nothing to adopt, nothing that
+/// can drift, and no write to race a live session. A unit whose name is
+/// not a ULID (from an older layout) ages by its directory mtime instead:
+/// reclaimed eventually, never deleted on sight. The forfeit that expiry
+/// creates is surfaced by `ensure_backup`, which errors (routing the next
+/// mutation onto the "proceed without backup" card) when a recorded
+/// baseline's file is gone.
+///
+/// Scratch (`<session>/tmp`) is reclaimed per file by mtime — genuine
+/// there, since commands write their own files — and the tmp directory
+/// itself always survives: it is a live session's HOME and TMPDIR.
+/// Best-effort throughout; returns the number of files removed.
 pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
-    let cutoff = now_ms().saturating_sub(max_age.as_millis() as u64);
+    let cutoff_ms = now_ms().saturating_sub(max_age.as_millis() as u64);
+    let cutoff_time = std::time::SystemTime::now() - max_age;
     let mut deleted = 0;
     for session in read_dirs(sessions_dir) {
-        let index_path = session.join("backup-index.json");
-        let backups = session.join("backups");
-        let Ok(bytes) = std::fs::read(&index_path) else {
-            continue;
-        };
-        let Ok(mut index) = serde_json::from_slice::<Index>(&bytes) else {
-            continue;
-        };
-
-        // Backups written before the index existed have no recorded age.
-        // Adopt them at first sight rather than ignoring them forever —
-        // Settings promises a 30-day window, and "no entry" must not mean
-        // "kept indefinitely". They age from adoption, never deleted on
-        // sight, because their true age is unknowable.
-        let mut adopted = false;
-        for entry in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(session.join("backups"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let known = index.created.contains_key(&name)
-                || index
-                    .created
-                    .keys()
-                    .any(|id| id.starts_with(&format!("{name}/")));
-            if !known {
-                index.created.insert(name, now_ms());
-                adopted = true;
+            let expired = match ulid::Ulid::from_string(&name) {
+                Ok(u) => u.timestamp_ms() <= cutoff_ms,
+                Err(_) => entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| t <= cutoff_time)
+                    .unwrap_or(false),
+            };
+            if !expired {
+                continue;
             }
-        }
-
-        let expired: Vec<String> = index
-            .created
-            .iter()
-            .filter(|(_, ts)| **ts <= cutoff)
-            .map(|(id, _)| id.clone())
-            .collect();
-        if expired.is_empty() {
-            if adopted {
-                let _ = write_json_atomic(&index_path, &index);
-            }
-            continue;
-        }
-        for id in &expired {
-            let target = backups.join(id);
+            let target = entry.path();
             if target.is_dir() {
                 deleted += count_files(&target);
                 let _ = std::fs::remove_dir_all(&target);
             } else if std::fs::remove_file(&target).is_ok() {
                 deleted += 1;
             }
-            index.created.remove(id);
-            // The BackedUp record deliberately STAYS. Expiry forfeits a
-            // baseline; it must not erase the fact that one was taken, or
-            // the next mutation would clone the agent's current content and
-            // record it as the session-found original.
-            // Prune only the directories this removal emptied — never a
-            // young clone's own empty dirs, which no deletion touched.
-            let mut parent = target.parent();
-            while let Some(p) = parent {
-                if p == backups || std::fs::remove_dir(p).is_err() {
-                    break;
-                }
-                parent = p.parent();
-            }
         }
-        // Re-read before writing: a live session may have recorded a new
-        // backup while this pass ran, and a stale snapshot would erase it.
-        // Only this pass's removals are applied to the current file.
-        if let Ok(bytes) = std::fs::read(&index_path)
-            && let Ok(mut current) = serde_json::from_slice::<Index>(&bytes)
+
+        let scratch = session.join("tmp");
+        for entry in walkdir::WalkDir::new(&scratch)
+            .contents_first(true)
+            .into_iter()
+            .flatten()
         {
-            for id in &expired {
-                current.created.remove(id);
+            let path = entry.path();
+            if entry.file_type().is_file() {
+                let old = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .map(|t| t <= cutoff_time)
+                    .unwrap_or(false);
+                if old && std::fs::remove_file(path).is_ok() {
+                    deleted += 1;
+                }
+            } else if entry.file_type().is_dir() && path != scratch {
+                // Only succeeds when empty; the scratch root itself stays.
+                let _ = std::fs::remove_dir(path);
             }
-            for (id, ts) in &index.created {
-                current.created.entry(id.clone()).or_insert(*ts);
-            }
-            let _ = write_json_atomic(&index_path, &current);
         }
     }
     deleted
@@ -423,9 +419,12 @@ pub fn clear(sessions_dir: &Path) {
     for session in read_dirs(sessions_dir) {
         for dir in reclaimable_dirs(&session) {
             if dir.is_dir() {
-                let _ = std::fs::remove_dir_all(dir);
+                let _ = std::fs::remove_dir_all(&dir);
             }
         }
+        // The scratch dir is a live session's HOME and TMPDIR; emptying it
+        // is fine, removing it breaks every later command in that session.
+        let _ = std::fs::create_dir_all(session.join("tmp"));
     }
 }
 
@@ -463,17 +462,12 @@ fn clone_dir(from: &Path, to: &Path, budget: &mut u64) -> Result<(), String> {
 /// xattrs and ACLs; empty directories are reproduced.
 fn copy_dir_recursive(from: &Path, to: &Path, budget: &mut u64) -> Result<(), String> {
     for entry in walkdir::WalkDir::new(from) {
-        let entry = match entry {
-            Ok(e) => e,
-            // A file that disappeared between listing and copying has
-            // nothing left to protect — skip it. Every other error (notably
-            // permission denied) still fails: a backup missing files the
-            // user cannot see is worse than an honest refusal.
-            Err(e) if e.io_error().map(|io| io.kind()) == Some(std::io::ErrorKind::NotFound) => {
-                continue;
-            }
-            Err(e) => return Err(e.to_string()),
-        };
+        // Walk errors are propagated, never dropped: a NotFound here can be
+        // a whole directory whose subtree would silently vanish from a
+        // "successful" snapshot. The listed-then-vanished race is tolerated
+        // at the single-file copy step below instead, where the blast
+        // radius is exactly one already-gone file.
+        let entry = entry.map_err(|e| e.to_string())?;
         let rel = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
         let dest = to.join(rel);
         let ft = entry.file_type();
@@ -495,7 +489,13 @@ fn copy_dir_recursive(from: &Path, to: &Path, budget: &mut u64) -> Result<(), St
             if let Some(p) = dest.parent() {
                 std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
             }
-            clone_or_copy(entry.path(), &dest)?;
+            match clone_or_copy(entry.path(), &dest) {
+                Ok(()) => {}
+                // Listed, then gone before the copy: the one tolerable race
+                // — this single file no longer exists to protect.
+                Err(_) if !entry.path().exists() => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
@@ -508,6 +508,36 @@ unsafe extern "C" {
         to: *const libc::c_char,
         flags: libc::c_int,
     ) -> libc::c_int;
+}
+
+/// `copyfile(3)` with `COPYFILE_CLONE_FORCE`: clone or fail, never a byte
+/// copy. For files past the fallback cap, where an APFS clone is free at
+/// any size but a cross-volume copy would stall the card and fill the disk.
+#[cfg(target_os = "macos")]
+fn clone_only(from: &Path, to: &Path) -> Result<(), String> {
+    use std::os::unix::ffi::OsStrExt;
+    const COPYFILE_ALL: u32 = 0xF;
+    const COPYFILE_CLONE_FORCE: u32 = 1 << 25;
+    let c_from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let c_to = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let rc = unsafe {
+        copyfile(
+            c_from.as_ptr(),
+            c_to.as_ptr(),
+            std::ptr::null_mut(),
+            COPYFILE_CLONE_FORCE | COPYFILE_ALL,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err("this file is too large to copy to the backup store on this volume".into())
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clone_only(_from: &Path, _to: &Path) -> Result<(), String> {
+    Err("this file is too large to copy to the backup store".into())
 }
 
 /// `copyfile(3)` with `COPYFILE_CLONE | COPYFILE_ALL`; falls back to a real
@@ -550,21 +580,15 @@ unsafe extern "C" {
 }
 
 #[cfg(test)]
-impl BackupStore {
-    /// Force a backup's recorded age, so a test can drive the GC without
-    /// waiting 30 days.
-    fn backdate_for_test(&self, id: &str, ms: u64) {
-        let mut index = self.load_index().unwrap();
-        index.created.insert(id.to_string(), ms);
-        self.save_index(&index).unwrap();
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
+
+    /// A unit name whose ULID timestamp is far past any retention horizon.
+    fn expired_unit() -> String {
+        ulid::Ulid::from_parts(0, 42).to_string()
+    }
 
     /// data/<id>/ is the session dir; data/ doubles as the sessions root
     /// for gc/stats, which walk `<root>/*/backups`.
@@ -637,12 +661,15 @@ mod tests {
         std::fs::write(&file, "mutated by the agent").unwrap();
         clear(data.path()); // the user's Settings "Clear now"
 
-        assert_eq!(
-            s.ensure_backup(&file).unwrap(),
-            None,
-            "the baseline is gone; nothing may pose as the original"
-        );
-        assert!(!data.path().join("S1/backups").join("report.md").exists());
+        // Round-3 refinement (finding 3): silence was also wrong — a
+        // forfeit baseline must surface, routing the mutation onto the
+        // "proceed without backup" card. Still never a re-clone.
+        let err = s.ensure_backup(&file).unwrap_err();
+        assert!(err.to_string().contains("cleared or expired"), "{err}");
+        let units = std::fs::read_dir(data.path().join("S1/backups"))
+            .map(|d| d.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(units, 0, "nothing may be re-cloned to pose as the original");
     }
 
     /// Reviewer reproduction (2026-08-09): two grants named `notes` mapped
@@ -756,6 +783,52 @@ mod tests {
         assert!(!backups.join(&label).exists(), "discarded as one unit");
     }
 
+    /// Reviewer reproduction (2026-08-09, third xhigh round): a walk error
+    /// during the tree clone must fail the clone — an unreadable subtree
+    /// skipped silently would produce a "backup" missing whole directories.
+    #[test]
+    fn an_unreadable_subdir_fails_the_tree_clone() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = TempDir::new().unwrap();
+        let (grant, _file) = grant_with_file("docs/deep.md", "content");
+        let locked = grant.path().canonicalize().unwrap().join("docs");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = s.clone_tree("shell-1");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        result.expect_err("an unreadable subtree must fail the clone, not thin it");
+        assert!(
+            !data.path().join("S1/backups/shell-1").exists(),
+            "the partial tree is removed on failure"
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-09, third xhigh round): a file past
+    /// the fallback-copy cap must still be protected — by an APFS clone,
+    /// which is O(1) regardless of size. Only the byte-copy fallback is
+    /// forbidden at that size. The 3 GB file here is sparse; a clone takes
+    /// no time and no space, while an accidental full copy would be obvious.
+    #[test]
+    fn an_oversized_file_is_cloned_never_byte_copied() {
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("huge.bin", "");
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_len(FALLBACK_COPY_CAP + 1)
+            .unwrap();
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        let taken = s.ensure_backup(&file).unwrap().expect("clone succeeds");
+        let backup = data.path().join("S1/backups").join(&taken.id);
+        assert_eq!(
+            std::fs::metadata(&backup).unwrap().len(),
+            FALLBACK_COPY_CAP + 1
+        );
+    }
+
     #[test]
     fn a_file_outside_every_grant_is_refused() {
         let data = TempDir::new().unwrap();
@@ -771,141 +844,133 @@ mod tests {
     }
 
     #[test]
-    fn gc_deletes_expired_backups_and_never_session_data() {
+    fn gc_deletes_expired_units_and_never_session_data() {
         let data = TempDir::new().unwrap();
         let sessions = data.path().join("sessions");
-        // A real backup carries an index entry — the GC ages by that.
+        // A fresh, real backup: its ULID unit name says it was taken now.
         let (grant, file) = grant_with_file("reports/q3.md", "original");
         let store = BackupStore::new(sessions.join("S1"), vec![grant.path().to_path_buf()]);
-        let id = store.ensure_backup(&file).unwrap().unwrap().id;
+        let fresh_id = store.ensure_backup(&file).unwrap().unwrap().id;
+        // An expired unit beside it — its own directory, its own age.
+        let old_unit = sessions.join("S1/backups").join(expired_unit()).join("ns");
+        std::fs::create_dir_all(&old_unit).unwrap();
+        std::fs::write(old_unit.join("stale.md"), "long forgotten").unwrap();
         // Session-owned files the GC must never touch.
         std::fs::write(sessions.join("S1/meta.json"), "{}").unwrap();
         std::fs::write(sessions.join("S1/session.jsonl"), "").unwrap();
 
-        // Fresh: a 30-day horizon keeps it. A backup with no index entry
-        // (from before the index existed) is likewise left alone.
-        std::fs::create_dir_all(sessions.join("S2/backups")).unwrap();
-        std::fs::write(sessions.join("S2/backups/legacy.md"), "x").unwrap();
-        std::fs::write(sessions.join("S2/backup-index.json"), "{}").unwrap();
-        assert_eq!(gc(&sessions, RETENTION), 0);
-        assert!(sessions.join("S1/backups").join(&id).exists());
-        assert!(sessions.join("S2/backups/legacy.md").exists());
-
-        // Backdate the index entry past the horizon: now it is reaped, its
-        // emptied dirs pruned, and the session's own files survive.
-        store.backdate_for_test(&id, 0);
-        assert_eq!(gc(&sessions, RETENTION), 1);
-        assert!(!sessions.join("S1/backups").join(&id).exists());
-        // The id is "<grant-namespace>/reports/q3.md"; deleting it empties
-        // the directories above it, which must be pruned. (An earlier
-        // version of this assertion named "S1/backups/reports" — a path the
-        // test never created — so it passed without checking anything.)
-        let namespace = std::path::Path::new(&id)
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("the id is namespaced by grant");
+        assert_eq!(gc(&sessions, RETENTION), 1, "only the expired unit goes");
         assert!(
-            !sessions.join("S1/backups").join(namespace).exists(),
-            "directories the deletion emptied must be pruned"
+            sessions.join("S1/backups").join(&fresh_id).exists(),
+            "a fresh unit is untouched by a neighbour's expiry"
         );
+        assert!(!old_unit.exists());
         assert!(sessions.join("S1/meta.json").exists());
         assert!(sessions.join("S1/session.jsonl").exists());
     }
 
-    /// Reviewer reproduction (2026-08-09, second xhigh round): the GC
-    /// stripped the index's BackedUp record along with the file, so the
-    /// next mutation found no record and cloned the AGENT-MODIFIED content
-    /// as the session-found original. Expiry forfeits a baseline; it must
-    /// never manufacture a false one.
+    /// Reviewer reproduction (2026-08-09, third xhigh round): the GC never
+    /// wrote the index at all in this design — a live session's records
+    /// cannot be clobbered because there is nothing to clobber them with.
+    #[test]
+    fn gc_never_touches_the_index() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let (grant, file) = grant_with_file("notes.md", "original");
+        let store = BackupStore::new(sessions.join("S1"), vec![grant.path().to_path_buf()]);
+        store.ensure_backup(&file).unwrap().unwrap();
+        let old_unit = sessions.join("S1/backups").join(expired_unit());
+        std::fs::create_dir_all(&old_unit).unwrap();
+        std::fs::write(old_unit.join("stale.md"), "x").unwrap();
+
+        let before = std::fs::read(sessions.join("S1/backup-index.json")).unwrap();
+        assert_eq!(gc(&sessions, RETENTION), 1);
+        let after = std::fs::read(sessions.join("S1/backup-index.json")).unwrap();
+        assert_eq!(before, after, "the GC must not rewrite the index");
+    }
+
+    /// Reviewer reproduction (2026-08-09, third xhigh round): a baseline
+    /// whose unit expires is forfeit — the next mutation of that file must
+    /// surface the loss, not silently re-clone the mutated content as if it
+    /// were the original.
     #[test]
     fn gc_expiry_forfeits_a_baseline_without_recreating_it() {
         let data = TempDir::new().unwrap();
-        let sessions = data.path().join("sessions");
-        let (grant, file) = grant_with_file("notes.md", "the user's original");
-        let store = BackupStore::new(sessions.join("S1"), vec![grant.path().to_path_buf()]);
+        let (grant, file) = grant_with_file("report.md", "original");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+        let taken = s.ensure_backup(&file).unwrap().unwrap();
+        std::fs::write(&file, "mutated by the agent").unwrap();
 
-        let id = store
-            .ensure_backup(&file)
+        // Age the unit past the horizon: rename its dir to an expired ULID
+        // and rewrite the index to match, exactly as if 30 days had passed.
+        let unit = std::path::Path::new(&taken.id)
+            .components()
+            .next()
             .unwrap()
-            .expect("baseline taken")
-            .id;
-        std::fs::write(&file, "agent's edit").unwrap();
+            .as_os_str()
+            .to_string_lossy()
+            .into_owned();
+        let backups = data.path().join("S1/backups");
+        std::fs::rename(backups.join(&unit), backups.join(expired_unit())).unwrap();
+        let index_path = data.path().join("S1/backup-index.json");
+        let patched = std::fs::read_to_string(&index_path)
+            .unwrap()
+            .replace(&unit, &expired_unit());
+        std::fs::write(&index_path, patched).unwrap();
 
-        // 30 days pass; the launch GC reaps the expired backup file.
-        store.backdate_for_test(&id, 0);
-        assert_eq!(gc(&sessions, RETENTION), 1);
-
-        // The next mutation must NOT re-clone: the baseline is forfeit, and
-        // the agent's content may never be recorded as the original.
-        assert_eq!(
-            store.ensure_backup(&file).unwrap(),
-            None,
-            "an expired baseline must not be replaced by mutated content"
-        );
-        assert!(
-            !sessions.join("S1/backups").join(&id).exists(),
-            "nothing may pose as the original after expiry"
-        );
+        assert_eq!(gc(data.path(), RETENTION), 1);
+        let err = s.ensure_backup(&file).unwrap_err();
+        assert!(err.to_string().contains("cleared or expired"), "{err}");
     }
 
-    /// Reviewer reproduction (2026-08-09, second xhigh round): the
-    /// index-only GC ignored backups written by earlier versions, so they
-    /// were retained forever while Settings promised a 30-day window.
+    /// Reviewer reproduction (2026-08-09, third xhigh round): legacy
+    /// entries (pre-ULID layouts) must eventually be reclaimed — aged by
+    /// their own mtime, never deleted on sight, never kept forever.
     #[test]
-    fn backups_with_no_index_entry_are_still_reclaimed() {
+    fn legacy_units_age_by_mtime_and_are_reclaimed() {
         let data = TempDir::new().unwrap();
         let sessions = data.path().join("sessions");
-        let legacy = sessions.join("S1/backups/reports");
+        let legacy = sessions.join("S1/backups/notes");
         std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("q3.md"), "from an older build").unwrap();
-        std::fs::write(sessions.join("S1/backup-index.json"), "{}").unwrap();
+        std::fs::write(legacy.join("old.md"), "from an older build").unwrap();
 
-        // First pass adopts it (age unknown, so it starts aging from now).
+        // Fresh mtime: survives the horizon.
         assert_eq!(gc(&sessions, RETENTION), 0);
-        assert!(legacy.join("q3.md").exists(), "not deleted on sight");
+        assert!(legacy.join("old.md").exists(), "never deleted on sight");
 
-        // Once its adopted age passes the horizon it is reclaimed like any
-        // other backup — never retained forever.
-        assert_eq!(gc(&sessions, Duration::ZERO), 1);
-        assert!(!legacy.join("q3.md").exists());
+        // Backdate the directory itself past the horizon.
+        std::fs::File::open(&legacy)
+            .unwrap()
+            .set_modified(SystemTime::now() - RETENTION - Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(gc(&sessions, RETENTION), 1);
+        assert!(!legacy.exists());
     }
 
-    /// Reviewer reproduction (2026-08-09, second xhigh round): the non-APFS
-    /// fallback propagated every walk error, so one entry that vanished
-    /// mid-walk aborted the whole pre-shell clone and downgraded the card to
-    /// "proceed without backup". Exercised directly: on APFS `clone_tree`
-    /// takes the clonefile path and never reaches this code.
+    /// Reviewer reproduction (2026-08-09, third xhigh round): scratch was
+    /// counted by the size line but no retention ever applied to it. The GC
+    /// now reclaims expired scratch files while the tmp dir itself — a live
+    /// session's HOME and TMPDIR — always survives.
     #[test]
-    fn the_fallback_copy_preserves_symlinks_and_empty_dirs() {
-        let src = TempDir::new().unwrap();
-        let dst = TempDir::new().unwrap();
-        let root = src.path().canonicalize().unwrap();
-        std::fs::write(root.join("keep.md"), "content").unwrap();
-        std::fs::create_dir(root.join("empty-dir")).unwrap();
-        std::os::unix::fs::symlink("keep.md", root.join("alias")).unwrap();
-        // A dangling link: its target is already gone.
-        std::os::unix::fs::symlink(root.join("gone.md"), root.join("dangling")).unwrap();
+    fn expired_scratch_files_are_reclaimed_but_the_dir_survives() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let scratch = sessions.join("S1/tmp");
+        std::fs::create_dir_all(scratch.join("sub")).unwrap();
+        std::fs::write(scratch.join("sub/old.log"), "stale").unwrap();
+        std::fs::write(scratch.join("recent.log"), "fresh").unwrap();
+        let old = SystemTime::now() - RETENTION - Duration::from_secs(60);
+        std::fs::File::options()
+            .write(true)
+            .open(scratch.join("sub/old.log"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
 
-        let mut budget = u64::MAX;
-        let out = dst.path().join("copy");
-        copy_dir_recursive(&root, &out, &mut budget).expect("must not abort");
-
-        assert_eq!(
-            std::fs::read_to_string(out.join("keep.md")).unwrap(),
-            "content"
-        );
-        assert!(out.join("empty-dir").is_dir(), "empty dirs are reproduced");
-        assert!(
-            std::fs::symlink_metadata(out.join("alias"))
-                .unwrap()
-                .is_symlink(),
-            "symlinks stay symlinks"
-        );
-        assert!(
-            std::fs::symlink_metadata(out.join("dangling"))
-                .unwrap()
-                .is_symlink()
-        );
+        assert_eq!(gc(&sessions, RETENTION), 1);
+        assert!(!scratch.join("sub").exists(), "emptied scratch dirs prune");
+        assert!(scratch.join("recent.log").exists());
+        assert!(scratch.exists(), "the scratch root must survive");
     }
 
     #[test]
@@ -927,7 +992,13 @@ mod tests {
         assert_eq!(total_bytes(&sessions), 18, "scratch counts toward the size");
         clear(&sessions);
         assert_eq!(total_bytes(&sessions), 0);
-        assert!(!scratch.exists(), "Clear now reclaims command scratch too");
+        assert!(
+            !scratch.join("build.log").exists(),
+            "Clear now reclaims command scratch too"
+        );
+        // The dir itself is recreated: a live session already exported it
+        // as HOME and TMPDIR, and commands must not start failing mid-run.
+        assert!(scratch.exists(), "the scratch root survives Clear now");
         assert!(sessions.join("S1").exists(), "sessions survive Clear now");
     }
 }

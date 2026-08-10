@@ -1577,24 +1577,19 @@ async fn approved_write_backs_up_the_original_first() {
         .data_root()
         .session_dir(&h.session_id)
         .join("backups");
-    let grant_name = h.grant.path().file_name().unwrap().to_owned();
+    // The approval entry names the backup; the id resolves to the clone.
+    let backup_id = h
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest { backup_id, .. } => backup_id.clone(),
+            _ => None,
+        })
+        .expect("the approval entry names the backup");
+    assert!(backup_id.ends_with("notes.md"), "got {backup_id}");
     assert_eq!(
-        std::fs::read_to_string(backups.join(&grant_name).join("notes.md")).unwrap(),
+        std::fs::read_to_string(backups.join(&backup_id)).unwrap(),
         "original"
-    );
-    // And the approval entry names the backup.
-    let backup_id = h.entries().iter().find_map(|e| match e {
-        SessionEntry::ApprovalRequest { backup_id, .. } => backup_id.clone(),
-        _ => None,
-    });
-    assert_eq!(
-        backup_id.as_deref(),
-        Some(
-            std::path::Path::new(&grant_name)
-                .join("notes.md")
-                .to_str()
-                .unwrap()
-        )
     );
     h.assert_no_rejections().await;
 }
