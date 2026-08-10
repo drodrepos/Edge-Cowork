@@ -442,6 +442,31 @@ describe("open", () => {
     expect(state.pendingApproval?.requestId).toBe("r2");
   });
 
+  it("restores the re-presented card, not the stale one it superseded", async () => {
+    // Fifth round: the engine re-presents a card when its protection
+    // degrades at approve time (a swept baseline, a failed re-take). The
+    // later request for the same still-open call carries the warning; a
+    // relaunch must restore THAT card, not the clean-looking original.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      assistantWithCall("a1", "c1"),
+      approvalRequest("r1", "c1", "Write report.md"),
+      {
+        ...approvalRequest("r2", "c1", "Write report.md"),
+        backup_error: "its earlier backup was cleared or expired",
+        backup_rearm: true,
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    const state = useTaskStore.getState();
+    expect(state.status).toBe("awaiting_approval");
+    expect(state.pendingApproval?.requestId).toBe("r2");
+    expect(state.pendingApproval?.backupError).toContain("cleared or expired");
+    expect(state.pendingApproval?.backupRearm).toBe(true);
+    expect(state.pendingApproval?.canRemember).toBe(false);
+  });
+
   it("restores a parked question card from the log", async () => {
     // The engine parks on ask_user and the frontend rebuilt only approvals,
     // so the session reopened looking idle with no way to answer.
@@ -715,6 +740,7 @@ describe("running a turn", () => {
       args: null,
       destructive: false,
       canRemember: true,
+      backupRearm: false,
     });
     expect(useTaskStore.getState().liveActions).toEqual([]);
     expect(useTaskStore.getState().pendingApproval).toBeNull();
@@ -794,6 +820,7 @@ describe("running a turn", () => {
         args: { path: "/g/report.md" },
         destructive: false,
         canRemember: true,
+        backupRearm: false,
       });
       return Promise.resolve("awaiting_approval");
     });

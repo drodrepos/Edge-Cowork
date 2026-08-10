@@ -24,6 +24,12 @@ pausedAfter?: number,
  */
 backupError?: string, 
 /**
+ * Beside `backup_error`: approving first re-takes a baseline of
+ * the file's current content. False when nothing will be re-taken
+ * (shell trees; a re-take that already failed).
+ */
+backupRearm: boolean, 
+/**
  * The boundary this call would lift (fail-closed confinement):
  * approving runs without it, explicitly.
  */

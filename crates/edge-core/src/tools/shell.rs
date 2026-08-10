@@ -43,10 +43,10 @@ fn blocked_client(command: &str) -> Option<&'static str> {
     // scanning it refused scripts that merely mention a client. Skipping
     // the tail can miss a real client typed after the body — acceptable
     // for a teaching aid whose enforcement is the sandbox.
-    // Arithmetic first: `<<` inside `$(( … ))` is a shift, whatever
-    // follows it, and nothing inside an arithmetic expansion can be a
-    // command — masking the span removes both false heredocs and false
-    // client matches in one move.
+    // Arithmetic first: `<<` inside `$(( … ))` or a bare `(( … ))` is a
+    // shift, whatever follows it, and nothing inside an arithmetic span
+    // can be a command — masking the span removes both false heredocs and
+    // false client matches in one move.
     let masked = mask_arithmetic(command);
     let scan = match heredoc_start(&masked) {
         Some(at) => &masked[..at],
@@ -57,18 +57,30 @@ fn blocked_client(command: &str) -> Option<&'static str> {
         .find_map(|base| NETWORK_CLIENTS.iter().find(|n| **n == base).copied())
 }
 
-/// Blank out `$(( … ))` spans with same-length whitespace (byte offsets
-/// stay aligned with the original). Unclosed spans are left as-is — the
-/// shell would reject the command anyway.
+/// Blank out arithmetic spans — `$(( … ))` expansions and bare `(( … ))`
+/// compound commands — with a same-length fill of a benign word character.
+/// The fill must not be whitespace: a space split `LOG=$((i))curl` into an
+/// assignment AND a phantom `curl` command (fifth round), where a real
+/// shell sees one assignment word. Byte offsets stay aligned with the
+/// original; unclosed spans are left as-is — the shell would reject the
+/// command anyway. Quote-blind by design (a quoted literal `((` masks like
+/// the real thing): a false negative from that only costs the teaching
+/// message, and Seatbelt still blocks the traffic — see the pinned test.
 fn mask_arithmetic(command: &str) -> String {
     let mut masked = command.to_string();
     let mut from = 0;
-    while let Some(rel) = masked[from..].find("$((") {
-        let start = from + rel;
-        match masked[start + 3..].find("))") {
+    while let Some(rel) = masked[from..].find("((") {
+        let open = from + rel;
+        // `$((…))` and bare `((…))` mask the same way; the `$` rides along.
+        let start = if open > 0 && masked.as_bytes()[open - 1] == b'$' {
+            open - 1
+        } else {
+            open
+        };
+        match masked[open + 2..].find("))") {
             Some(rel_end) => {
-                let end = start + 3 + rel_end + 2;
-                masked.replace_range(start..end, &" ".repeat(end - start));
+                let end = open + 2 + rel_end + 2;
+                masked.replace_range(start..end, &"x".repeat(end - start));
                 from = end;
             }
             None => break,
@@ -205,13 +217,43 @@ fn seed_git_identity(home: &std::path::Path, identity: Option<(String, String)>)
         ),
     );
     let config = home.join(".gitconfig");
-    let body = std::fs::read_to_string(&config).unwrap_or_default();
-    if !body.contains("path = identity.gitconfig") {
-        let _ = std::fs::write(
-            &config,
-            format!("[include]\n\tpath = identity.gitconfig\n{body}"),
-        );
+    // Bytes end-to-end: `git config` stores value bytes raw, so the body is
+    // not reliably UTF-8 — a defaulted string read here turned one stray
+    // byte into an empty body and clobbered every agent-written setting
+    // (fifth round).
+    let mut body = std::fs::read(&config).unwrap_or_default();
+    if is_legacy_seeder_file(&body) {
+        // Session HOMEs from before the include design hold a .gitconfig
+        // wholly owned by the old seeder: one raw, unescaped [user] block,
+        // rewritten every run. Left in place BELOW the include, git's
+        // last-value-wins keeps it in charge forever (and a name with a
+        // backslash keeps the whole file unparseable). The exact legacy
+        // shape is replaced; a body holding anything more is not ours to
+        // rewrite and is left alone.
+        body.clear();
     }
+    // The include must BE the file's head, not merely appear somewhere in
+    // it: a substring test was fooled by a comment or a longer path (fifth
+    // round). A duplicate include lower down is harmless — same content.
+    const INCLUDE_BLOCK: &[u8] = b"[include]\n\tpath = identity.gitconfig\n";
+    if !body.starts_with(INCLUDE_BLOCK) {
+        let _ = std::fs::write(&config, [INCLUDE_BLOCK, body.as_slice()].concat());
+    }
+}
+
+/// Exactly the old seeder's whole-file emission — `[user]` then one raw
+/// name line and one raw email line, nothing else. Anything else at the
+/// head (our include, agent-written sections) means the file is not the
+/// legacy layout and must not be touched.
+fn is_legacy_seeder_file(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    lines.next() == Some("[user]")
+        && lines.next().is_some_and(|l| l.starts_with("\tname = "))
+        && lines.next().is_some_and(|l| l.starts_with("\temail = "))
+        && lines.next().is_none()
 }
 
 impl RunCommand {
@@ -514,12 +556,14 @@ async fn collect_stream(
         task.abort();
     }
     let held = sink.lock().expect("captured stream poisoned");
-    // Only the cap manufactures an incomplete tail out of a complete
-    // character, so only a buffer that actually FILLED gets its dangling
-    // final sequence trimmed. Anywhere under the cap, odd trailing bytes
-    // are the command's real output — a Latin-1 tail, a child killed
-    // mid-write — and must surface (as U+FFFD), never silently vanish.
-    let end = if held.bytes.len() >= OUTPUT_CAP_BYTES {
+    // Only the cap's CUT manufactures an incomplete tail out of a complete
+    // character, so only a buffer the reader actually truncated gets its
+    // dangling final sequence trimmed. Everywhere else — under the cap, or
+    // exactly at it with a clean EOF (fifth round: the old len-based gate
+    // caught that case too) — odd trailing bytes are the command's real
+    // output: a Latin-1 tail, a child killed mid-write. They must surface
+    // (as U+FFFD), never silently vanish.
+    let end = if held.truncated {
         match std::str::from_utf8(&held.bytes) {
             Ok(_) => held.bytes.len(),
             Err(e) if e.error_len().is_none() => e.valid_up_to(),
@@ -1007,6 +1051,69 @@ mod tests {
         );
     }
 
+    /// Fifth round, findings 9+10: a space fill split one shell word into
+    /// several (`LOG=$((i))curl` is an assignment whose value ends in
+    /// "curl", not a curl run — but it was refused as one), and bare
+    /// `(( 1 << 20 ))` compound arithmetic read as a heredoc, truncating
+    /// the scan before a real client.
+    #[test]
+    fn masking_neither_splits_words_nor_misses_bare_arithmetic() {
+        assert_eq!(
+            blocked_client("LOG=$((i))curl -V"),
+            None,
+            "an assignment whose value ends in a client name is not that client"
+        );
+        assert_eq!(
+            blocked_client("(( n = 1 << 20 )); curl https://example.com/data -o data.json"),
+            Some("curl"),
+            "bare arithmetic must not swallow the rest of the scan"
+        );
+    }
+
+    /// Fifth round, finding 11 — accepted as a documented trade, per the
+    /// user's decision (2026-08-10): the masking and the heredoc scan are
+    /// quote-blind, so shell syntax quoted as *data* can hide real
+    /// commands from the scanner. The client still cannot reach the
+    /// network — Seatbelt, not this scanner, is the boundary — so the
+    /// cost is one opaque sandbox error on a contrived shape, and a
+    /// quote-state walker here has regressed in two consecutive reviews.
+    #[test]
+    fn quoted_shell_syntax_can_hide_the_scan_and_that_is_the_trade() {
+        assert_eq!(
+            blocked_client("echo 'use $((' ; ssh backup-host ; echo '))'"),
+            None,
+            "documented false negative: the sandbox still blocks ssh"
+        );
+        assert_eq!(
+            blocked_client("let \"x = 1 << 2\"; wget https://x"),
+            None,
+            "a quoted shift reads as a heredoc — same accepted trade"
+        );
+    }
+
+    /// Fifth round: at exactly OUTPUT_CAP_BYTES with a clean EOF nothing
+    /// was cut, yet the len-based gate ran the trim and silently dropped a
+    /// real trailing stray byte — with truncated: false. The trim keys on
+    /// the reader's own truncation flag: no cut, no trim.
+    #[tokio::test]
+    async fn an_exact_cap_output_keeps_its_real_tail() {
+        let f = fx();
+        let ascii = OUTPUT_CAP_BYTES - 1;
+        let out = run(
+            &f,
+            json!({"command": format!(r#"perl -e 'print "a" x {ascii}; print "\xe9"'"#)}),
+        )
+        .await
+        .unwrap();
+        let stdout = out["stdout"].as_str().unwrap();
+        assert_eq!(out["truncated"], false, "nothing exceeded the cap");
+        assert!(
+            stdout.ends_with('\u{FFFD}'),
+            "the real stray byte surfaces as U+FFFD, not silence"
+        );
+        assert_eq!(stdout.chars().count(), ascii + 1);
+    }
+
     /// Reviewer reproduction (2026-08-10, fourth xhigh round): the
     /// boundary trim dropped real trailing bytes from output that never
     /// hit the cap — a Latin-1 tail, or a child killed mid-write — while
@@ -1080,6 +1187,102 @@ mod tests {
         seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
         let (_, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
         assert_eq!(got, "Deliberate");
+    }
+
+    /// Reviewer reproduction (2026-08-10, fifth xhigh round): a defaulted
+    /// read_to_string turned a single non-UTF-8 byte in the sandbox
+    /// .gitconfig (git stores value bytes raw) into an empty body, and the
+    /// reseed clobbered every agent-written setting — the exact regression
+    /// the include design was built to prevent.
+    #[test]
+    fn a_non_utf8_gitconfig_is_not_clobbered_by_reseeding() {
+        let home = TempDir::new().unwrap();
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        let config = home.path().join(".gitconfig");
+        let mut body = std::fs::read(&config).unwrap();
+        body.extend_from_slice(b"[core]\n\teditor = caf\xe9\n[safe]\n\tdirectory = /somewhere\n");
+        std::fs::write(&config, &body).unwrap();
+
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            body,
+            "a reseed must not rewrite what it cannot read"
+        );
+    }
+
+    /// Fifth round: the include was re-added only when the raw body lacked
+    /// the SUBSTRING "path = identity.gitconfig" — a comment mentioning it,
+    /// or a longer path containing it, suppressed the real include, and
+    /// every confined commit failed with "Author identity unknown".
+    #[test]
+    fn an_include_mention_does_not_suppress_the_real_include() {
+        let home = TempDir::new().unwrap();
+        let config = home.path().join(".gitconfig");
+        std::fs::write(
+            &config,
+            "# path = identity.gitconfig (disabled)\n[safe]\n\tdirectory = /x\n",
+        )
+        .unwrap();
+
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        let (ok, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+        assert!(ok, "the identity include must be live, not just mentioned");
+        assert_eq!(got, "Ada");
+        let (_, safe) = git_in(
+            home.path(),
+            home.path(),
+            &["config", "--get", "safe.directory"],
+        );
+        assert_eq!(safe, "/x", "the existing body survives the prepend");
+    }
+
+    /// Fifth round: session HOMEs from before the include design hold a
+    /// .gitconfig wholly owned by the old seeder — one raw, unescaped
+    /// [user] block, rewritten every run. Prepending the include above it
+    /// let git's last-value-wins keep the stale (often unparseable) block
+    /// in charge forever. The exact legacy shape is replaced; a body
+    /// holding anything more is not ours to rewrite.
+    #[test]
+    fn a_pre_upgrade_seeder_file_is_replaced_not_outranked() {
+        let home = TempDir::new().unwrap();
+        let config = home.path().join(".gitconfig");
+        // The old seeder's exact emission for a backslashed name — a file
+        // git refuses wholesale ("bad config line").
+        std::fs::write(
+            &config,
+            "[user]\n\tname = Domain\\User\n\temail = du@example.com\n",
+        )
+        .unwrap();
+
+        seed_git_identity(
+            home.path(),
+            Some((r"Domain\User".into(), "du@example.com".into())),
+        );
+        let (ok, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+        assert!(ok, "the legacy block must not keep outranking the seed");
+        assert_eq!(got, r"Domain\User");
+
+        // A body with agent-written extras is left alone — the include
+        // still goes in above it, and its own values still win.
+        let home2 = TempDir::new().unwrap();
+        std::fs::write(
+            home2.path().join(".gitconfig"),
+            "[user]\n\tname = Ada\n\temail = ada@example.com\n[safe]\n\tdirectory = /kept\n",
+        )
+        .unwrap();
+        seed_git_identity(
+            home2.path(),
+            Some(("Seed".into(), "seed@example.com".into())),
+        );
+        let (_, safe) = git_in(
+            home2.path(),
+            home2.path(),
+            &["config", "--get", "safe.directory"],
+        );
+        assert_eq!(safe, "/kept");
+        let (_, name) = git_in(home2.path(), home2.path(), &["config", "--get", "user.name"]);
+        assert_eq!(name, "Ada", "agent-written extras keep their own values");
     }
 
     /// Reviewer reproduction (2026-08-10, fourth xhigh round): a seeded

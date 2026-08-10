@@ -29,6 +29,9 @@ pub struct PendingApproval {
     /// Carried from the logged request: the pre-mutation backup failed and
     /// approving means proceeding without one.
     pub backup_error: Option<String>,
+    /// Carried from the logged request: approving first re-takes a baseline
+    /// of the file's current content.
+    pub backup_rearm: bool,
     /// Carried from the logged request: approving lifts this boundary.
     pub escalation: Option<String>,
     /// Carried from the logged request: the clone this request took, and
@@ -86,6 +89,7 @@ struct Request {
     risk: RiskTier,
     paused_after: Option<u32>,
     backup_error: Option<String>,
+    backup_rearm: bool,
     escalation: Option<String>,
     backup_id: Option<String>,
     backup_fresh: bool,
@@ -216,6 +220,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 backup_id,
                 backup_fresh,
                 backup_error,
+                backup_rearm,
                 escalation,
             } => {
                 // Which announced call this card is about. Only some calls
@@ -223,15 +228,20 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 // earlier same-id call ran unattended — the card would then
                 // describe one action and approving it would execute another.
                 // The log records the gated tool's name; match on it, and
-                // skip calls already answered or claimed by another request.
-                // No id-only fallback: a name mismatch is an inconsistent
-                // log, and stranding is safe — the call stays unresolved and
-                // the runtime re-gates it with a fresh card — while binding
-                // it to a differently named call would execute an action the
-                // user never saw.
-                let free = |i: &usize| !resolved.contains(i) && !claimed.contains(i);
+                // skip calls already answered. A call an earlier request
+                // claimed but that has no result stays matchable: dispatch is
+                // serial, so a second request for the same still-open call
+                // can only be the runtime re-presenting its card (a swept
+                // baseline, a failed re-take), and the latest request wins
+                // the pending selection below. No id-only fallback: a name
+                // mismatch is an inconsistent log, and stranding is safe —
+                // the call stays unresolved and the runtime re-gates it with
+                // a fresh card — while binding it to a differently named
+                // call would execute an action the user never saw.
                 let index = (0..turn_calls.len()).find(|i| {
-                    turn_calls[*i].id == *call_id && turn_calls[*i].name == *tool && free(i)
+                    turn_calls[*i].id == *call_id
+                        && turn_calls[*i].name == *tool
+                        && !resolved.contains(i)
                 });
                 if let Some(i) = index {
                     claimed.insert(i);
@@ -243,6 +253,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     risk: *risk,
                     paused_after: *paused_after,
                     backup_error: backup_error.clone(),
+                    backup_rearm: *backup_rearm,
                     escalation: escalation.clone(),
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
@@ -296,6 +307,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 risk: r.risk,
                 paused_after: r.paused_after,
                 backup_error: r.backup_error.clone(),
+                backup_rearm: r.backup_rearm,
                 escalation: r.escalation.clone(),
                 backup_id: r.backup_id.clone(),
                 backup_fresh: r.backup_fresh,
@@ -432,6 +444,7 @@ mod tests {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
+            backup_rearm: false,
             escalation: None,
         }
     }
@@ -753,6 +766,46 @@ mod tests {
             vec!["write_file"],
             "the announced call must stay re-dispatchable"
         );
+    }
+
+    /// Fifth round: the runtime re-presents a card when its protection
+    /// degrades at approve time (a swept baseline, a failed re-take). The
+    /// later request for the same still-open call supersedes the earlier
+    /// one, and its warning copy is what a restart must restore — not the
+    /// stale, clean-looking original card.
+    #[test]
+    fn a_represented_request_supersedes_the_original_card() {
+        let entries = vec![
+            user("u1", "write it"),
+            assistant_calls("a1", vec![call("c1", "write_file")]),
+            request("r1", "c1"),
+            SessionEntry::ApprovalRequest {
+                id: "r2".into(),
+                ts: 0,
+                call_id: "c1".into(),
+                tool: "write_file".into(),
+                summary: "Run write_file".into(),
+                risk: RiskTier::Write,
+                paused_after: None,
+                backup_id: None,
+                backup_fresh: false,
+                backup_error: Some("its earlier backup was cleared or expired".into()),
+                backup_rearm: true,
+                escalation: None,
+            },
+        ];
+        match replay(&entries).pending {
+            Some(PendingInteraction::Approval(a)) => {
+                assert_eq!(a.request_id, "r2", "the re-presented card wins");
+                assert!(
+                    a.backup_error.is_some(),
+                    "its warning survives the restart"
+                );
+                assert!(a.backup_rearm);
+                assert!(a.decided.is_none());
+            }
+            other => panic!("expected the re-presented card, got {other:?}"),
+        }
     }
 
     /// Same class, question side: a parked ask_user whose id repeats an

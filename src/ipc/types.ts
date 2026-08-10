@@ -88,6 +88,10 @@ export interface PendingApproval {
   /** Set when the pre-mutation backup failed: approving this card is the
       explicit "proceed without backup" override. */
   backupError?: string;
+  /** Beside backupError: approving first re-takes a backup of the file's
+      current version. False when nothing will be re-taken (shell trees; a
+      re-take that already failed). */
+  backupRearm?: boolean;
   /** The boundary approving would lift (fail-closed confinement): this is
       the escalation card, visually distinct and never rememberable. */
   escalation?: string;

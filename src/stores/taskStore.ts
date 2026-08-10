@@ -170,6 +170,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             canRemember: event.canRemember,
             pausedAfter: event.pausedAfter,
             backupError: event.backupError,
+            backupRearm: event.backupRearm,
             escalation: event.escalation,
           },
         });
@@ -403,7 +404,6 @@ function pendingFromLog(entries: SessionEntry[]): {
   // sharing it (mirrors replay() in Rust). One result resolves one call;
   // one request claims one call, matched on the tool name the log recorded.
   const resolved = new Set<number>();
-  const claimed = new Set<number>();
   const requests: {
     entry: Extract<SessionEntry, { t: "approval_request" }>;
     index: number;
@@ -416,15 +416,16 @@ function pendingFromLog(entries: SessionEntry[]): {
       );
       if (hit >= 0) resolved.add(hit);
     } else if (entry.t === "approval_request") {
+      // A call an earlier request claimed but that has no result stays
+      // matchable: dispatch is serial, so a second request for the same
+      // still-open call can only be the runtime re-presenting its card
+      // (a swept baseline, a failed re-take), and the latest request wins
+      // the pending selection below (mirrors replay() in Rust).
       const hit = calls.findIndex(
         (c, j) =>
-          c.id === entry.call_id &&
-          c.name === entry.tool &&
-          !resolved.has(j) &&
-          !claimed.has(j),
+          c.id === entry.call_id && c.name === entry.tool && !resolved.has(j),
       );
       if (hit >= 0) {
-        claimed.add(hit);
         requests.push({ entry, index: hit });
       }
     }
@@ -452,6 +453,7 @@ function pendingFromLog(entries: SessionEntry[]): {
           entry.backup_error == null,
         pausedAfter: entry.paused_after,
         backupError: entry.backup_error,
+        backupRearm: entry.backup_rearm,
         escalation: entry.escalation,
       },
       pendingQuestions: null,

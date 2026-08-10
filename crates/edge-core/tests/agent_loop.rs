@@ -661,6 +661,7 @@ async fn crash_window_read_reruns_silently() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -761,6 +762,7 @@ async fn crash_window_write_reasks_the_user() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -855,6 +857,7 @@ async fn crash_window_denied_completes_the_record() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -1298,6 +1301,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
+            backup_rearm: false,
             escalation: None,
         },
     );
@@ -1329,6 +1333,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
+            backup_rearm: false,
             escalation: None,
         },
     );
@@ -1449,6 +1454,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
+            backup_rearm: false,
             escalation: None,
         },
     );
@@ -1512,6 +1518,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -1692,12 +1699,15 @@ async fn override_approval_rearms_the_baseline_instead_of_looping() {
     h.assert_no_rejections().await;
 }
 
-/// Reviewer reproduction (2026-08-10, fourth xhigh round, PLAUSIBLE): a
-/// card can sit parked while its baseline crosses the 30-day horizon or a
-/// Clear now sweeps it — approval would then execute with less protection
-/// than the card promised. The approval re-verifies and re-arms first.
+/// Reviewer reproductions (2026-08-10, fifth xhigh round, findings 1+3)
+/// plus the user's rule: an approval executes only with the protection its
+/// card displayed. A baseline swept while the card sat parked (Clear now,
+/// the 30-day GC) re-presents the card with the forfeit warning — never a
+/// silent re-arm — and approving THAT card re-arms from the current
+/// content, then executes. (Rewrites the fourth round's expectation of a
+/// silent re-arm: the user adopted "degradation re-presents the card".)
 #[tokio::test]
-async fn a_baseline_lost_while_parked_is_rearmed_on_approval() {
+async fn a_baseline_lost_while_parked_forfeits_and_rearms_on_the_second_card() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         let path = g.join("notes.md").to_string_lossy().into_owned();
         vec![
@@ -1714,9 +1724,37 @@ async fn a_baseline_lost_while_parked_is_rearmed_on_approval() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
+    h.drain_events();
     // While the card is parked, the baseline vanishes (Clear now / expiry).
     std::fs::remove_dir_all(session_dir.join("backups")).unwrap();
 
+    // The Allow lands on a card whose protection is gone: nothing may run.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the degraded approval re-presents instead of executing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("notes.md")).unwrap(),
+        "original",
+        "nothing ran on the strength of the stale card"
+    );
+    let events = h.drain_events();
+    let (err, rearm) = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                backup_error,
+                backup_rearm,
+                ..
+            } => backup_error.clone().map(|er| (er, *backup_rearm)),
+            _ => None,
+        })
+        .expect("the re-presented card carries the forfeit");
+    assert!(err.contains("cleared or expired"), "{err}");
+    assert!(rearm, "approving the new card re-takes a baseline first");
+
+    // Approving the honest card re-arms from the current content and runs.
     assert_eq!(
         h.rt.resolve_approval(true, None, false).await.unwrap(),
         SessionStatus::Idle
@@ -1725,7 +1763,6 @@ async fn a_baseline_lost_while_parked_is_rearmed_on_approval() {
         std::fs::read_to_string(h.grant.path().join("notes.md")).unwrap(),
         "v1"
     );
-    // The re-arm cloned the pre-write content before the write ran.
     let held: Vec<String> = walkdir_files(&session_dir.join("backups"))
         .iter()
         .map(|p| std::fs::read_to_string(p).unwrap())
@@ -1733,7 +1770,323 @@ async fn a_baseline_lost_while_parked_is_rearmed_on_approval() {
     assert_eq!(
         held,
         vec!["original".to_string()],
-        "approval re-armed the baseline before executing the write"
+        "the re-arm cloned pre-write content before the write ran"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Fifth-round finding 1: the shell's tree clone got no approve-time
+/// re-check at all — a clone swept while the card sat parked let the
+/// command run across the granted folders with zero restorable copy,
+/// behind a card that showed no warning.
+#[tokio::test]
+async fn a_swept_shell_tree_clone_represents_the_card_instead_of_running() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call(
+                "s1",
+                "run_command",
+                &json!({"command": "echo made-it > out.txt"}),
+            ),
+            MockTurn::text("Ran it."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    std::fs::write(h.grant.path().join("existing.md"), "before shell").unwrap();
+
+    h.rt.send_message("run it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    h.drain_events();
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    std::fs::remove_dir_all(&backups).unwrap();
+
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the degraded approval re-presents instead of executing"
+    );
+    assert!(
+        !h.grant.path().join("out.txt").exists(),
+        "the command did not run"
+    );
+    let events = h.drain_events();
+    let (err, rearm) = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                backup_error,
+                backup_rearm,
+                ..
+            } => backup_error.clone().map(|er| (er, *backup_rearm)),
+            _ => None,
+        })
+        .expect("the re-presented shell card carries the loss");
+    assert!(err.contains("cleared or expired"), "{err}");
+    assert!(!rearm, "a tree clone is never re-taken behind the card");
+
+    // Approving the honest card runs bare, exactly as it says.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("out.txt"))
+            .unwrap()
+            .trim(),
+        "made-it"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Fifth-round finding 2: the single-file override card promised "takes a
+/// new backup of its current version", but a deterministic re-take failure
+/// was discarded (`let _ =`) and the write ran with no backup at all. A
+/// failed re-take now re-presents the card as "nothing restorable"; only
+/// approving THAT card runs — and it runs bare, exactly as worded.
+#[tokio::test]
+async fn a_failed_rearm_represents_the_card_and_the_second_approval_runs_bare() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("locked.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().join("locked.md");
+    std::fs::write(&file, "original").unwrap();
+    // Unreadable: the card-time clone fails, and so will any re-take.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    h.rt.send_message("rewrite").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let first = h.drain_events();
+    let rearm = first
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                backup_error: Some(_),
+                backup_rearm,
+                ..
+            } => Some(*backup_rearm),
+            _ => None,
+        })
+        .expect("the card carries the backup failure");
+    assert!(rearm, "the first override card promises a re-take");
+
+    // Approving re-runs the identical clone, which fails identically: the
+    // write must not run on the strength of a promise that just broke.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "a failed re-take re-presents instead of executing"
+    );
+    assert!(
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::Tool { call_id, .. } if call_id == "w1")),
+        "no tool result: the degraded approval did not execute"
+    );
+    let second = h.drain_events();
+    let rearm2 = second
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                backup_error: Some(_),
+                backup_rearm,
+                ..
+            } => Some(*backup_rearm),
+            _ => None,
+        })
+        .expect("the retry card still carries the failure");
+    assert!(!rearm2, "the second card promises nothing it cannot do");
+
+    // The write itself becomes possible again; the bare card's approval
+    // runs bare — no backup is quietly taken behind copy saying otherwise.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    assert!(
+        walkdir_files(&backups).is_empty(),
+        "bare means bare: the card said nothing is restorable"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Fifth-round finding 3, the crash-window shape: an approved write that
+/// executed, crashed before its result landed, and was re-asked used to
+/// silently re-arm on approval after a Clear now — recording post-mutation
+/// content as the restorable "original" behind an ordinary-looking card.
+/// The forfeit card must be seen before any mid-session content becomes a
+/// baseline.
+#[tokio::test]
+async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("notes.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "v1"})),
+            MockTurn::text("One."),
+            MockTurn::text("Two."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "original").unwrap();
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+
+    // Turn 1 establishes a real baseline and a real approval flow.
+    h.rt.send_message("edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let baseline_id = h
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest { backup_id, .. } => backup_id.clone(),
+            _ => None,
+        })
+        .expect("turn 1 took a baseline");
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    h.drain_events();
+
+    // Simulate the crash window on a second write: announced, carded with
+    // the existing baseline, decision persisted, tool executed (the file
+    // already holds its output) — but no result entry before the crash.
+    let sid = h.session_id.clone();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::User {
+                id: "u2".into(),
+                ts: 10,
+                content: "again".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Assistant {
+                id: "a2".into(),
+                ts: 11,
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: "w2".into(),
+                    name: "write_file".into(),
+                    arguments: json!({"path": h.grant_path("notes.md"), "content": "v2"}),
+                }],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(edge_core::protocol::StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalRequest {
+                id: "r2".into(),
+                ts: 12,
+                call_id: "w2".into(),
+                tool: "write_file".into(),
+                summary: "Write notes.md".into(),
+                risk: RiskTier::Write,
+                paused_after: None,
+                backup_id: Some(baseline_id),
+                backup_fresh: false,
+                backup_error: None,
+                backup_rearm: false,
+                escalation: None,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::ApprovalDecision {
+                request_id: "r2".into(),
+                ts: 13,
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            },
+        )
+        .unwrap();
+    std::fs::write(h.grant.path().join("notes.md"), "v2").unwrap();
+    // CRASH. On relaunch the write is re-asked; the user Clears backups
+    // before answering.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    h.drain_events();
+    std::fs::remove_dir_all(session_dir.join("backups")).unwrap();
+
+    // The re-asked, ordinary-looking card must not silently re-arm.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the swept baseline re-presents the forfeit card"
+    );
+    let events = h.drain_events();
+    let (err, rearm) = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                backup_error,
+                backup_rearm,
+                ..
+            } => backup_error.clone().map(|er| (er, *backup_rearm)),
+            _ => None,
+        })
+        .expect("the forfeit card appears before any re-arm");
+    assert!(err.contains("cleared or expired"), "{err}");
+    assert!(rearm);
+
+    // Only now — with "the original can't be restored" acknowledged — does
+    // the current (post-crash-window) content become the new baseline.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    let held: Vec<String> = walkdir_files(&session_dir.join("backups"))
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(
+        held,
+        vec!["v2".to_string()],
+        "mid-session content became a baseline only behind the override card"
     );
     h.assert_no_rejections().await;
 }
@@ -1781,9 +2134,23 @@ async fn failed_backup_blocks_the_write_behind_an_override_card() {
         "the error names the file"
     );
 
-    // Approve with "always allow": the override writes a.md un-backed-up,
-    // and the now rule-covered b.md must STILL come back as a card — a
-    // failed backup forces even auto-approved mutations to ask.
+    // Fifth round: approving the promise card re-runs the clone, which
+    // fails identically — the write must not run yet. The card comes back
+    // promising nothing ("nothing restorable").
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "a failed re-take re-presents instead of executing"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
+        "old a",
+        "nothing ran on the strength of the broken promise"
+    );
+
+    // Approve the bare card with "always allow": the override writes a.md
+    // un-backed-up, and the now rule-covered b.md must STILL come back as
+    // a card — a failed backup forces even auto-approved mutations to ask.
     assert_eq!(
         h.rt.resolve_approval(true, None, true).await.unwrap(),
         SessionStatus::AwaitingApproval
@@ -1793,7 +2160,7 @@ async fn failed_backup_blocks_the_write_behind_an_override_card() {
         "new a"
     );
     let second = h.drain_events();
-    let err2 = second.iter().find_map(|e| match e {
+    let err2 = second.iter().rev().find_map(|e| match e {
         AgentEvent::PermissionRequest { backup_error, .. } => backup_error.clone(),
         _ => None,
     });
@@ -1803,6 +2170,12 @@ async fn failed_backup_blocks_the_write_behind_an_override_card() {
         "second card names b.md"
     );
 
+    // b.md walks the same two-card path: promise, honest retry, then run.
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "b.md's re-take fails the same way"
+    );
     assert_eq!(
         h.rt.resolve_approval(true, None, false).await.unwrap(),
         SessionStatus::Idle

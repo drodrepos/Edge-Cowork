@@ -175,6 +175,7 @@ impl BackupStore {
         let mut index = self.load_index()?;
         let key = file.to_string_lossy().into_owned();
 
+        let mut had_baseline = false;
         match index.files.get(&key) {
             Some(FileRecord::CreatedBySession) => return Ok(None),
             Some(FileRecord::BackedUp { id }) => {
@@ -192,11 +193,24 @@ impl BackupStore {
                 }
                 // Healing: fall through to clone the current content into
                 // a new unit, replacing the stale record.
+                had_baseline = true;
             }
             None => {}
         }
 
         if !file.exists() {
+            if had_baseline {
+                // A pre-existing file whose baseline AND on-disk copy are
+                // both gone. Recording CreatedBySession here would exempt
+                // the path from every future backup and card — so if the
+                // user later restores their own content there, the session
+                // would overwrite it silently. Keep the record as it is and
+                // fail; the caller's card says nothing is restorable.
+                return Err(BackupError::Failed {
+                    file: file.display().to_string(),
+                    message: "its earlier backup was cleared or expired and the file itself is gone, so there is no current version to re-arm from".into(),
+                });
+            }
             // Remember the creation: this file's later revisions are agent
             // drafts, not originals, and must never be backed up.
             index.files.insert(key, FileRecord::CreatedBySession);
@@ -395,48 +409,101 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
         }
 
         let scratch = session.join("tmp");
-        // Judge directory expiry BEFORE deleting anything: removing an
-        // expired file bumps its parent's mtime, which must not save the
-        // emptied dir from pruning — while a dir a live command created
-        // moments ago (still empty, about to be written into) must survive.
-        let mut dir_expired = std::collections::HashMap::new();
-        for entry in walkdir::WalkDir::new(&scratch).into_iter().flatten() {
-            if entry.file_type().is_dir() {
-                let old = entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| last_activity(&m))
-                    .map(|t| t <= cutoff_time)
-                    .unwrap_or(false);
-                dir_expired.insert(entry.path().to_path_buf(), old);
-            }
-        }
-        for entry in walkdir::WalkDir::new(&scratch)
-            .contents_first(true)
-            .into_iter()
-            .flatten()
+        let dir_expired = scan_scratch_dirs(&scratch, cutoff_time);
+        deleted += sweep_scratch(&scratch, cutoff_time, &dir_expired);
+    }
+    deleted
+}
+
+/// A directory's pre-scan verdict: its identity when judged, and whether
+/// it had already expired. The identity binds the verdict to THAT
+/// directory — a recreation at the same path must never inherit it.
+type DirVerdicts = std::collections::HashMap<PathBuf, ((u64, u64), bool)>;
+
+/// `(dev, ino)`: the directory itself, not its path.
+fn dir_identity(md: &std::fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (md.dev(), md.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        (0, 0)
+    }
+}
+
+/// Judge directory expiry BEFORE deleting anything: removing an expired
+/// file bumps its parent's mtime, which must not save the emptied dir from
+/// pruning — while a dir a live command created moments ago (still empty,
+/// about to be written into) must survive.
+fn scan_scratch_dirs(scratch: &Path, cutoff_time: std::time::SystemTime) -> DirVerdicts {
+    let mut dir_expired = DirVerdicts::new();
+    for entry in walkdir::WalkDir::new(scratch).into_iter().flatten() {
+        if entry.file_type().is_dir()
+            && let Ok(md) = entry.metadata()
         {
-            let path = entry.path();
-            let ft = entry.file_type();
-            if ft.is_file() || ft.is_symlink() {
-                let old = entry
+            let old = last_activity(&md)
+                .map(|t| t <= cutoff_time)
+                .unwrap_or(false);
+            dir_expired.insert(entry.path().to_path_buf(), (dir_identity(&md), old));
+        }
+    }
+    dir_expired
+}
+
+/// Reclaim expired scratch entries and prune the directories that emptied.
+fn sweep_scratch(
+    scratch: &Path,
+    cutoff_time: std::time::SystemTime,
+    dir_expired: &DirVerdicts,
+) -> u64 {
+    let mut deleted = 0;
+    for entry in walkdir::WalkDir::new(scratch)
+        .contents_first(true)
+        .into_iter()
+        .flatten()
+    {
+        let path = entry.path();
+        let ft = entry.file_type();
+        if !ft.is_dir() {
+            // Anything that is not a directory expires: files, symlinks,
+            // and (fifth round) FIFOs and sockets, which `is_file()` let
+            // pin their whole directory skeleton as non-empty forever.
+            // The git seeding pair at the scratch root is the exception —
+            // configuration, not scratch: sweeping it erased exactly the
+            // agent-written config the include design preserves.
+            let seeded = path.parent() == Some(scratch)
+                && matches!(
+                    path.file_name().and_then(|n| n.to_str()),
+                    Some(".gitconfig" | "identity.gitconfig")
+                );
+            let old = !seeded
+                && entry
                     .metadata()
                     .ok()
                     .and_then(|m| last_activity(&m))
                     .map(|t| t <= cutoff_time)
                     .unwrap_or(false);
-                if old && std::fs::remove_file(path).is_ok() {
-                    deleted += 1;
-                }
-            } else if ft.is_dir() && path != scratch {
-                // Only expired dirs, and only when empty (remove_dir never
-                // takes contents); anything created after the pre-scan is
-                // absent from the map and treated as fresh. The scratch
-                // root itself always stays: it is a live session's HOME
-                // and TMPDIR.
-                if dir_expired.get(path).copied().unwrap_or(false) {
-                    let _ = std::fs::remove_dir(path);
-                }
+            if old && std::fs::remove_file(path).is_ok() {
+                deleted += 1;
+            }
+        } else if path != scratch {
+            // Only expired dirs, and only when empty (remove_dir never
+            // takes contents); anything created after the pre-scan is
+            // absent from the map and treated as fresh — and the verdict
+            // is bound to the directory's (dev, ino), not its path, so a
+            // staging dir a live command just recreated at an expired
+            // path does not inherit its predecessor's death sentence
+            // (fifth round). The scratch root itself always stays: it is
+            // a live session's HOME and TMPDIR.
+            let expired = dir_expired.get(path).is_some_and(|&(identity, old)| {
+                old && std::fs::metadata(path)
+                    .map(|md| dir_identity(&md) == identity)
+                    .unwrap_or(false)
+            });
+            if expired {
+                let _ = std::fs::remove_dir(path);
             }
         }
     }
@@ -462,6 +529,15 @@ fn plausible_unit_ts(name: &str) -> Option<u64> {
 /// ctime. mtime alone lies in both directions — `tar -x` and `cp -p`
 /// write brand-new files carrying ancient mtimes — but every arrival
 /// bumps ctime, and nothing can backdate it.
+///
+/// Accepted trade (user decision, 2026-08-10): a wholesale copy of the
+/// data root — Migration Assistant, a Time Machine restore, `cp -R` —
+/// resets every ctime, so already-expired scratch and legacy units linger
+/// one extra retention period after a migration. That errs in the only
+/// safe direction (retained too long, never deleted too early), touches
+/// only legacy units and scratch (ULID-named units age by their embedded
+/// timestamp, which migration cannot touch), and every mechanism that
+/// would bound it makes this deliberately stateless GC stateful.
 fn last_activity(md: &std::fs::Metadata) -> Option<std::time::SystemTime> {
     let modified = md.modified().ok();
     #[cfg(unix)]
@@ -806,6 +882,35 @@ mod tests {
         let next = s.ensure_backup(&file).unwrap().expect("record healed");
         assert_eq!(next.id, healed.id);
         assert!(!next.fresh);
+    }
+
+    /// Reviewer reproduction (2026-08-10, fifth xhigh round): healing a
+    /// missing file used to insert CreatedBySession over a BackedUp record,
+    /// permanently exempting the path from every future backup and card —
+    /// content the user later restored there was overwritten silently.
+    #[test]
+    fn rearm_of_a_missing_file_errors_instead_of_downgrading_the_record() {
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("notes.md", "original");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+        s.ensure_backup(&file).unwrap().expect("baseline taken");
+        clear(data.path()); // Settings > Clear now
+        std::fs::remove_file(&file).unwrap(); // and the user deleted it too
+
+        s.rearm_backup(&file)
+            .expect_err("nothing to re-arm from: no baseline, no file");
+
+        // The record survived as BackedUp: content the user restores at
+        // this path still surfaces the forfeit and re-arms — never the
+        // silence of a CreatedBySession record.
+        std::fs::write(&file, "restored by the user").unwrap();
+        let err = s.ensure_backup(&file).unwrap_err();
+        assert!(err.to_string().contains("cleared or expired"), "{err}");
+        let healed = s.rearm_backup(&file).unwrap().expect("re-armed");
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("S1/backups").join(&healed.id)).unwrap(),
+            "restored by the user"
+        );
     }
 
     /// Reviewer reproduction (2026-08-10, fourth xhigh round): a failed
@@ -1209,6 +1314,81 @@ mod tests {
             "a file that just entered scratch is not expired, whatever its mtime says"
         );
         assert!(extracted.exists());
+    }
+
+    /// Fifth round: the sweep removed only regular files and symlinks, so
+    /// FIFOs and sockets (mkfifo, agent sockets in HOME/TMPDIR — which are
+    /// exactly this dir) survived forever and pinned their whole directory
+    /// skeleton as permanently non-empty.
+    #[test]
+    fn fifos_and_sockets_expire_like_any_other_scratch() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let scratch = sessions.join("S1/tmp");
+        std::fs::create_dir_all(scratch.join("sock")).unwrap();
+        let fifo = scratch.join("sock/pipe");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let _listener =
+            std::os::unix::net::UnixListener::bind(scratch.join("sock/S.agent")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+
+        gc(&sessions, Duration::from_millis(200));
+        assert!(!fifo.exists(), "the fifo is reclaimed");
+        assert!(!scratch.join("sock/S.agent").exists(), "the socket too");
+        assert!(!scratch.join("sock").exists(), "the emptied dir prunes");
+        assert!(scratch.exists(), "the scratch root survives");
+    }
+
+    /// Fifth round (PLAUSIBLE, made deterministic through the scan/sweep
+    /// seam): the launch GC runs concurrently with live sessions, and a
+    /// command can rm -rf and recreate a staging dir at a path the
+    /// pre-scan judged expired. The sweep must judge the directory it
+    /// finds, not the path.
+    #[test]
+    fn a_recreated_staging_dir_survives_a_stale_verdict() {
+        let data = TempDir::new().unwrap();
+        let scratch = data.path().join("S1/tmp");
+        std::fs::create_dir_all(scratch.join("build")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+
+        let cutoff = SystemTime::now() - Duration::from_millis(200);
+        let verdicts = scan_scratch_dirs(&scratch, cutoff);
+        // Between the scan and the sweep, a live command starts over.
+        std::fs::remove_dir(scratch.join("build")).unwrap();
+        std::fs::create_dir(scratch.join("build")).unwrap();
+
+        sweep_scratch(&scratch, cutoff, &verdicts);
+        assert!(
+            scratch.join("build").exists(),
+            "a recreated dir must not inherit its predecessor's verdict"
+        );
+    }
+
+    /// Fifth round: the sandbox HOME's .gitconfig and identity.gitconfig
+    /// live in the scratch tree, and the sweep deleted them once idle for
+    /// a retention period — erasing exactly the agent-written config the
+    /// include design promises survives. They are configuration, not
+    /// scratch.
+    #[test]
+    fn the_git_seed_files_survive_the_scratch_sweep() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let scratch = sessions.join("S1/tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join(".gitconfig"), "[include]\n").unwrap();
+        std::fs::write(scratch.join("identity.gitconfig"), "[user]\n").unwrap();
+        std::fs::write(scratch.join("build.log"), "stale").unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+
+        assert_eq!(
+            gc(&sessions, Duration::from_millis(200)),
+            1,
+            "only the ordinary scratch file expires"
+        );
+        assert!(scratch.join(".gitconfig").exists());
+        assert!(scratch.join("identity.gitconfig").exists());
+        assert!(!scratch.join("build.log").exists());
     }
 
     #[test]

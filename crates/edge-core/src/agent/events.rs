@@ -57,6 +57,10 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         backup_error: Option<String>,
+        /// Beside `backup_error`: approving first re-takes a baseline of
+        /// the file's current content. False when nothing will be re-taken
+        /// (shell trees; a re-take that already failed).
+        backup_rearm: bool,
         /// The boundary this call would lift (fail-closed confinement):
         /// approving runs without it, explicitly.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -168,6 +172,7 @@ mod tests {
             can_remember: true,
             paused_after: None,
             backup_error: None,
+            backup_rearm: false,
             escalation: None,
         })
         .unwrap();

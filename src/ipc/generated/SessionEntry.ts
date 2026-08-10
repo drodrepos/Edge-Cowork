@@ -42,6 +42,14 @@ backup_fresh?: boolean,
  */
 backup_error?: string, 
 /**
+ * Only meaningful beside `backup_error`: true when approving first
+ * re-takes a baseline of the file's current content (the
+ * single-file override). False when the card's word is final —
+ * shell tree clones are never re-taken, and a failed re-take
+ * re-presents the card as "nothing restorable".
+ */
+backup_rearm?: boolean, 
+/**
  * Set when a boundary this call cannot honor was found before the
  * card (a confinement profile that will not apply): approving is
  * the explicit decision to lift that boundary. Never rememberable.

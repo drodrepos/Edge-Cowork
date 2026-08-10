@@ -89,18 +89,27 @@ export function ApprovalCard({
         <p className="ec-card__warn">
           <AlertTriangle size={13} strokeWidth={1.75} />
           {request.tier === "shell" ? (
-            // A tree clone failed; nothing is retaken on approval.
+            // A tree clone failed (or was cleared while this card sat
+            // parked); nothing is retaken on approval.
             <>
               These folders couldn’t be backed up first — allowing runs the
               command with no copy to restore.
             </>
-          ) : (
+          ) : request.backupRearm ? (
             // Re-arm on override: approving retakes a backup of the file as
-            // it is right now, so the loss is bounded to this one card.
+            // it is right now, so the loss is bounded to this one card. If
+            // that retake fails, the card comes back as the branch below.
             <>
               This file couldn’t be backed up first. Allowing takes a new backup
               of its current version and proceeds; the original can’t be
               restored.
+            </>
+          ) : (
+            // The retake itself failed: this card promises nothing it
+            // cannot do, and approving it runs exactly this bare.
+            <>
+              A backup couldn’t be taken at all — allowing changes this file
+              with nothing restorable.
             </>
           )}
         </p>
