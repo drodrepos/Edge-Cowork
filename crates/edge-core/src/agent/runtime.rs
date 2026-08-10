@@ -936,8 +936,21 @@ impl SessionRuntime {
                     // Approved write/delete/shell with unknown outcome, or
                     // undecided: (re-)ask the user.
                     _ => {
-                        if let Some(Pending::Approval { prior_decision, .. }) = &mut self.pending {
-                            *prior_decision = None; // a fresh decision will be recorded
+                        if let Some(Pending::Approval {
+                            prior_decision: pd,
+                            backup_fresh,
+                            ..
+                        }) = &mut self.pending
+                        {
+                            // A decision was already on disk, so the tool may
+                            // already have run. Its backup is then the only
+                            // copy of the pre-mutation content, not a clone
+                            // this still-open request exclusively caused —
+                            // declining must not discard it.
+                            if pd.is_some() {
+                                *backup_fresh = false;
+                            }
+                            *pd = None; // a fresh decision will be recorded
                         }
                         let summary = self
                             .registry

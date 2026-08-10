@@ -104,6 +104,13 @@ pub fn build_profile(roots: &[PathBuf], tmp_dir: &Path) -> Result<Confinement, S
     for root in roots {
         metadata.extend(ancestor_dirs(root));
     }
+    // The system subtrees need their ancestors too: without `/opt`, a
+    // Homebrew interpreter cannot even realpath its own bindir and dies
+    // before running a line ("realpath: /opt/homebrew/bin/: Operation not
+    // permitted"). Same for `/Library` and `/private`.
+    for sub in SYSTEM_READ_SUBPATHS {
+        metadata.extend(ancestor_dirs(Path::new(sub)));
+    }
     p.push_str("(allow file-read-metadata\n");
     for sym in SYSTEM_SYMLINKS {
         p.push_str(&format!("  (literal {})\n", sbpl_string(Path::new(sym))?));

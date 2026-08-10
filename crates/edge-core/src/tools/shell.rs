@@ -38,8 +38,17 @@ pub struct RunCommand;
 /// missing a wrapped `xargs curl` is fine — the sandbox still denies the
 /// traffic and the model reads a real error.
 fn blocked_client(command: &str) -> Option<&'static str> {
+    // Everything from the first heredoc operator to the end is skipped: a
+    // heredoc body is *data being written*, not commands being run, and
+    // scanning it refused scripts that merely mention a client. Skipping
+    // the tail can miss a real client typed after the body — acceptable
+    // for a teaching aid whose enforcement is the sandbox.
+    let command = match command.find("<<") {
+        Some(at) => &command[..at],
+        None => command,
+    };
     command
-        .split(|c: char| matches!(c, ';' | '\n' | '|' | '&' | '(' | '`'))
+        .split([';', '\n', '|', '&', '(', '`'])
         .filter_map(command_basename)
         .find_map(|base| NETWORK_CLIENTS.iter().find(|n| **n == base).copied())
 }
@@ -62,6 +71,28 @@ fn is_env_assignment(tok: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// The user's git identity, read by the *app* (outside the sandbox) and
+/// handed to commands as environment.
+///
+/// `~/.gitconfig` deliberately stays unreadable to confined commands: it
+/// routinely carries credentials (url-insteadOf rewrites with tokens, helper
+/// config), and the approval card promises reads stay inside the working
+/// folders. But a repo is unusable without an identity — `git commit` fails
+/// outright — so the two facts the agent legitimately needs travel by
+/// themselves, leaving everything else in that file unreachable.
+fn git_identity() -> Option<(String, String)> {
+    let read = |key: &str| {
+        std::process::Command::new("git")
+            .args(["config", "--get", key])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Some((read("user.name")?, read("user.email")?))
 }
 
 impl RunCommand {
@@ -180,9 +211,20 @@ impl Tool for RunCommand {
                 "PATH",
                 "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin",
             )
+            // HOME points into the sandbox's writable scratch: tools that
+            // write dotfiles must land somewhere allowed, and the real home
+            // is deliberately unreadable.
             .env("HOME", &ctx.tmp_dir)
             .env("LANG", "en_US.UTF-8")
-            .env("TMPDIR", &ctx.tmp_dir)
+            .env("TMPDIR", &ctx.tmp_dir);
+        if let Some((name, email)) = git_identity() {
+            std_cmd
+                .env("GIT_AUTHOR_NAME", &name)
+                .env("GIT_AUTHOR_EMAIL", &email)
+                .env("GIT_COMMITTER_NAME", &name)
+                .env("GIT_COMMITTER_EMAIL", &email);
+        }
+        std_cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -196,22 +238,35 @@ impl Tool for RunCommand {
         // With process_group(0) the child leads a new group whose id is its
         // pid; killing that group reaps every descendant.
         let pgid = child.id().map(|p| p as i32);
-        let out_task = tokio::spawn(read_capped(child.stdout.take()));
-        let err_task = tokio::spawn(read_capped(child.stderr.take()));
+        // Readers write into shared buffers so output survives even when a
+        // reader has to be abandoned below.
+        let out_buf = Captured::shared();
+        let err_buf = Captured::shared();
+        let mut out_task = tokio::spawn(read_capped(child.stdout.take(), out_buf.clone()));
+        let mut err_task = tokio::spawn(read_capped(child.stderr.take(), err_buf.clone()));
 
         let waited =
             tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await;
 
-        // Kill the whole group regardless of outcome: on timeout this ends a
-        // runaway tree; on success it reaps any background grandchild still
-        // holding a pipe, which otherwise stalls the readers to EOF forever.
-        if let Some(pgid) = pgid {
+        // Kill ONLY on timeout, and only here — while the leader is still
+        // alive, so the group id is certainly still ours. (Signalling after
+        // `wait` reaped it could land on a recycled group.) On the success
+        // path nothing is signalled: a command whose whole purpose was to
+        // leave something running must not have it killed on the way out.
+        if waited.is_err()
+            && let Some(pgid) = pgid
+        {
             // SAFETY: killpg on the group this command created; SIGKILL.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
+            let _ = child.wait().await;
         }
-        let _ = child.wait().await;
-        let (stdout, out_trunc) = out_task.await.unwrap_or_default();
-        let (stderr, err_trunc) = err_task.await.unwrap_or_default();
+
+        // A descendant that escaped the group (anything calling setsid) can
+        // hold the pipe open after the command itself is done. Waiting for
+        // EOF would hang the session forever, so give the readers a brief
+        // grace period and then take what they have.
+        let (stdout, out_trunc) = collect_stream(&mut out_task, &out_buf).await;
+        let (stderr, err_trunc) = collect_stream(&mut err_task, &err_buf).await;
         let truncated = out_trunc || err_trunc;
 
         match waited {
@@ -240,34 +295,84 @@ impl Tool for RunCommand {
     }
 }
 
-/// Read a child stream into a capped buffer. Independent of the wait, so a
-/// grandchild holding the pipe open cannot make it hang — the group kill on
-/// completion closes the pipe and lets this reach EOF.
-async fn read_capped<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>) -> (String, bool) {
+/// How long to keep waiting for a stream after the command itself is done.
+/// Only reached when something outlived the command still holds the pipe.
+const READER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// What a reader has captured so far. Shared so that abandoning a stuck
+/// reader still yields the output the command actually produced.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl Captured {
+    fn shared() -> std::sync::Arc<std::sync::Mutex<Self>> {
+        std::sync::Arc::new(std::sync::Mutex::new(Self::default()))
+    }
+}
+
+/// Read a child stream into the shared buffer, capped. Runs independently of
+/// the wait so slow output never blocks reaping the child.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    stream: Option<R>,
+    sink: std::sync::Arc<std::sync::Mutex<Captured>>,
+) {
     use tokio::io::AsyncReadExt;
-    let Some(mut s) = stream else {
-        return (String::new(), false);
-    };
-    let mut buf = vec![0u8; OUTPUT_CAP_BYTES + 1];
-    let mut filled = 0;
-    while filled < buf.len() {
-        match s.read(&mut buf[filled..]).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => filled += n,
+    let Some(mut s) = stream else { return };
+    let mut chunk = [0u8; 8192];
+    loop {
+        match s.read(&mut chunk).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                // The lock is scoped to this block: a MutexGuard must never
+                // be held across the drain await below.
+                let full = {
+                    let mut held = sink.lock().expect("captured stream poisoned");
+                    let room = OUTPUT_CAP_BYTES.saturating_sub(held.bytes.len());
+                    if room == 0 {
+                        held.truncated = true;
+                    } else {
+                        held.bytes.extend_from_slice(&chunk[..n.min(room)]);
+                        if n > room {
+                            held.truncated = true;
+                        }
+                    }
+                    room == 0
+                };
+                if full {
+                    // Keep draining so the child never blocks on a full pipe.
+                    while matches!(s.read(&mut chunk).await, Ok(n) if n > 0) {}
+                    return;
+                }
+            }
         }
     }
-    let truncated = filled > OUTPUT_CAP_BYTES;
-    if truncated {
-        let mut sink = [0u8; 8192];
-        while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {}
+}
+
+/// Await a reader, but never past [`READER_GRACE`] — then abandon it and
+/// take what it captured.
+async fn collect_stream(
+    task: &mut tokio::task::JoinHandle<()>,
+    sink: &std::sync::Arc<std::sync::Mutex<Captured>>,
+) -> (String, bool) {
+    if tokio::time::timeout(READER_GRACE, &mut *task)
+        .await
+        .is_err()
+    {
+        task.abort();
     }
+    let held = sink.lock().expect("captured stream poisoned");
     // Truncate at a char boundary so the cap never splits a UTF-8 sequence.
-    let mut end = filled.min(OUTPUT_CAP_BYTES);
-    while end > 0 && (buf[end] & 0xC0) == 0x80 {
+    let mut end = held.bytes.len();
+    while end > 0 && (held.bytes[end - 1] & 0xC0) == 0x80 {
         end -= 1;
     }
-    buf.truncate(end);
-    (String::from_utf8_lossy(&buf).into_owned(), truncated)
+    (
+        String::from_utf8_lossy(&held.bytes[..end]).into_owned(),
+        held.truncated,
+    )
 }
 
 #[cfg(test)]
@@ -498,32 +603,6 @@ mod tests {
         );
     }
 
-    /// Reviewer reproduction (2026-08-09): the timeout SIGKILLed only the
-    /// shell, so a grandchild it forked survived. Killing the process group
-    /// stops the whole tree — the delayed marker is never written.
-    #[tokio::test]
-    async fn timeout_kills_the_whole_process_group() {
-        let f = fx();
-        let marker = f.grant.path().join("survivor.txt");
-        // A grandchild that would write the marker two seconds out; the
-        // shell backgrounds it and exits, but the group kill reaps it.
-        let cmd = format!(
-            "(sleep 2 && echo x > '{}') & echo started",
-            marker.display()
-        );
-        let out = run(&f, json!({"command": cmd, "timeout_secs": 1}))
-            .await
-            .unwrap();
-        // Not a timeout for the tool (sh exits fast), but the backgrounded
-        // grandchild must not outlive the run.
-        assert_eq!(out["stdout"].as_str().unwrap().trim(), "started");
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        assert!(
-            !marker.exists(),
-            "a backgrounded grandchild survived the group kill"
-        );
-    }
-
     /// Reviewer reproduction (2026-08-09): joining wait() with read-to-EOF
     /// hung on a background child holding the pipe, forcing a false timeout
     /// that discarded the real output. The group kill closes the pipe so the
@@ -546,6 +625,145 @@ mod tests {
         assert_eq!(out["stdout"].as_str().unwrap().trim(), "done");
     }
 
+    /// Reviewer reproduction (2026-08-09, second xhigh round): the timeout
+    /// wrapped only child.wait(), leaving the reader joins unbounded — a
+    /// descendant that escapes the process group (setsid/daemonize) holds
+    /// the pipe open, killpg returns ESRCH, and the call hangs forever.
+    #[tokio::test]
+    async fn a_daemonized_descendant_cannot_hang_the_call() {
+        let f = fx();
+        let start = std::time::Instant::now();
+        // POSIX setsid() puts the sleeper in its own session and process
+        // group, outside the group we can kill; it inherits stdout, so
+        // read-to-EOF never ends on its own. (macOS has no setsid(1), and
+        // using it made an earlier version of this test vacuous.)
+        // The `sleep 0.3` matters: without it the shell exits and the group
+        // is signalled before perl reaches setsid(), so the detachment this
+        // test exists to exercise never happens.
+        let detach =
+            "perl -e 'use POSIX qw(setsid); setsid(); sleep 60;' & sleep 0.3; echo started";
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run(&f, json!({"command": detach, "timeout_secs": 2})),
+        )
+        .await
+        .expect("execute must return, not hang forever")
+        .unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "returned only after {:?}",
+            start.elapsed()
+        );
+        assert_eq!(out["stdout"].as_str().unwrap().trim(), "started");
+        // Non-vacuity: if perl had failed to detach, the pipe would have hit
+        // EOF at once and this would return well inside the grace period.
+        // Waiting it out is the proof that a detached holder really existed.
+        assert!(
+            start.elapsed() >= READER_GRACE,
+            "the reader was never actually blocked, so this test proves nothing"
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-09, second xhigh round): the success
+    /// path killed the whole group unconditionally, so a command whose
+    /// purpose was to leave something running had it SIGKILLed the instant
+    /// the command returned.
+    #[tokio::test]
+    async fn deliberately_backgrounded_work_survives_a_successful_command() {
+        let f = fx();
+        let marker = f.grant.path().join("started.txt");
+        let cmd = format!(
+            "(sleep 1 && echo done > '{}') > /dev/null 2>&1 & echo launched",
+            marker.display()
+        );
+        let out = run(&f, json!({"command": cmd})).await.unwrap();
+        assert_eq!(out["exit_code"], 0);
+        assert_eq!(out["stdout"].as_str().unwrap().trim(), "launched");
+
+        // The background job was the point of the command; it must finish.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(
+            marker.exists(),
+            "a successful command's deliberate background work was killed"
+        );
+    }
+
+    /// A runaway command still dies — and the timeout path reports it. The
+    /// previous test for this never reached the timeout branch at all.
+    #[tokio::test]
+    async fn a_runaway_group_is_killed_on_the_timeout_path() {
+        let f = fx();
+        let marker = f.grant.path().join("runaway.txt");
+        // The shell waits on its child, so the whole group is still alive
+        // when the timeout fires.
+        let cmd = format!("sleep 2 && echo x > '{}'", marker.display());
+        let out = run(&f, json!({"command": cmd, "timeout_secs": 1}))
+            .await
+            .unwrap();
+        assert_eq!(out["timed_out"], true, "the timeout branch must be taken");
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "the killed group must not finish its work"
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-09, second xhigh round): scoping
+    /// file-read-metadata to grant/TMPDIR ancestors omitted the ancestors of
+    /// the system read subpaths, so /opt was unreachable and a Homebrew
+    /// interpreter failed with "realpath: /opt/homebrew/bin/: Operation not
+    /// permitted" before running a line of code.
+    #[tokio::test]
+    async fn a_homebrew_interpreter_still_runs_under_confinement() {
+        let python = std::path::Path::new("/opt/homebrew/bin/python3");
+        if !python.exists() {
+            return; // no Homebrew Python here; the unit test below still binds
+        }
+        let f = fx();
+        let out = run(
+            &f,
+            json!({"command": "/opt/homebrew/bin/python3 -c 'print(7)'"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out["exit_code"], 0,
+            "a Homebrew interpreter must run confined: {}",
+            out["stderr"]
+        );
+        assert_eq!(out["stdout"].as_str().unwrap().trim(), "7");
+    }
+
+    /// Reviewer reproduction (2026-08-09, second xhigh round): dropping
+    /// ~/.gitconfig from the read set (correctly — it can hold tokens) and
+    /// repointing HOME left no path at all to the user's git identity, so a
+    /// commit inside a granted repo failed with "Author identity unknown".
+    /// The identity now travels as environment, so git has a name and email
+    /// without the credential file ever being readable.
+    #[tokio::test]
+    async fn the_command_environment_carries_a_git_identity() {
+        if git_identity().is_none() {
+            return; // no user identity configured on this machine
+        }
+        let f = fx();
+        let out = run(
+            &f,
+            json!({"command": "echo \"$GIT_AUTHOR_NAME|$GIT_AUTHOR_EMAIL|$GIT_COMMITTER_NAME\""}),
+        )
+        .await
+        .unwrap();
+        let parts: Vec<&str> = out["stdout"].as_str().unwrap().trim().split('|').collect();
+        assert!(!parts[0].is_empty(), "GIT_AUTHOR_NAME must be set");
+        assert!(parts[1].contains('@'), "GIT_AUTHOR_EMAIL must be set");
+        assert_eq!(parts[0], parts[2], "committer mirrors author");
+
+        // And the credential file itself stays unreadable.
+        let denied = run(&f, json!({"command": "cat ~/.gitconfig"}))
+            .await
+            .unwrap();
+        assert_ne!(denied["exit_code"], 0, "the gitconfig must not be readable");
+    }
+
     #[test]
     fn blocklist_matches_command_position_not_arguments() {
         // Refused: a network client in command position.
@@ -559,6 +777,21 @@ mod tests {
         assert_eq!(blocked_client("man ssh"), None);
         assert_eq!(blocked_client("echo curl > notes.txt"), None);
         assert_eq!(blocked_client("grep -r ftp ."), None);
+        // Reviewer reproduction (2026-08-09, second xhigh round): splitting
+        // on newlines judged every line of a heredoc BODY as a command, so a
+        // script that merely mentions a client was refused.
+        let heredoc = "cat > notes.sh <<'EOF'\ncurl https://example.com\nssh host\nEOF";
+        assert_eq!(
+            blocked_client(heredoc),
+            None,
+            "a heredoc body is data being written, not commands being run"
+        );
+        // A client typed AFTER a heredoc body is knowingly out of scope:
+        // the scan stops at the first `<<`, and the sandbox still denies it.
+        assert_eq!(
+            blocked_client("cat > f <<'EOF'\nhi\nEOF\ncurl https://x"),
+            None
+        );
     }
 
     /// A command approved via the escalation card promised full network

@@ -317,6 +317,25 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
             continue;
         };
 
+        // Backups written before the index existed have no recorded age.
+        // Adopt them at first sight rather than ignoring them forever —
+        // Settings promises a 30-day window, and "no entry" must not mean
+        // "kept indefinitely". They age from adoption, never deleted on
+        // sight, because their true age is unknowable.
+        let mut adopted = false;
+        for entry in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let known = index.created.contains_key(&name)
+                || index
+                    .created
+                    .keys()
+                    .any(|id| id.starts_with(&format!("{name}/")));
+            if !known {
+                index.created.insert(name, now_ms());
+                adopted = true;
+            }
+        }
+
         let expired: Vec<String> = index
             .created
             .iter()
@@ -324,6 +343,9 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
             .map(|(id, _)| id.clone())
             .collect();
         if expired.is_empty() {
+            if adopted {
+                let _ = write_json_atomic(&index_path, &index);
+            }
             continue;
         }
         for id in &expired {
@@ -335,9 +357,10 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
                 deleted += 1;
             }
             index.created.remove(id);
-            index
-                .files
-                .retain(|_, r| !matches!(r, FileRecord::BackedUp { id: rid } if rid == id));
+            // The BackedUp record deliberately STAYS. Expiry forfeits a
+            // baseline; it must not erase the fact that one was taken, or
+            // the next mutation would clone the agent's current content and
+            // record it as the session-found original.
             // Prune only the directories this removal emptied — never a
             // young clone's own empty dirs, which no deletion touched.
             let mut parent = target.parent();
@@ -348,7 +371,20 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
                 parent = p.parent();
             }
         }
-        let _ = write_json_atomic(&index_path, &index);
+        // Re-read before writing: a live session may have recorded a new
+        // backup while this pass ran, and a stale snapshot would erase it.
+        // Only this pass's removals are applied to the current file.
+        if let Ok(bytes) = std::fs::read(&index_path)
+            && let Ok(mut current) = serde_json::from_slice::<Index>(&bytes)
+        {
+            for id in &expired {
+                current.created.remove(id);
+            }
+            for (id, ts) in &index.created {
+                current.created.entry(id.clone()).or_insert(*ts);
+            }
+            let _ = write_json_atomic(&index_path, &current);
+        }
     }
     deleted
 }
@@ -361,26 +397,34 @@ fn count_files(dir: &Path) -> u64 {
         .count() as u64
 }
 
-/// Total bytes held by every session's backups — the Settings size line.
+/// Everything a session holds on the user's behalf that is not the session
+/// itself: its backups and its command scratch dir. Both are counted by the
+/// Settings size line and emptied by "Clear now" — scratch left by shell
+/// commands is disk the user should be able to see and reclaim.
+fn reclaimable_dirs(session: &Path) -> [PathBuf; 2] {
+    [session.join("backups"), session.join("tmp")]
+}
+
+/// Total bytes held by every session's backups and command scratch — the
+/// Settings size line.
 pub fn total_bytes(sessions_dir: &Path) -> u64 {
     read_dirs(sessions_dir)
-        .flat_map(|session| {
-            walkdir::WalkDir::new(session.join("backups"))
-                .into_iter()
-                .flatten()
-        })
+        .flat_map(|session| reclaimable_dirs(&session))
+        .flat_map(|dir| walkdir::WalkDir::new(dir).into_iter().flatten())
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| e.metadata().ok())
         .map(|m| m.len())
         .sum()
 }
 
-/// Delete every session's backups outright — the Settings "Clear now".
+/// Delete every session's backups and command scratch — the Settings
+/// "Clear now". Sessions themselves are untouched.
 pub fn clear(sessions_dir: &Path) {
     for session in read_dirs(sessions_dir) {
-        let backups = session.join("backups");
-        if backups.is_dir() {
-            let _ = std::fs::remove_dir_all(backups);
+        for dir in reclaimable_dirs(&session) {
+            if dir.is_dir() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
         }
     }
 }
@@ -419,7 +463,17 @@ fn clone_dir(from: &Path, to: &Path, budget: &mut u64) -> Result<(), String> {
 /// xattrs and ACLs; empty directories are reproduced.
 fn copy_dir_recursive(from: &Path, to: &Path, budget: &mut u64) -> Result<(), String> {
     for entry in walkdir::WalkDir::new(from) {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = match entry {
+            Ok(e) => e,
+            // A file that disappeared between listing and copying has
+            // nothing left to protect — skip it. Every other error (notably
+            // permission denied) still fails: a backup missing files the
+            // user cannot see is worse than an honest refusal.
+            Err(e) if e.io_error().map(|io| io.kind()) == Some(std::io::ErrorKind::NotFound) => {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        };
         let rel = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
         let dest = to.join(rel);
         let ft = entry.file_type();
@@ -432,6 +486,8 @@ fn copy_dir_recursive(from: &Path, to: &Path, budget: &mut u64) -> Result<(), St
         } else if ft.is_dir() {
             std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
         } else if ft.is_file() {
+            // Charge the budget before writing: charging after would copy up
+            // to the whole cap and then throw it away.
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
             *budget = budget.checked_sub(len).ok_or_else(|| {
                 "this working folder is too large to snapshot on its volume".to_string()
@@ -740,12 +796,116 @@ mod tests {
         store.backdate_for_test(&id, 0);
         assert_eq!(gc(&sessions, RETENTION), 1);
         assert!(!sessions.join("S1/backups").join(&id).exists());
+        // The id is "<grant-namespace>/reports/q3.md"; deleting it empties
+        // the directories above it, which must be pruned. (An earlier
+        // version of this assertion named "S1/backups/reports" — a path the
+        // test never created — so it passed without checking anything.)
+        let namespace = std::path::Path::new(&id)
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("the id is namespaced by grant");
         assert!(
-            !sessions.join("S1/backups/reports").exists(),
-            "emptied dir pruned"
+            !sessions.join("S1/backups").join(namespace).exists(),
+            "directories the deletion emptied must be pruned"
         );
         assert!(sessions.join("S1/meta.json").exists());
         assert!(sessions.join("S1/session.jsonl").exists());
+    }
+
+    /// Reviewer reproduction (2026-08-09, second xhigh round): the GC
+    /// stripped the index's BackedUp record along with the file, so the
+    /// next mutation found no record and cloned the AGENT-MODIFIED content
+    /// as the session-found original. Expiry forfeits a baseline; it must
+    /// never manufacture a false one.
+    #[test]
+    fn gc_expiry_forfeits_a_baseline_without_recreating_it() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let (grant, file) = grant_with_file("notes.md", "the user's original");
+        let store = BackupStore::new(sessions.join("S1"), vec![grant.path().to_path_buf()]);
+
+        let id = store
+            .ensure_backup(&file)
+            .unwrap()
+            .expect("baseline taken")
+            .id;
+        std::fs::write(&file, "agent's edit").unwrap();
+
+        // 30 days pass; the launch GC reaps the expired backup file.
+        store.backdate_for_test(&id, 0);
+        assert_eq!(gc(&sessions, RETENTION), 1);
+
+        // The next mutation must NOT re-clone: the baseline is forfeit, and
+        // the agent's content may never be recorded as the original.
+        assert_eq!(
+            store.ensure_backup(&file).unwrap(),
+            None,
+            "an expired baseline must not be replaced by mutated content"
+        );
+        assert!(
+            !sessions.join("S1/backups").join(&id).exists(),
+            "nothing may pose as the original after expiry"
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-09, second xhigh round): the
+    /// index-only GC ignored backups written by earlier versions, so they
+    /// were retained forever while Settings promised a 30-day window.
+    #[test]
+    fn backups_with_no_index_entry_are_still_reclaimed() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let legacy = sessions.join("S1/backups/reports");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("q3.md"), "from an older build").unwrap();
+        std::fs::write(sessions.join("S1/backup-index.json"), "{}").unwrap();
+
+        // First pass adopts it (age unknown, so it starts aging from now).
+        assert_eq!(gc(&sessions, RETENTION), 0);
+        assert!(legacy.join("q3.md").exists(), "not deleted on sight");
+
+        // Once its adopted age passes the horizon it is reclaimed like any
+        // other backup — never retained forever.
+        assert_eq!(gc(&sessions, Duration::ZERO), 1);
+        assert!(!legacy.join("q3.md").exists());
+    }
+
+    /// Reviewer reproduction (2026-08-09, second xhigh round): the non-APFS
+    /// fallback propagated every walk error, so one entry that vanished
+    /// mid-walk aborted the whole pre-shell clone and downgraded the card to
+    /// "proceed without backup". Exercised directly: on APFS `clone_tree`
+    /// takes the clonefile path and never reaches this code.
+    #[test]
+    fn the_fallback_copy_preserves_symlinks_and_empty_dirs() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        let root = src.path().canonicalize().unwrap();
+        std::fs::write(root.join("keep.md"), "content").unwrap();
+        std::fs::create_dir(root.join("empty-dir")).unwrap();
+        std::os::unix::fs::symlink("keep.md", root.join("alias")).unwrap();
+        // A dangling link: its target is already gone.
+        std::os::unix::fs::symlink(root.join("gone.md"), root.join("dangling")).unwrap();
+
+        let mut budget = u64::MAX;
+        let out = dst.path().join("copy");
+        copy_dir_recursive(&root, &out, &mut budget).expect("must not abort");
+
+        assert_eq!(
+            std::fs::read_to_string(out.join("keep.md")).unwrap(),
+            "content"
+        );
+        assert!(out.join("empty-dir").is_dir(), "empty dirs are reproduced");
+        assert!(
+            std::fs::symlink_metadata(out.join("alias"))
+                .unwrap()
+                .is_symlink(),
+            "symlinks stay symlinks"
+        );
+        assert!(
+            std::fs::symlink_metadata(out.join("dangling"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 
     #[test]
@@ -757,9 +917,17 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("f.md"), content).unwrap();
         }
-        assert_eq!(total_bytes(&sessions), 8);
+        // Reviewer reproduction (2026-08-09, second xhigh round): a shell
+        // command's scratch dir was never counted and never cleared, so it
+        // grew unseen and unreclaimable.
+        let scratch = sessions.join("S1/tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("build.log"), "0123456789").unwrap();
+
+        assert_eq!(total_bytes(&sessions), 18, "scratch counts toward the size");
         clear(&sessions);
         assert_eq!(total_bytes(&sessions), 0);
+        assert!(!scratch.exists(), "Clear now reclaims command scratch too");
         assert!(sessions.join("S1").exists(), "sessions survive Clear now");
     }
 }

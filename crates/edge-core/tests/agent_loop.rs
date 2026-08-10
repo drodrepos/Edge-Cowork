@@ -1992,3 +1992,84 @@ async fn deny_after_restart_discards_the_shell_tree_clone() {
     );
     h.assert_no_rejections().await;
 }
+
+/// Reviewer reproduction (2026-08-09, second xhigh round): restoring
+/// backup_fresh across a restart let the CRASH-WINDOW deny path discard a
+/// baseline for a mutation that had already executed — deleting the only
+/// copy of the user's pre-edit content. A denial cleans up only a clone
+/// whose action never ran.
+#[tokio::test]
+async fn crash_window_denial_keeps_the_baseline_of_an_executed_write() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent's edit"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "the user's original").unwrap();
+
+    h.rt.send_message("rewrite it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // The user approves and the write executes, but the app dies before the
+    // Tool result is appended: exactly the crash window. Reproduce it by
+    // logging the decision and the mutation, then reloading.
+    let request_id = h
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .expect("approval request logged");
+    h.store
+        .append(
+            &h.session_id,
+            &SessionEntry::ApprovalDecision {
+                request_id,
+                ts: 5,
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            },
+        )
+        .unwrap();
+    std::fs::write(h.grant.path().join("notes.md"), "agent's edit").unwrap();
+
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    assert!(!walkdir_files(&backups).is_empty(), "baseline was captured");
+
+    // Relaunch: resume re-asks because a write's outcome is unknown. The
+    // user, unsure whether it ran, declines.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        h.rt.resolve_approval(false, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The mutation already happened, so its baseline is the only copy of
+    // the user's original — declining must not destroy it.
+    let kept = walkdir_files(&backups);
+    assert_eq!(kept.len(), 1, "the baseline must survive: {kept:?}");
+    assert_eq!(
+        std::fs::read_to_string(&kept[0]).unwrap(),
+        "the user's original"
+    );
+    h.assert_no_rejections().await;
+}
