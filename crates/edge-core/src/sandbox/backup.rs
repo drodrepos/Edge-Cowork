@@ -141,6 +141,14 @@ impl BackupStore {
         prefix
     }
 
+    /// Whether the backup file or tree recorded under `id` still exists.
+    /// An approval can sit parked while Clear now or the 30-day GC sweeps
+    /// its baseline; executing then would carry less protection than the
+    /// card promised, so the approval path re-verifies before running.
+    pub fn contains(&self, id: &str) -> bool {
+        self.dir.join(id).exists()
+    }
+
     /// Back up `file` ahead of a mutation, according to what the index
     /// knows. Returns `None` when there is nothing to protect (the file
     /// does not pre-exist, or the session itself created it) and an error
@@ -149,6 +157,21 @@ impl BackupStore {
     /// running silently unprotected and re-cloning mutated content as the
     /// original are both wrong.
     pub fn ensure_backup(&self, file: &Path) -> Result<Option<BackupOutcome>, BackupError> {
+        self.backup_inner(file, false)
+    }
+
+    /// Like [`Self::ensure_backup`], but a recorded baseline whose file is
+    /// gone is *healed*: replaced with a fresh clone of the file's current
+    /// content. Only the approval of a "proceed without backup" card
+    /// reaches this — the user has acknowledged the pre-agent original is
+    /// unrecoverable, and protection re-arms from the version they can
+    /// still see, so the forfeit costs one card per file, not a card per
+    /// write for the rest of the session.
+    pub fn rearm_backup(&self, file: &Path) -> Result<Option<BackupOutcome>, BackupError> {
+        self.backup_inner(file, true)
+    }
+
+    fn backup_inner(&self, file: &Path, heal: bool) -> Result<Option<BackupOutcome>, BackupError> {
         let mut index = self.load_index()?;
         let key = file.to_string_lossy().into_owned();
 
@@ -161,10 +184,14 @@ impl BackupStore {
                         fresh: false,
                     }));
                 }
-                return Err(BackupError::Failed {
-                    file: file.display().to_string(),
-                    message: "its earlier backup was cleared or expired, so this change would have no restorable original".into(),
-                });
+                if !heal {
+                    return Err(BackupError::Failed {
+                        file: file.display().to_string(),
+                        message: "its earlier backup was cleared or expired, so this change would have no restorable original".into(),
+                    });
+                }
+                // Healing: fall through to clone the current content into
+                // a new unit, replacing the stale record.
             }
             None => {}
         }
@@ -197,18 +224,26 @@ impl BackupStore {
             message,
         };
 
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
-        }
-        let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-        if len > FALLBACK_COPY_CAP {
-            // Past the cap only an APFS clone (free at any size) is
-            // acceptable; a cross-volume byte copy of this magnitude would
-            // stall the card and fill the disk. Clone-or-fail, never
-            // clone-or-copy.
-            clone_only(file, &dest).map_err(fail)?;
-        } else {
-            clone_or_copy(file, &dest).map_err(fail)?;
+        let attempt = || -> Result<(), BackupError> {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| fail(e.to_string()))?;
+            }
+            let len = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+            if len > FALLBACK_COPY_CAP {
+                // Past the cap only an APFS clone (free at any size) is
+                // acceptable; a cross-volume byte copy of this magnitude
+                // would stall the card and fill the disk. Clone-or-fail,
+                // never clone-or-copy.
+                clone_only(file, &dest).map_err(fail)
+            } else {
+                clone_or_copy(file, &dest).map_err(fail)
+            }
+        };
+        if let Err(e) = attempt() {
+            // Every attempt mints a new unit, so a stranded skeleton (or a
+            // partial copy) would accumulate invisibly on each retry.
+            let _ = std::fs::remove_dir_all(self.dir.join(&unit));
+            return Err(e);
         }
 
         let id = rel.to_string_lossy().into_owned();
@@ -338,12 +373,12 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
             .flatten()
         {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let expired = match ulid::Ulid::from_string(&name) {
-                Ok(u) => u.timestamp_ms() <= cutoff_ms,
-                Err(_) => entry
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
+            let expired = match plausible_unit_ts(&name) {
+                Some(ts) => ts <= cutoff_ms,
+                // Legacy layouts age by their newest entry: nested writes
+                // never bump the ancestors' own mtimes, so the top dir's
+                // timestamp says nothing about what is inside.
+                None => newest_activity(&entry.path())
                     .map(|t| t <= cutoff_time)
                     .unwrap_or(false),
             };
@@ -360,29 +395,97 @@ pub fn gc(sessions_dir: &Path, max_age: std::time::Duration) -> u64 {
         }
 
         let scratch = session.join("tmp");
+        // Judge directory expiry BEFORE deleting anything: removing an
+        // expired file bumps its parent's mtime, which must not save the
+        // emptied dir from pruning — while a dir a live command created
+        // moments ago (still empty, about to be written into) must survive.
+        let mut dir_expired = std::collections::HashMap::new();
+        for entry in walkdir::WalkDir::new(&scratch).into_iter().flatten() {
+            if entry.file_type().is_dir() {
+                let old = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| last_activity(&m))
+                    .map(|t| t <= cutoff_time)
+                    .unwrap_or(false);
+                dir_expired.insert(entry.path().to_path_buf(), old);
+            }
+        }
         for entry in walkdir::WalkDir::new(&scratch)
             .contents_first(true)
             .into_iter()
             .flatten()
         {
             let path = entry.path();
-            if entry.file_type().is_file() {
+            let ft = entry.file_type();
+            if ft.is_file() || ft.is_symlink() {
                 let old = entry
                     .metadata()
                     .ok()
-                    .and_then(|m| m.modified().ok())
+                    .and_then(|m| last_activity(&m))
                     .map(|t| t <= cutoff_time)
                     .unwrap_or(false);
                 if old && std::fs::remove_file(path).is_ok() {
                     deleted += 1;
                 }
-            } else if entry.file_type().is_dir() && path != scratch {
-                // Only succeeds when empty; the scratch root itself stays.
-                let _ = std::fs::remove_dir(path);
+            } else if ft.is_dir() && path != scratch {
+                // Only expired dirs, and only when empty (remove_dir never
+                // takes contents); anything created after the pre-scan is
+                // absent from the map and treated as fresh. The scratch
+                // root itself always stays: it is a live session's HOME
+                // and TMPDIR.
+                if dir_expired.get(path).copied().unwrap_or(false) {
+                    let _ = std::fs::remove_dir(path);
+                }
             }
         }
     }
     deleted
+}
+
+/// A unit name is trusted as a ULID age record only when its embedded
+/// timestamp is one this app could plausibly have written — after backup
+/// stores existed at all, and no further than a day ahead of now. A legacy
+/// 26-char folder name can parse as a ULID by accident (hex is a subset of
+/// the Crockford alphabet) with a timestamp that would make it deletable
+/// on sight or immortal; implausible names age as legacy dirs instead.
+fn plausible_unit_ts(name: &str) -> Option<u64> {
+    // 2026-01-01T00:00:00Z, months before the first store could exist.
+    const STORE_EPOCH_MS: u64 = 1_767_225_600_000;
+    let ts = ulid::Ulid::from_string(name).ok()?.timestamp_ms();
+    (STORE_EPOCH_MS..=now_ms().saturating_add(86_400_000))
+        .contains(&ts)
+        .then_some(ts)
+}
+
+/// When an entry last saw activity: the newer of mtime and (on Unix)
+/// ctime. mtime alone lies in both directions — `tar -x` and `cp -p`
+/// write brand-new files carrying ancient mtimes — but every arrival
+/// bumps ctime, and nothing can backdate it.
+fn last_activity(md: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    let modified = md.modified().ok();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let ctime = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::new(md.ctime().max(0) as u64, md.ctime_nsec().max(0) as u32);
+        Some(modified.map_or(ctime, |m| m.max(ctime)))
+    }
+    #[cfg(not(unix))]
+    {
+        modified
+    }
+}
+
+/// The newest activity anywhere under a legacy unit — the unit is only as
+/// old as its youngest entry.
+fn newest_activity(root: &Path) -> Option<std::time::SystemTime> {
+    walkdir::WalkDir::new(root)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter_map(|m| last_activity(&m))
+        .max()
 }
 
 fn count_files(dir: &Path) -> u64 {
@@ -585,9 +688,11 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
 
-    /// A unit name whose ULID timestamp is far past any retention horizon.
+    /// A unit name whose ULID timestamp is just past the retention horizon
+    /// — a plausible unit this app could have written, 31 days ago.
     fn expired_unit() -> String {
-        ulid::Ulid::from_parts(0, 42).to_string()
+        let ts = now_ms() - RETENTION.as_millis() as u64 - 86_400_000;
+        ulid::Ulid::from_parts(ts, 42).to_string()
     }
 
     /// data/<id>/ is the session dir; data/ doubles as the sessions root
@@ -675,6 +780,55 @@ mod tests {
     /// Reviewer reproduction (2026-08-09): two grants named `notes` mapped
     /// to one namespace; the second file was silently never backed up and
     /// restore produced the wrong grant's content.
+    /// The user's "re-arm on override" decision (2026-08-10): approving a
+    /// "proceed without backup" card acknowledges the pre-agent original
+    /// is gone — and re-arms protection from the version still on disk.
+    /// One card per file, once; never a permanent loop.
+    #[test]
+    fn rearm_replaces_a_forfeit_baseline_with_the_current_content() {
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("report.md", "original");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+        s.ensure_backup(&file).unwrap().expect("baseline taken");
+        std::fs::write(&file, "mutated by the agent").unwrap();
+        clear(data.path());
+        s.ensure_backup(&file).expect_err("the baseline is forfeit");
+
+        // The override approval re-arms from what the user can still see.
+        let healed = s.rearm_backup(&file).unwrap().expect("re-armed");
+        assert!(healed.fresh);
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("S1/backups").join(&healed.id)).unwrap(),
+            "mutated by the agent",
+            "the new baseline is the current content, clearly not the lost original"
+        );
+        // And the loop is broken: the next mutation is protected normally.
+        let next = s.ensure_backup(&file).unwrap().expect("record healed");
+        assert_eq!(next.id, healed.id);
+        assert!(!next.fresh);
+    }
+
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): a failed
+    /// clone strands its freshly-minted unit skeleton (and any partial
+    /// copy), and every retry mints another orphan. clone_tree cleans up
+    /// after itself; ensure_backup must too.
+    #[test]
+    fn a_failed_backup_strands_no_partial_unit() {
+        use std::os::unix::fs::PermissionsExt;
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("locked.md", "unreadable");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = s.ensure_backup(&file);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        result.expect_err("an unreadable source must fail the backup");
+        let units = std::fs::read_dir(data.path().join("S1/backups"))
+            .map(|d| d.flatten().count())
+            .unwrap_or(0);
+        assert_eq!(units, 0, "a failed attempt must not strand its unit");
+    }
+
     #[test]
     fn same_named_grants_get_distinct_namespaces() {
         let data = TempDir::new().unwrap();
@@ -923,54 +1077,138 @@ mod tests {
         assert!(err.to_string().contains("cleared or expired"), "{err}");
     }
 
-    /// Reviewer reproduction (2026-08-09, third xhigh round): legacy
-    /// entries (pre-ULID layouts) must eventually be reclaimed — aged by
-    /// their own mtime, never deleted on sight, never kept forever.
+    /// Reviewer reproductions (2026-08-10, fourth xhigh round): a legacy
+    /// unit's top-level mtime misses nested writes, and tar/cp -p style
+    /// tools write brand-new files carrying ancient mtimes. Aging by the
+    /// newest activity (max of mtime and ctime, over the whole subtree)
+    /// keeps both alive; genuine age still reclaims.
     #[test]
-    fn legacy_units_age_by_mtime_and_are_reclaimed() {
+    fn legacy_units_age_by_their_newest_entry_not_the_top_dir() {
         let data = TempDir::new().unwrap();
         let sessions = data.path().join("sessions");
         let legacy = sessions.join("S1/backups/notes");
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("old.md"), "from an older build").unwrap();
+        std::fs::create_dir_all(legacy.join("reports")).unwrap();
+        std::fs::write(legacy.join("reports/q4.md"), "two days old").unwrap();
+        // The upgrade-day shape: every *mtime* in the unit is ancient (the
+        // old build set none of them fresh), but the files just arrived.
+        let ancient = SystemTime::now() - RETENTION - Duration::from_secs(86_400 * 30);
+        for p in [
+            legacy.clone(),
+            legacy.join("reports"),
+            legacy.join("reports/q4.md"),
+        ] {
+            std::fs::File::options()
+                .read(true)
+                .write(!p.is_dir())
+                .open(&p)
+                .unwrap()
+                .set_modified(ancient)
+                .unwrap();
+        }
 
-        // Fresh mtime: survives the horizon.
-        assert_eq!(gc(&sessions, RETENTION), 0);
-        assert!(legacy.join("old.md").exists(), "never deleted on sight");
+        assert_eq!(
+            gc(&sessions, RETENTION),
+            0,
+            "a unit whose entries just arrived is not expired, whatever its mtimes say"
+        );
+        assert!(legacy.join("reports/q4.md").exists());
 
-        // Backdate the directory itself past the horizon.
-        std::fs::File::open(&legacy)
-            .unwrap()
-            .set_modified(SystemTime::now() - RETENTION - Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(gc(&sessions, RETENTION), 1);
-        assert!(!legacy.exists());
+        // Genuinely old (by wall clock, not backdating): reclaimed.
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(gc(&sessions, Duration::from_millis(1)), 1);
+        assert!(!legacy.exists(), "legacy units must not be immortal");
     }
 
-    /// Reviewer reproduction (2026-08-09, third xhigh round): scratch was
-    /// counted by the size line but no retention ever applied to it. The GC
-    /// now reclaims expired scratch files while the tmp dir itself — a live
-    /// session's HOME and TMPDIR — always survives.
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): a legacy
+    /// folder name of 26 Crockford-alphabet chars (hex names qualify)
+    /// parses as a ULID with a bogus timestamp — deletable on sight or
+    /// immortal. Only plausible timestamps are trusted as age records.
     #[test]
-    fn expired_scratch_files_are_reclaimed_but_the_dir_survives() {
+    fn a_lookalike_ulid_name_ages_as_a_legacy_dir() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        // Decodes to timestamp zero: implausible, so it ages as legacy.
+        let ancient_name = sessions.join("S1/backups/00000000000000000000000000");
+        // Decodes to year ~10889: implausible, so not immortal either.
+        let future_name = sessions.join("S1/backups/7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+        for unit in [&ancient_name, &future_name] {
+            std::fs::create_dir_all(unit).unwrap();
+            std::fs::write(unit.join("doc.md"), "day-old backup").unwrap();
+        }
+
+        assert_eq!(
+            gc(&sessions, RETENTION),
+            0,
+            "a fresh unit must not be deleted on sight over its name"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+        assert_eq!(gc(&sessions, Duration::from_millis(1)), 2);
+        assert!(!ancient_name.exists());
+        assert!(
+            !future_name.exists(),
+            "a far-future name must not immortalize"
+        );
+    }
+
+    /// Third-round reproduction, tightened by the fourth: scratch needs
+    /// real retention, but aged by wall clock (newest of mtime/ctime), and
+    /// the sweep must not delete what a live command just made.
+    #[test]
+    fn expired_scratch_is_reclaimed_but_fresh_work_and_the_root_survive() {
         let data = TempDir::new().unwrap();
         let sessions = data.path().join("sessions");
         let scratch = sessions.join("S1/tmp");
         std::fs::create_dir_all(scratch.join("sub")).unwrap();
         std::fs::write(scratch.join("sub/old.log"), "stale").unwrap();
+        // A symlink expires like a file (fourth round: is_file() skipped
+        // them, so symlink farms kept their dirs non-empty forever).
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("old.log", scratch.join("sub/link")).unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        // What a live command created moments ago — a still-empty staging
+        // dir and a fresh file — must survive the sweep (fourth round: any
+        // empty dir was removed regardless of age). The 200ms retention
+        // sits well clear of both ages, so parallel-test jitter cannot tip
+        // fresh items over the horizon.
+        std::fs::create_dir_all(scratch.join("stage")).unwrap();
         std::fs::write(scratch.join("recent.log"), "fresh").unwrap();
-        let old = SystemTime::now() - RETENTION - Duration::from_secs(60);
+
+        let reaped = gc(&sessions, Duration::from_millis(200));
+        assert!(reaped >= 1, "the expired file goes");
+        assert!(!scratch.join("sub").exists(), "emptied expired dirs prune");
+        assert!(scratch.join("recent.log").exists());
+        assert!(
+            scratch.join("stage").exists(),
+            "a fresh empty dir is a live command's staging area, not garbage"
+        );
+        assert!(scratch.exists(), "the scratch root must survive");
+    }
+
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): `tar -x` and
+    /// `cp -p` write brand-new scratch files with ancient mtimes; the next
+    /// launch GC deleted them the day they were born. ctime says when they
+    /// actually arrived, and nothing can backdate it.
+    #[test]
+    fn scratch_written_yesterday_with_an_ancient_mtime_survives() {
+        let data = TempDir::new().unwrap();
+        let sessions = data.path().join("sessions");
+        let scratch = sessions.join("S1/tmp");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let extracted = scratch.join("fixture.csv");
+        std::fs::write(&extracted, "archived content").unwrap();
         std::fs::File::options()
             .write(true)
-            .open(scratch.join("sub/old.log"))
+            .open(&extracted)
             .unwrap()
-            .set_modified(old)
+            .set_modified(SystemTime::now() - RETENTION - Duration::from_secs(86_400 * 300))
             .unwrap();
 
-        assert_eq!(gc(&sessions, RETENTION), 1);
-        assert!(!scratch.join("sub").exists(), "emptied scratch dirs prune");
-        assert!(scratch.join("recent.log").exists());
-        assert!(scratch.exists(), "the scratch root must survive");
+        assert_eq!(
+            gc(&sessions, RETENTION),
+            0,
+            "a file that just entered scratch is not expired, whatever its mtime says"
+        );
+        assert!(extracted.exists());
     }
 
     #[test]

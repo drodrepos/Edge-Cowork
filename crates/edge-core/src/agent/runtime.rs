@@ -773,9 +773,7 @@ impl SessionRuntime {
             paused_after,
             backup_id,
             backup_fresh,
-            // Approving a card that carries a backup error IS the override;
-            // nothing extra to do here — the backup was simply never taken.
-            backup_error: _,
+            backup_error,
             escalation,
         }) = self.pending.take()
         else {
@@ -828,6 +826,31 @@ impl SessionRuntime {
             }
             match tool {
                 Some(t) => {
+                    // Re-arm on override (the user's 2026-08-10 decision):
+                    // approving a card whose backup failed — or whose
+                    // baseline vanished while the card sat parked (Clear
+                    // now, 30-day expiry) — takes a fresh baseline of the
+                    // file's current content before the write runs. The
+                    // pre-agent original is acknowledged gone; protection
+                    // restarts from the version the user can still see, so
+                    // a forfeit costs one card per file, never a permanent
+                    // loop, and an approval never executes with less
+                    // protection than its card implied. Best-effort: the
+                    // user said "proceed", and a re-arm failure will
+                    // surface on the next mutation's card anyway.
+                    if !t.clones_grant_tree() {
+                        let stale = backup_error.is_some()
+                            || backup_id
+                                .as_ref()
+                                .is_some_and(|id| !self.ctx.backup.contains(id));
+                        if stale {
+                            for raw in t.mutation_targets(&call.arguments) {
+                                if let Ok(resolved) = self.ctx.guard.resolve(&raw) {
+                                    let _ = self.ctx.backup.rearm_backup(&resolved);
+                                }
+                            }
+                        }
+                    }
                     // An approved escalation card runs without confinement —
                     // the user lifted that boundary for this one command.
                     let opts = ExecOpts {

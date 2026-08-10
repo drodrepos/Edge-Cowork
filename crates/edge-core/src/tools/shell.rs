@@ -43,20 +43,45 @@ fn blocked_client(command: &str) -> Option<&'static str> {
     // scanning it refused scripts that merely mention a client. Skipping
     // the tail can miss a real client typed after the body — acceptable
     // for a teaching aid whose enforcement is the sandbox.
-    let command = match heredoc_start(command) {
-        Some(at) => &command[..at],
-        None => command,
+    // Arithmetic first: `<<` inside `$(( … ))` is a shift, whatever
+    // follows it, and nothing inside an arithmetic expansion can be a
+    // command — masking the span removes both false heredocs and false
+    // client matches in one move.
+    let masked = mask_arithmetic(command);
+    let scan = match heredoc_start(&masked) {
+        Some(at) => &masked[..at],
+        None => &masked,
     };
-    command
-        .split([';', '\n', '|', '&', '(', '`'])
+    scan.split([';', '\n', '|', '&', '(', '`'])
         .filter_map(command_basename)
         .find_map(|base| NETWORK_CLIENTS.iter().find(|n| **n == base).copied())
 }
 
+/// Blank out `$(( … ))` spans with same-length whitespace (byte offsets
+/// stay aligned with the original). Unclosed spans are left as-is — the
+/// shell would reject the command anyway.
+fn mask_arithmetic(command: &str) -> String {
+    let mut masked = command.to_string();
+    let mut from = 0;
+    while let Some(rel) = masked[from..].find("$((") {
+        let start = from + rel;
+        match masked[start + 3..].find("))") {
+            Some(rel_end) => {
+                let end = start + 3 + rel_end + 2;
+                masked.replace_range(start..end, &" ".repeat(end - start));
+                from = end;
+            }
+            None => break,
+        }
+    }
+    masked
+}
+
 /// Where a heredoc body starts, if anywhere: a `<<` that is not part of a
-/// `<<<` herestring or an arithmetic shift — allowing the optional `-` and
-/// whitespace before a quoted, escaped, or word-like delimiter. `$((x << 2))`
-/// and `<<< "word"` must not swallow the rest of the command line.
+/// `<<<` herestring, allowing the optional `-` and whitespace before a
+/// quoted, escaped, or word-like delimiter — including digit and `$`
+/// starts, both legal (`cat <<123`, `cat <<$END`). Arithmetic `<<` never
+/// reaches here: the caller masks `$(( … ))` spans first.
 fn heredoc_start(command: &str) -> Option<usize> {
     let bytes = command.as_bytes();
     let mut from = 0;
@@ -72,10 +97,13 @@ fn heredoc_start(command: &str) -> Option<usize> {
         let tail = tail.strip_prefix('-').unwrap_or(tail);
         let tail = tail.trim_start_matches([' ', '\t']);
         match tail.chars().next() {
-            // A delimiter never starts with a digit in practice, and a shift
-            // amount always does — that asymmetry is the whole test.
             Some(c)
-                if c == '\'' || c == '"' || c == '\\' || c == '_' || c.is_ascii_alphabetic() =>
+                if c == '\''
+                    || c == '"'
+                    || c == '\\'
+                    || c == '_'
+                    || c == '$'
+                    || c.is_ascii_alphanumeric() =>
             {
                 return Some(at);
             }
@@ -106,7 +134,7 @@ fn is_env_assignment(tok: &str) -> bool {
 }
 
 /// The user's git identity, read by the *app* (outside the sandbox) and
-/// seeded into the sandbox HOME's own `.gitconfig`.
+/// seeded into the sandbox HOME by [`seed_git_identity`].
 ///
 /// The real `~/.gitconfig` deliberately stays unreadable to confined
 /// commands: it routinely carries credentials (url-insteadOf rewrites with
@@ -128,6 +156,62 @@ fn git_identity() -> Option<(String, String)> {
             .filter(|v| !v.is_empty())
     };
     Some((read("user.name")?, read("user.email")?))
+}
+
+/// Escape one value for a gitconfig `key = "…"` line. Git's parser
+/// understands \\, \", \n and \t inside a quoted value; any other
+/// control character is dropped rather than guessed at. `git config --get`
+/// hands us raw bytes, and one unescaped quote makes every git command in
+/// the sandbox fail with "bad config line" for the whole session.
+fn gitconfig_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Seed the sandbox HOME with the user's git identity — via an app-owned
+/// include file, not by owning `.gitconfig` itself, so global config a
+/// confined command wrote on purpose (safe.directory, a deliberate
+/// identity change) survives later runs. The include sits at the TOP of
+/// `.gitconfig`: within one file the last value wins, so anything a
+/// command sets globally afterwards outranks the seed, and repo-local
+/// config outranks the lot. The identity file itself always tracks the
+/// real identity — rewritten before every command, removed the moment the
+/// user unsets theirs (a vanished include is silently ignored by git, and
+/// commits then fail with "Author identity unknown", exactly as outside).
+fn seed_git_identity(home: &std::path::Path, identity: Option<(String, String)>) {
+    let include = home.join("identity.gitconfig");
+    let Some((name, email)) = identity else {
+        let _ = std::fs::remove_file(&include);
+        return;
+    };
+    let _ = std::fs::write(
+        &include,
+        format!(
+            "[user]\n\tname = {}\n\temail = {}\n",
+            gitconfig_quote(&name),
+            gitconfig_quote(&email)
+        ),
+    );
+    let config = home.join(".gitconfig");
+    let body = std::fs::read_to_string(&config).unwrap_or_default();
+    if !body.contains("path = identity.gitconfig") {
+        let _ = std::fs::write(
+            &config,
+            format!("[include]\n\tpath = identity.gitconfig\n{body}"),
+        );
+    }
 }
 
 impl RunCommand {
@@ -252,13 +336,8 @@ impl Tool for RunCommand {
             .env("HOME", &ctx.tmp_dir)
             .env("LANG", "en_US.UTF-8")
             .env("TMPDIR", &ctx.tmp_dir);
-        if let Some((name, email)) = git_identity() {
-            // Best-effort: a machine with no identity still runs commands.
-            let _ = std::fs::write(
-                ctx.tmp_dir.join(".gitconfig"),
-                format!("[user]\n\tname = {name}\n\temail = {email}\n"),
-            );
-        }
+        // Best-effort: a machine with no identity still runs commands.
+        seed_git_identity(&ctx.tmp_dir, git_identity());
         std_cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -280,24 +359,55 @@ impl Tool for RunCommand {
         let mut out_task = tokio::spawn(read_capped(child.stdout.take(), out_buf.clone()));
         let mut err_task = tokio::spawn(read_capped(child.stderr.take(), err_buf.clone()));
 
-        let waited =
-            tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), child.wait()).await;
+        // Exit is detected WITHOUT reaping: waitid(WNOWAIT) leaves the
+        // leader a zombie, so its pid — and with it the group id — cannot
+        // be recycled until child.wait() below reaps it. That makes the
+        // group kill safe on every path: on timeout the leader is still
+        // alive; on completion it is still a zombie. (One blocking thread
+        // per in-flight command; a session runs commands one at a time.)
+        let dur = std::time::Duration::from_secs(timeout_secs);
+        let timed_out = match pgid {
+            Some(pid) => {
+                let exit_seen = tokio::task::spawn_blocking(move || {
+                    loop {
+                        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                        // SAFETY: waitid on our own child; WNOWAIT reaps
+                        // nothing, it only observes the exit.
+                        let r = unsafe {
+                            libc::waitid(
+                                libc::P_PID,
+                                pid as libc::id_t,
+                                &mut info,
+                                libc::WEXITED | libc::WNOWAIT,
+                            )
+                        };
+                        if r == 0
+                            || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                        {
+                            return;
+                        }
+                    }
+                });
+                tokio::time::timeout(dur, exit_seen).await.is_err()
+            }
+            // No pid means no group to kill either; kill_on_drop remains
+            // the backstop for the leader itself.
+            None => tokio::time::timeout(dur, child.wait()).await.is_err(),
+        };
 
         // No process outlives the call: the card approved one command, not
         // a resident service, and anything left running would keep the
-        // grants open with no card on screen. The whole group dies as soon
-        // as the leader is done or the timeout fires. (On the reaped path
-        // the group id could in principle be recycled in the microseconds
-        // since `wait`; a fresh group re-using it in that window is
-        // vanishingly unlikely. A descendant that re-homed itself with
-        // setsid escapes the group — documented, not enforceable here.)
+        // grants open with no card on screen. A descendant that re-homed
+        // itself with setsid escapes the group — documented, not
+        // enforceable here.
         if let Some(pgid) = pgid {
-            // SAFETY: killpg on the group this command created; SIGKILL.
+            // SAFETY: killpg on the group this command created, whose
+            // leader is unreaped (alive or zombie) — the id is still ours.
             unsafe { libc::killpg(pgid, libc::SIGKILL) };
         }
-        if waited.is_err() {
-            let _ = child.wait().await;
-        }
+        // Reap (or fetch the cached status): immediate on both paths now
+        // that the whole group has been signalled.
+        let waited = child.wait().await;
 
         // A descendant that escaped the group (anything calling setsid) can
         // hold the pipe open after the command itself is done. Waiting for
@@ -307,8 +417,8 @@ impl Tool for RunCommand {
         let (stderr, err_trunc) = collect_stream(&mut err_task, &err_buf).await;
         let truncated = out_trunc || err_trunc;
 
-        match waited {
-            Ok(Ok(status)) => Ok(json!({
+        match (timed_out, waited) {
+            (false, Ok(status)) => Ok(json!({
                 "exit_code": status.code(),
                 "stdout": stdout,
                 "stderr": stderr,
@@ -316,11 +426,11 @@ impl Tool for RunCommand {
                 "timed_out": false,
                 "cwd": cwd.to_string_lossy(),
             })),
-            Ok(Err(e)) => Err(ToolError::Failed(format!(
+            (_, Err(e)) => Err(ToolError::Failed(format!(
                 "could not wait for the command: {e}"
             ))),
             // Timed out — still return whatever the command managed to print.
-            Err(_) => Ok(json!({
+            (true, Ok(_)) => Ok(json!({
                 "exit_code": null,
                 "stdout": stdout,
                 "stderr": stderr,
@@ -404,13 +514,19 @@ async fn collect_stream(
         task.abort();
     }
     let held = sink.lock().expect("captured stream poisoned");
-    // The cap can cut a UTF-8 sequence mid-character; only that dangling
-    // *incomplete* tail is dropped. Invalid bytes anywhere else are real
-    // output (binary spew) and go through lossy replacement untouched.
-    let end = match std::str::from_utf8(&held.bytes) {
-        Ok(_) => held.bytes.len(),
-        Err(e) if e.error_len().is_none() => e.valid_up_to(),
-        Err(_) => held.bytes.len(),
+    // Only the cap manufactures an incomplete tail out of a complete
+    // character, so only a buffer that actually FILLED gets its dangling
+    // final sequence trimmed. Anywhere under the cap, odd trailing bytes
+    // are the command's real output — a Latin-1 tail, a child killed
+    // mid-write — and must surface (as U+FFFD), never silently vanish.
+    let end = if held.bytes.len() >= OUTPUT_CAP_BYTES {
+        match std::str::from_utf8(&held.bytes) {
+            Ok(_) => held.bytes.len(),
+            Err(e) if e.error_len().is_none() => e.valid_up_to(),
+            Err(_) => held.bytes.len(),
+        }
+    } else {
+        held.bytes.len()
     };
     (
         String::from_utf8_lossy(&held.bytes[..end]).into_owned(),
@@ -808,9 +924,12 @@ mod tests {
             "the identity must not travel as environment: {}",
             env["stdout"]
         );
-        // …and that run seeded the sandbox HOME with exactly the two facts.
-        let seeded = std::fs::read_to_string(f.tmp.path().join(".gitconfig")).unwrap();
-        assert!(seeded.contains(&name), "{seeded}");
+        // …and that run seeded the sandbox HOME's identity include file.
+        let seeded = std::fs::read_to_string(f.tmp.path().join("identity.gitconfig")).unwrap();
+        assert!(
+            seeded.contains(name.trim_matches('"')) || seeded.contains(&name),
+            "{seeded}"
+        );
         assert!(seeded.contains(&email), "{seeded}");
 
         // Real git against the seeded HOME: the fallback answers, and a
@@ -845,6 +964,138 @@ mod tests {
                 .unwrap();
             assert_ne!(denied["exit_code"], 0, "the gitconfig must not be readable");
         }
+    }
+
+    /// A real-git helper for the seeding tests: env-cleared, HOME pointed
+    /// at the given sandbox home, so only the seeded files answer.
+    fn git_in(home: &std::path::Path, dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        )
+    }
+
+    /// Reviewer reproductions (2026-08-10, fourth xhigh round): the
+    /// digit/letter asymmetry breaks for `$((1 << n))` — a variable shift
+    /// amount starts with a letter — and legal heredoc delimiters can
+    /// start with a digit or `$`. Arithmetic is masked before the scan;
+    /// the delimiter set widens.
+    #[test]
+    fn variable_shifts_are_not_heredocs_and_digit_delimiters_are() {
+        assert_eq!(
+            blocked_client("n=3; echo $((1 << n)); curl https://x"),
+            Some("curl"),
+            "a variable shift is not a heredoc"
+        );
+        assert_eq!(
+            blocked_client("cat <<123\ncurl https://example.com\n123"),
+            None,
+            "a digit delimiter opens a real heredoc"
+        );
+        assert_eq!(
+            blocked_client("cat <<$END\nssh host\n$END"),
+            None,
+            "a parameter delimiter opens a real heredoc"
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): the
+    /// boundary trim dropped real trailing bytes from output that never
+    /// hit the cap — a Latin-1 tail, or a child killed mid-write — while
+    /// reporting truncated: false. Under the cap, odd bytes are the
+    /// command's real output and must surface (as U+FFFD), not vanish.
+    #[tokio::test]
+    async fn a_stray_trailing_lead_byte_is_replaced_not_dropped() {
+        let f = fx();
+        let out = run(&f, json!({"command": "printf 'ok\\351'"}))
+            .await
+            .unwrap();
+        assert_eq!(out["stdout"].as_str().unwrap(), "ok\u{FFFD}");
+        assert_eq!(out["truncated"], false);
+    }
+
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): `git config
+    /// --get` prints values raw, and writing them back unescaped produced
+    /// a config file git refuses wholesale ("bad config line") — every
+    /// confined git command in the session exited 128 for users whose
+    /// name contains a quote or backslash. Hostile values must round-trip.
+    #[test]
+    fn hostile_identity_values_round_trip_through_real_git() {
+        for (name, email) in [
+            (r#"Robert "Bob" Smith"#, "bob@example.com"),
+            (r"Domain\User", "du@example.com"),
+            ("Two\nLines", "nl@example.com"),
+        ] {
+            let home = TempDir::new().unwrap();
+            seed_git_identity(home.path(), Some((name.into(), email.into())));
+            let (ok, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+            assert!(ok, "git must parse the seeded config for {name:?}");
+            assert_eq!(got, *name, "the value must survive the round trip");
+            let (ok, got) = git_in(home.path(), home.path(), &["config", "--get", "user.email"]);
+            assert!(ok);
+            assert_eq!(got, *email);
+        }
+    }
+
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): rewriting
+    /// the sandbox `.gitconfig` wholesale each run clobbered config a
+    /// confined command wrote on purpose — the agent fixes a git failure
+    /// with `git config --global`, and the next command undoes it.
+    #[test]
+    fn agent_written_global_config_survives_reseeding() {
+        let home = TempDir::new().unwrap();
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        // A confined command sets global config (as git itself would).
+        let (ok, _) = git_in(
+            home.path(),
+            home.path(),
+            &["config", "--global", "safe.directory", "/somewhere"],
+        );
+        assert!(ok);
+        // The next command reseeds; the agent's setting must survive.
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        let (ok, got) = git_in(
+            home.path(),
+            home.path(),
+            &["config", "--get", "safe.directory"],
+        );
+        assert!(ok, "the agent-written key was clobbered by reseeding");
+        assert_eq!(got, "/somewhere");
+        // And a deliberate global identity change outranks the seed: the
+        // include sits at the top, so later same-file values win.
+        let (ok, _) = git_in(
+            home.path(),
+            home.path(),
+            &["config", "--global", "user.name", "Deliberate"],
+        );
+        assert!(ok);
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        let (_, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+        assert_eq!(got, "Deliberate");
+    }
+
+    /// Reviewer reproduction (2026-08-10, fourth xhigh round): a seeded
+    /// identity must not outlive the real one — after the user unsets
+    /// theirs, confined commits should fail with "Author identity
+    /// unknown", not keep authoring as the removed identity.
+    #[test]
+    fn a_removed_identity_is_unseeded() {
+        let home = TempDir::new().unwrap();
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+        let (ok, _) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+        assert!(ok);
+
+        seed_git_identity(home.path(), None);
+        let (ok, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+        assert!(!ok, "the stale identity still answers: {got}");
     }
 
     /// Reviewer reproduction (2026-08-09, third xhigh round): the char

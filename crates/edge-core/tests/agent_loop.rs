@@ -1594,6 +1594,150 @@ async fn approved_write_backs_up_the_original_first() {
     h.assert_no_rejections().await;
 }
 
+/// Reviewer reproduction (2026-08-10, fourth xhigh round) plus the user's
+/// "re-arm on override" decision: after Settings "Clear now", the first
+/// mutation of a previously-backed-up file raises the override card ONCE.
+/// Approving it re-takes a baseline of the file's current content, so the
+/// next mutation is protected normally — never a card per write for the
+/// rest of the session with no way out.
+#[tokio::test]
+async fn override_approval_rearms_the_baseline_instead_of_looping() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("notes.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "v1"})),
+            MockTurn::text("One."),
+            MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "v2"})),
+            MockTurn::text("Two."),
+            MockTurn::tool_call("w3", "write_file", &json!({"path": path, "content": "v3"})),
+            MockTurn::text("Three."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "original").unwrap();
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+
+    // Turn 1: a normally protected write.
+    h.rt.send_message("edit 1").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    h.drain_events();
+
+    // The user presses Settings > Clear now mid-session.
+    std::fs::remove_dir_all(session_dir.join("backups")).unwrap();
+
+    // Turn 2: the forfeit surfaces — once.
+    h.rt.send_message("edit 2").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let err = h.drain_events().iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest { backup_error, .. } => backup_error.clone(),
+        _ => None,
+    });
+    assert!(
+        err.expect("the forfeit rides the card")
+            .contains("cleared or expired"),
+        "the card explains what was lost"
+    );
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("notes.md")).unwrap(),
+        "v2"
+    );
+    h.drain_events();
+
+    // Turn 3: protection re-armed — an ordinary card, not the error card.
+    h.rt.send_message("edit 3").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let entry = h.entries();
+    let (backup_id, backup_fresh, backup_error) = entry
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                backup_id,
+                backup_fresh,
+                backup_error,
+                ..
+            } => Some((backup_id.clone(), *backup_fresh, backup_error.clone())),
+            _ => None,
+        })
+        .expect("turn 3 raised a card");
+    assert_eq!(backup_error, None, "the loop must be broken");
+    let backup_id = backup_id.expect("turn 3 is protected by the re-armed baseline");
+    assert!(!backup_fresh, "the healed record is reused, not re-cloned");
+    assert_eq!(
+        std::fs::read_to_string(session_dir.join("backups").join(&backup_id)).unwrap(),
+        "v1",
+        "the re-armed baseline is the content the override card saw"
+    );
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-10, fourth xhigh round, PLAUSIBLE): a
+/// card can sit parked while its baseline crosses the 30-day horizon or a
+/// Clear now sweeps it — approval would then execute with less protection
+/// than the card promised. The approval re-verifies and re-arms first.
+#[tokio::test]
+async fn a_baseline_lost_while_parked_is_rearmed_on_approval() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("notes.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "v1"})),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "original").unwrap();
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+
+    h.rt.send_message("edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    // While the card is parked, the baseline vanishes (Clear now / expiry).
+    std::fs::remove_dir_all(session_dir.join("backups")).unwrap();
+
+    assert_eq!(
+        h.rt.resolve_approval(true, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("notes.md")).unwrap(),
+        "v1"
+    );
+    // The re-arm cloned the pre-write content before the write ran.
+    let held: Vec<String> = walkdir_files(&session_dir.join("backups"))
+        .iter()
+        .map(|p| std::fs::read_to_string(p).unwrap())
+        .collect();
+    assert_eq!(
+        held,
+        vec!["original".to_string()],
+        "approval re-armed the baseline before executing the write"
+    );
+    h.assert_no_rejections().await;
+}
+
 /// A failed backup is never a silent skip: the card carries the error,
 /// approving it is the explicit override — and even a rule-covered write
 /// that would have run unattended is forced back onto a card.

@@ -88,8 +88,21 @@ export function ApprovalCard({
       {request.backupError != null ? (
         <p className="ec-card__warn">
           <AlertTriangle size={13} strokeWidth={1.75} />
-          This file couldn’t be backed up first — allowing changes it with no
-          copy to restore.
+          {request.tier === "shell" ? (
+            // A tree clone failed; nothing is retaken on approval.
+            <>
+              These folders couldn’t be backed up first — allowing runs the
+              command with no copy to restore.
+            </>
+          ) : (
+            // Re-arm on override: approving retakes a backup of the file as
+            // it is right now, so the loss is bounded to this one card.
+            <>
+              This file couldn’t be backed up first. Allowing takes a new backup
+              of its current version and proceeds; the original can’t be
+              restored.
+            </>
+          )}
         </p>
       ) : null}
 
