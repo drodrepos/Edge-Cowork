@@ -31,6 +31,10 @@ pub struct PendingApproval {
     pub backup_error: Option<String>,
     /// Carried from the logged request: approving lifts this boundary.
     pub escalation: Option<String>,
+    /// Carried from the logged request: the clone this request took, and
+    /// whether it took it exclusively — so a deny after restart can discard.
+    pub backup_id: Option<String>,
+    pub backup_fresh: bool,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -83,6 +87,8 @@ struct Request {
     paused_after: Option<u32>,
     backup_error: Option<String>,
     escalation: Option<String>,
+    backup_id: Option<String>,
+    backup_fresh: bool,
     call: Option<ToolCall>,
 }
 
@@ -207,7 +213,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 summary,
                 risk,
                 paused_after,
-                backup_id: _,
+                backup_id,
+                backup_fresh,
                 backup_error,
                 escalation,
             } => {
@@ -237,6 +244,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     paused_after: *paused_after,
                     backup_error: backup_error.clone(),
                     escalation: escalation.clone(),
+                    backup_id: backup_id.clone(),
+                    backup_fresh: *backup_fresh,
                     call: index.map(|i| turn_calls[i].clone()),
                 });
             }
@@ -288,6 +297,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 paused_after: r.paused_after,
                 backup_error: r.backup_error.clone(),
                 escalation: r.escalation.clone(),
+                backup_id: r.backup_id.clone(),
+                backup_fresh: r.backup_fresh,
                 decided: decisions.get(&r.id).cloned(),
             })
         })
@@ -419,6 +430,7 @@ mod tests {
             risk: RiskTier::Write,
             paused_after: None,
             backup_id: None,
+            backup_fresh: false,
             backup_error: None,
             escalation: None,
         }

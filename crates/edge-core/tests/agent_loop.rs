@@ -659,6 +659,7 @@ async fn crash_window_read_reruns_silently() {
                 risk: RiskTier::Read,
                 paused_after: None,
                 backup_id: None,
+                backup_fresh: false,
                 backup_error: None,
                 escalation: None,
             },
@@ -758,6 +759,7 @@ async fn crash_window_write_reasks_the_user() {
                 risk: RiskTier::Write,
                 paused_after: None,
                 backup_id: None,
+                backup_fresh: false,
                 backup_error: None,
                 escalation: None,
             },
@@ -851,6 +853,7 @@ async fn crash_window_denied_completes_the_record() {
                 risk: RiskTier::Write,
                 paused_after: None,
                 backup_id: None,
+                backup_fresh: false,
                 backup_error: None,
                 escalation: None,
             },
@@ -1293,6 +1296,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             risk: RiskTier::Write,
             paused_after: None,
             backup_id: None,
+            backup_fresh: false,
             backup_error: None,
             escalation: None,
         },
@@ -1323,6 +1327,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             risk: RiskTier::Write,
             paused_after: Some(20),
             backup_id: None,
+            backup_fresh: false,
             backup_error: None,
             escalation: None,
         },
@@ -1442,6 +1447,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             risk: RiskTier::Write,
             paused_after: None,
             backup_id: None,
+            backup_fresh: false,
             backup_error: None,
             escalation: None,
         },
@@ -1504,6 +1510,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 risk: RiskTier::Delete,
                 paused_after: None,
                 backup_id: None,
+                backup_fresh: false,
                 backup_error: None,
                 escalation: None,
             },
@@ -1936,4 +1943,52 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             .trim(),
         "escaped"
     );
+}
+
+/// Reviewer reproduction (2026-08-09): replay dropped the logged backup_id,
+/// so denying a shell card AFTER a restart could not discard the tree clone
+/// — a full copy of every granted folder, taken for a command the user then
+/// refused, lingered for 30 days. Persisting backup_id/backup_fresh lets the
+/// post-restart deny clean it up.
+#[tokio::test]
+async fn deny_after_restart_discards_the_shell_tree_clone() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("s1", "run_command", &json!({"command": "echo hi"})),
+            MockTurn::text("Understood."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    std::fs::write(h.grant.path().join("f.md"), "x").unwrap();
+
+    h.rt.send_message("run").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    assert!(!walkdir_files(&backups).is_empty(), "tree clone taken");
+
+    // Simulate quitting on the parked card and relaunching.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // Deny the restored card — the clone the refused command caused must go.
+    assert_eq!(
+        h.rt.resolve_approval(false, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        walkdir_files(&backups).is_empty(),
+        "the refused command's tree clone must be discarded after restart"
+    );
+    h.assert_no_rejections().await;
 }

@@ -307,11 +307,17 @@ fn build_runtime(
         state.root.session_dir(session_id),
         guard.roots().to_vec(),
     ));
+    // TMPDIR is per session, not app-global: a confined command's card
+    // promises reads and writes only in this task's folders, so two tasks
+    // must not share a scratch space one could stage data into for the
+    // other to pick up. Lives and dies with the session dir.
+    let tmp_dir = state.root.session_dir(session_id).join("tmp");
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| AppError::Message(e.to_string()))?;
     let ctx = ToolCtx {
         guard,
         trasher: Arc::new(SystemTrasher),
         backup,
-        tmp_dir: state.root.tmp_dir(),
+        tmp_dir,
     };
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

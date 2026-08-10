@@ -28,6 +28,14 @@ paused_after?: number,
  */
 backup_id?: string, 
 /**
+ * True when THIS request took the clone (vs. an earlier approved
+ * mutation having captured a shared baseline). Persisted so a
+ * deny after a restart can still discard a clone it exclusively
+ * caused — a tree clone is always exclusive, so this is what stops
+ * a refused shell command's full-folder copy from lingering.
+ */
+backup_fresh?: boolean, 
+/**
  * Set when the backup could not be taken. Approving a card that
  * carries this is the explicit "proceed without backup" override —
  * the write is otherwise blocked, never silently unprotected.

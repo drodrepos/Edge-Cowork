@@ -170,12 +170,12 @@ impl SessionRuntime {
                     remaining: replayed.unresolved_calls.clone(),
                     prior_decision: a.decided.map(|d| d.decision),
                     paused_after: a.paused_after,
-                    // Freshness is unknowable after a restart, so a denial
-                    // then keeps the clone (bounded residue; the GC gets it)
-                    // rather than risking a baseline some earlier approved
-                    // mutation captured.
-                    backup_id: None,
-                    backup_fresh: false,
+                    // Restored from the log: a denial after restart can now
+                    // discard a clone this request exclusively took (always
+                    // true for a shell tree clone), instead of stranding a
+                    // full-folder copy of a refused command for 30 days.
+                    backup_id: a.backup_id,
+                    backup_fresh: a.backup_fresh,
                     backup_error: a.backup_error,
                     escalation: a.escalation,
                 }),
@@ -644,14 +644,22 @@ impl SessionRuntime {
                     let escalation = tool.preflight(&call.arguments, &self.ctx).await;
                     // Shell children bypass PathGuard; the pre-command tree
                     // clone closes that gap. Fresh always: on deny it is
-                    // discarded like any clone the denied request caused.
+                    // discarded like any clone the denied request caused. Run
+                    // off the async worker — a non-APFS grant is a real
+                    // recursive copy, and blocking the executor would freeze
+                    // every session, not just this card.
                     if tool.clones_grant_tree() {
-                        match self.ctx.backup.clone_tree(&new_id()) {
-                            Ok(id) => {
+                        let backup = self.ctx.backup.clone();
+                        let label = new_id();
+                        let cloned =
+                            tokio::task::spawn_blocking(move || backup.clone_tree(&label)).await;
+                        match cloned {
+                            Ok(Ok(id)) => {
                                 backup_id = Some(id);
                                 backup_fresh = true;
                             }
-                            Err(e) => backup_error = Some(e.to_string()),
+                            Ok(Err(e)) => backup_error = Some(e.to_string()),
+                            Err(e) => backup_error = Some(format!("backup task failed: {e}")),
                         }
                     }
                     let request_id = new_id();
@@ -667,6 +675,7 @@ impl SessionRuntime {
                             risk: tier,
                             paused_after,
                             backup_id: backup_id.clone(),
+                            backup_fresh,
                             backup_error: backup_error.clone(),
                             escalation: escalation.clone(),
                         },

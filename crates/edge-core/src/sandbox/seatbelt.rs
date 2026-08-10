@@ -15,11 +15,15 @@
 //! `sandbox-exec` is deprecated-but-functional; the profiles get a
 //! regression pass on every macOS release (plan: deprecated-API duty).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-/// Read-only files legitimate tools commonly need. Deliberately short;
-/// growth requires a reason, not a convenience.
-const READ_ONLY_HOME_FILES: &[&str] = &[".gitconfig"];
+/// The classic top-level symlinks into `/private`. A path spelled `/var/…`
+/// or `/tmp/…` needs `readlink` (metadata) on the symlink itself to resolve
+/// to its `/private` target; without these, a grant or TMPDIR reached
+/// through one is silently denied. Allowing readlink on a public shim leaks
+/// nothing — it is not a stat of any user file.
+const SYSTEM_SYMLINKS: &[&str] = &["/etc", "/tmp", "/var"];
 
 /// System subtrees needed to load and run ordinary binaries.
 const SYSTEM_READ_SUBPATHS: &[&str] = &[
@@ -61,14 +65,18 @@ fn sbpl_string(path: &Path) -> Result<String, SeatbeltError> {
     Ok(format!("\"{s}\""))
 }
 
+/// Directory ancestors of `path` between it and the root — the dirs whose
+/// lookup permission a command needs to resolve *to* `path`, and nothing
+/// below them.
+fn ancestor_dirs(path: &Path) -> impl Iterator<Item = &Path> {
+    path.ancestors()
+        .skip(1)
+        .take_while(|p| *p != Path::new("/") && !p.as_os_str().is_empty())
+}
+
 /// Build the profile for one command run: `roots` are the session's granted
-/// folders (canonical), `tmp_dir` the app-owned TMPDIR, `home` the user's
-/// home (for the read-only allowlist).
-pub fn build_profile(
-    roots: &[PathBuf],
-    tmp_dir: &Path,
-    home: &Path,
-) -> Result<Confinement, SeatbeltError> {
+/// folders (canonical), `tmp_dir` the app-owned per-session TMPDIR.
+pub fn build_profile(roots: &[PathBuf], tmp_dir: &Path) -> Result<Confinement, SeatbeltError> {
     // Seatbelt matches canonical vnode paths: a profile listing
     // `/var/folders/…` (the symlinked spelling) never matches the real
     // `/private/var/folders/…`, silently denying the very dirs it names.
@@ -76,7 +84,6 @@ pub fn build_profile(
     let roots: Vec<PathBuf> = roots.iter().map(|r| canon(r)).collect();
     let roots = &roots[..];
     let tmp_dir = &canon(tmp_dir);
-    let home = &canon(home);
     let mut p = String::from(
         "(version 1)\n\
          (deny default)\n\
@@ -84,10 +91,27 @@ pub fn build_profile(
          (allow process-fork)\n\
          (allow process-exec*)\n\
          (allow sysctl-read)\n\
-         (allow signal (target children))\n\
-         ; Path resolution: stat on ancestors of allowed paths.\n\
-         (allow file-read-metadata)\n",
+         (allow signal (target children))\n",
     );
+
+    // Metadata (stat/lookup) only on the ancestor dirs of the paths this
+    // command may reach — enough to resolve *to* the grants, tmp, and
+    // system trees, but not the whole disk: a global file-read-metadata let
+    // a confined command stat any file on the machine, leaking existence,
+    // size, and layout the card promised stayed inside the grants.
+    let mut metadata: BTreeSet<&Path> = BTreeSet::new();
+    metadata.extend(ancestor_dirs(tmp_dir));
+    for root in roots {
+        metadata.extend(ancestor_dirs(root));
+    }
+    p.push_str("(allow file-read-metadata\n");
+    for sym in SYSTEM_SYMLINKS {
+        p.push_str(&format!("  (literal {})\n", sbpl_string(Path::new(sym))?));
+    }
+    for dir in &metadata {
+        p.push_str(&format!("  (literal {})\n", sbpl_string(dir)?));
+    }
+    p.push_str(")\n");
 
     p.push_str("(allow file-read*\n");
     // libSystem's boot (`ignition`) reads the root directory itself and
@@ -96,9 +120,6 @@ pub fn build_profile(
     p.push_str("  (literal \"/\")\n");
     for sub in SYSTEM_READ_SUBPATHS {
         p.push_str(&format!("  (subpath {})\n", sbpl_string(Path::new(sub))?));
-    }
-    for file in READ_ONLY_HOME_FILES {
-        p.push_str(&format!("  (literal {})\n", sbpl_string(&home.join(file))?));
     }
     p.push_str(&format!("  (subpath {})\n", sbpl_string(tmp_dir)?));
     for root in roots {
@@ -150,29 +171,25 @@ mod tests {
         let c = build_profile(
             &[PathBuf::from("/private/tmp/grant-a")],
             Path::new("/private/tmp/app-tmp"),
-            Path::new("/Users/someone"),
         )
         .unwrap();
         assert!(c.profile.starts_with("(version 1)\n(deny default)\n"));
         assert!(c.profile.contains("(deny network*)"));
         assert!(c.profile.contains("(subpath \"/private/tmp/grant-a\")"));
-        assert!(
-            c.profile
-                .contains("(literal \"/Users/someone/.gitconfig\")")
-        );
-        // The grant appears in both the read and the write stanza.
-        assert_eq!(c.profile.matches("/private/tmp/grant-a").count(), 2);
+        // No home credential file is exposed; the card's promise is literal.
+        assert!(!c.profile.contains(".gitconfig"));
+        // Metadata is scoped to ancestor dirs, never filesystem-global.
+        assert!(!c.profile.contains("(allow file-read-metadata)"));
+        assert!(c.profile.contains("(literal \"/private/tmp\")"));
+        // The grant appears in the read and write stanzas, not in metadata
+        // (a literal ancestor would expose its siblings).
+        assert_eq!(c.profile.matches("\"/private/tmp/grant-a\"").count(), 2);
     }
 
     #[test]
     fn unquotable_paths_are_refused_not_escaped() {
         for bad in [r#"/tmp/he"llo"#, r"/tmp/back\slash", "/tmp/ctl\x07char"] {
-            let err = build_profile(
-                &[PathBuf::from(bad)],
-                Path::new("/tmp/app-tmp"),
-                Path::new("/Users/someone"),
-            )
-            .unwrap_err();
+            let err = build_profile(&[PathBuf::from(bad)], Path::new("/tmp/app-tmp")).unwrap_err();
             assert!(matches!(err, SeatbeltError::UnquotablePath(_)), "{bad}");
         }
     }
@@ -181,12 +198,7 @@ mod tests {
     async fn preflight_accepts_a_real_profile_and_refuses_a_broken_one() {
         let grant = TempDir::new().unwrap();
         let tmp = TempDir::new().unwrap();
-        let good = build_profile(
-            &[grant.path().to_path_buf()],
-            tmp.path(),
-            Path::new("/Users/nobody"),
-        )
-        .unwrap();
+        let good = build_profile(&[grant.path().to_path_buf()], tmp.path()).unwrap();
         preflight(&good).await.expect("a real profile compiles");
 
         let broken = Confinement {

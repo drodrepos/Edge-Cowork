@@ -196,6 +196,13 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         backup_id: Option<String>,
+        /// True when THIS request took the clone (vs. an earlier approved
+        /// mutation having captured a shared baseline). Persisted so a
+        /// deny after a restart can still discard a clone it exclusively
+        /// caused — a tree clone is always exclusive, so this is what stops
+        /// a refused shell command's full-folder copy from lingering.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_fresh: bool,
         /// Set when the backup could not be taken. Approving a card that
         /// carries this is the explicit "proceed without backup" override —
         /// the write is otherwise blocked, never silently unprotected.
@@ -662,6 +669,7 @@ mod tests {
                 risk: RiskTier::Read,
                 paused_after: None,
                 backup_id: None,
+                backup_fresh: false,
                 backup_error: None,
                 escalation: None,
             },
