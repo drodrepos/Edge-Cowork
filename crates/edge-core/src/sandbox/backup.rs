@@ -219,9 +219,15 @@ impl BackupStore {
             }
             Some(FileRecord::Forfeit) => {
                 if !heal {
+                    // "Approved to run", not "ran": the record is written
+                    // before the bare mutation executes (a failed write may
+                    // still have partially mutated the file, so the
+                    // original is never presumed intact), and the message
+                    // must not claim more than the record knows (seventh
+                    // round).
                     return Err(BackupError::Failed {
                         file: file.display().to_string(),
-                        message: "its original was forfeited when an earlier change ran without a backup, so this change would have no restorable original".into(),
+                        message: "its original was forfeited when a change was approved to run without a backup, so this change would have no restorable original".into(),
                     });
                 }
                 // Healing re-arms from the current content, exactly as for

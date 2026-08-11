@@ -206,9 +206,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
    * the truth), and settle the live buffers — but only if this session is
    * still the one being displayed.
    */
-  const settle = async (sessionId: string, token: number, status: string) => {
+  const settle = async (
+    sessionId: string,
+    token: number,
+    status: string,
+  ): Promise<boolean> => {
     pendingText = "";
-    if (token !== openToken || !isCurrent(sessionId)) return;
+    if (token !== openToken || !isCurrent(sessionId)) return true;
 
     let entries: SessionEntry[] | null = null;
     try {
@@ -217,10 +221,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // The session can vanish mid-run (deleted from the sidebar). Keep
       // whatever is on screen rather than leaving the view stuck mid-stream.
     }
-    if (token !== openToken || !isCurrent(sessionId)) return;
+    if (token !== openToken || !isCurrent(sessionId)) return true;
 
     if (!entries) {
-      // Without the log, fall back to the call's own status word.
+      // Without the log, fall back to the call's own status word and leave
+      // the pending cards alone — the caller (respondToApproval) restores
+      // its own card when both the call and this read failed.
       const parked =
         status === "awaiting_approval" || status === "awaiting_answer";
       set({
@@ -228,16 +234,18 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         liveActions: [],
         status: parked ? (status as SessionStatus) : "idle",
       });
-      return;
+      return false;
     }
 
     // The log is the truth — including for the pending card, so a card
     // cleared optimistically by a respond that then FAILED (a stale-card
     // click the engine rejected) comes back instead of stranding the
-    // session cardless. The live event's card is preferred when it is the
-    // same card the log names: it carries the args a restored card cannot.
+    // session cardless. The live event's cards are preferred when they
+    // match what the log names: the approval carries args a restored card
+    // cannot, and the questions were already validated by the engine.
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
+    const liveQuestions = get().pendingQuestions;
     set({
       items: toItems(entries),
       ...fromLog,
@@ -246,17 +254,25 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       live.requestId === fromLog.pendingApproval.requestId
         ? { pendingApproval: live }
         : {}),
+      ...(liveQuestions && fromLog.pendingQuestions
+        ? { pendingQuestions: liveQuestions }
+        : {}),
       streaming: "",
       liveActions: [],
     });
+    return true;
   };
 
-  /** Run one driving command with consistent guards around it. */
+  /**
+   * Run one driving command with consistent guards around it. Returns
+   * whether the post-run settle could read the log — when it could not,
+   * nothing was able to restore an optimistically-cleared card.
+   */
   const drive = async (
     sessionId: string,
     token: number,
     call: (onEvent: (e: AgentEvent) => void) => Promise<string>,
-  ) => {
+  ): Promise<boolean> => {
     let status = "idle";
     try {
       set({ status: "running" });
@@ -264,9 +280,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     } catch (e) {
       if (token === openToken && isCurrent(sessionId))
         set({ error: String(e) });
-    } finally {
-      await settle(sessionId, token, status);
     }
+    return settle(sessionId, token, status);
   };
 
   return {
@@ -369,7 +384,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (pending.requestId !== requestId) return;
       const token = openToken;
       set({ pendingApproval: null });
-      await drive(sessionId, token, (onEvent) =>
+      const sawLog = await drive(sessionId, token, (onEvent) =>
         api.resolveApproval(
           sessionId,
           requestId,
@@ -377,6 +392,19 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           onEvent,
         ),
       );
+      // The card was cleared optimistically. When the log could not be
+      // read afterwards, nothing was able to restore it — put the stashed
+      // card back rather than stranding a parked session cardless (the
+      // engine may still hold it; worst case an extra click gets the
+      // accurate "already answered" error).
+      if (
+        !sawLog &&
+        token === openToken &&
+        isCurrent(sessionId) &&
+        !get().pendingApproval
+      ) {
+        set({ pendingApproval: pending, status: "awaiting_approval" });
+      }
     },
 
     answer: async (answers) => {
@@ -482,12 +510,9 @@ function pendingFromLog(entries: SessionEntry[]): {
           entry.backup_error == null,
         pausedAfter: entry.paused_after,
         backupError: entry.backup_error,
-        // Entries from before the flag existed promised the then-
-        // unconditional re-take on their override cards (shell tree
-        // clones never re-took); mirrors replay() in Rust.
-        backupRearm:
-          entry.backup_rearm ??
-          (entry.backup_error != null && entry.risk !== "shell"),
+        // Absent reads as false — the conservative side; no meaning is
+        // inferred for pre-release logs (mirrors replay() in Rust).
+        backupRearm: entry.backup_rearm ?? false,
         escalation: entry.escalation,
       },
       pendingQuestions: null,

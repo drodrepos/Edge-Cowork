@@ -279,13 +279,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     risk: *risk,
                     paused_after: *paused_after,
                     backup_error: backup_error.clone(),
-                    // Entries from before the flag existed carried the old
-                    // unconditional promise: an override card re-took the
-                    // baseline on approval (tree clones — Shell tier —
-                    // never did). Only an explicit `Some(false)` means the
-                    // card said nothing will be re-taken.
-                    backup_rearm: backup_rearm
-                        .unwrap_or(backup_error.is_some() && *risk != RiskTier::Shell),
+                    backup_rearm: *backup_rearm,
                     escalation: escalation.clone(),
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
@@ -480,7 +474,7 @@ mod tests {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
-            backup_rearm: None,
+            backup_rearm: false,
             escalation: None,
         }
     }
@@ -826,7 +820,7 @@ mod tests {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: Some("its earlier backup was cleared or expired".into()),
-                backup_rearm: Some(true),
+                backup_rearm: true,
                 escalation: None,
             },
         ];
@@ -863,7 +857,7 @@ mod tests {
             backup_id: None,
             backup_fresh: false,
             backup_error: Some("its earlier backup was cleared or expired".into()),
-            backup_rearm: Some(true),
+            backup_rearm: true,
             escalation: None,
         };
         let entries = vec![
@@ -897,60 +891,28 @@ mod tests {
         );
     }
 
-    /// Sixth round: entries logged before the backup_rearm flag existed
-    /// promised the old unconditional re-take on their override cards, so
-    /// absent must map to that promise — defaulting to false ran those
-    /// approvals bare, a cross-version data-loss window. An explicit
-    /// `false` (a card that SAID nothing will be re-taken) stays false,
-    /// and a shell card never promised one.
+    /// Pre-release log policy (2026-08-11): an absent backup_rearm reads
+    /// as plain false — the conservative side (approving runs bare, and
+    /// protection re-arms behind the NEXT card). No meaning is inferred
+    /// for entries from unreleased dev builds; from v1.0 on, format
+    /// changes key on SessionMeta::format_version with captured fixtures.
     #[test]
-    fn a_pre_flag_override_card_still_promises_the_rearm() {
-        let old = |tool: &str, risk: &str| -> SessionEntry {
-            serde_json::from_str(&format!(
-                r#"{{"t":"approval_request","id":"r1","call_id":"c1","tool":"{tool}","summary":"s","risk":"{risk}","backup_error":"could not back up"}}"#
-            ))
-            .unwrap()
-        };
-        let pending_rearm = |entries: Vec<SessionEntry>| match replay(&entries).pending {
-            Some(PendingInteraction::Approval(a)) => a.backup_rearm,
+    fn an_absent_rearm_flag_reads_as_the_conservative_false() {
+        let old: SessionEntry = serde_json::from_str(
+            r#"{"t":"approval_request","id":"r1","call_id":"c1","tool":"write_file","summary":"s","risk":"write","backup_error":"could not back up"}"#,
+        )
+        .unwrap();
+        let entries = vec![
+            user("u1", "write it"),
+            assistant_calls("a1", vec![call("c1", "write_file")]),
+            old,
+        ];
+        match replay(&entries).pending {
+            Some(PendingInteraction::Approval(a)) => {
+                assert!(!a.backup_rearm, "absent is false, never a guess")
+            }
             other => panic!("expected a pending approval, got {other:?}"),
-        };
-
-        assert!(
-            pending_rearm(vec![
-                user("u1", "write it"),
-                assistant_calls("a1", vec![call("c1", "write_file")]),
-                old("write_file", "write"),
-            ]),
-            "the old card's re-take promise survives the upgrade"
-        );
-        assert!(
-            !pending_rearm(vec![
-                user("u1", "run it"),
-                assistant_calls("a1", vec![call("c1", "run_command")]),
-                old("run_command", "shell"),
-            ]),
-            "a tree clone was never re-taken, before the flag or after"
-        );
-
-        let mut bare = request("r1", "c1");
-        if let SessionEntry::ApprovalRequest {
-            backup_error,
-            backup_rearm,
-            ..
-        } = &mut bare
-        {
-            *backup_error = Some("could not back up".into());
-            *backup_rearm = Some(false);
         }
-        assert!(
-            !pending_rearm(vec![
-                user("u1", "write it"),
-                assistant_calls("a1", vec![call("c1", "write_file")]),
-                bare,
-            ]),
-            "an explicit false is a card that said nothing will be re-taken"
-        );
     }
 
     /// Same class, question side: a parked ask_user whose id repeats an

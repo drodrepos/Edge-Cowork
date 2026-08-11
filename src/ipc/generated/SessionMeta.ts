@@ -2,7 +2,13 @@
 import type { PermissionMode } from "./PermissionMode";
 import type { SessionStatus } from "./SessionStatus";
 
-export type SessionMeta = { id: string, title: string, profile_id: string, project_id?: string | null, parent_session_id?: string | null, 
+export type SessionMeta = { id: string, 
+/**
+ * Which session format wrote this session — see
+ * [`SESSION_FORMAT_VERSION`]. `0` (the absent-field default) marks a
+ * pre-versioned session from an unreleased dev build.
+ */
+format_version: number, title: string, profile_id: string, project_id?: string | null, parent_session_id?: string | null, 
 /**
  * The entry id in the parent session this branch was cut at.
  */

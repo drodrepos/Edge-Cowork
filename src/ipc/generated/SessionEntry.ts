@@ -46,11 +46,13 @@ backup_error?: string,
  * re-takes a baseline of the file's current content (the
  * single-file override). False when the card's word is final —
  * shell tree clones are never re-taken, and a failed re-take
- * re-presents the card as "nothing restorable". The engine always
- * writes `Some`; `None` marks an entry from before the flag
- * existed, whose override card promised the old unconditional
- * re-take — replay maps it accordingly (sixth round: defaulting
- * to false ran those approvals bare).
+ * re-presents the card as "nothing restorable". Absent reads as
+ * false, the conservative side (approving runs bare; protection
+ * re-arms behind the NEXT card). Per the pre-release log policy
+ * (2026-08-11), no inference is attempted for entries written by
+ * unreleased dev builds; from v1.0 on, any change to this field's
+ * meaning keys on `SessionMeta::format_version` with a captured
+ * fixture test per released format.
  */
 backup_rearm?: boolean, 
 /**

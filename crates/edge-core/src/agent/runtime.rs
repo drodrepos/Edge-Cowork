@@ -53,32 +53,13 @@ pub struct RuntimeConfig {
 enum Pending {
     Approval {
         request_id: String,
-        call: ToolCall,
-        remaining: Vec<ToolCall>,
         /// Set on resume when a decision was already persisted but the
         /// outcome is unknown (the crash window).
         prior_decision: Option<ApprovalOutcome>,
-        /// This card is the blast-radius pause; approving it resumes
-        /// automatic rule approvals for the rest of the run.
-        paused_after: Option<u32>,
-        /// The backup taken for this request, and whether THIS request
-        /// caused the clone — a denial discards only a fresh clone, never a
-        /// baseline an earlier approved mutation captured.
-        backup_id: Option<String>,
-        backup_fresh: bool,
-        /// The pre-mutation backup failed; approving proceeds without one.
-        backup_error: Option<String>,
-        /// Beside `backup_error`: approving first re-takes a baseline of
-        /// the file's current content. False when nothing will be re-taken.
-        backup_rearm: bool,
-        /// Approving lifts this boundary (runs the shell unconfined).
-        escalation: Option<String>,
-        /// "Always allow" was requested on a rememberable card that got
-        /// superseded before its decision could land; the intent applies
-        /// when THIS card is finally approved. In-memory only: a crash
-        /// between the re-present and the answer loses the checkbox — the
-        /// safe direction (an extra card later, never a missing one).
-        remember_requested: bool,
+        /// The card itself, held whole: parking stores exactly what
+        /// park_approval was given, so a field added to the card cannot
+        /// be silently dropped by a copy site (seventh round).
+        card: ApprovalCard,
     },
     Question {
         call: ToolCall,
@@ -92,17 +73,27 @@ enum DispatchOutcome {
 }
 
 /// Everything a fresh approval card carries — the input to
-/// [`SessionRuntime::park_approval`], the one place cards are made.
+/// [`SessionRuntime::park_approval`], the one place cards are made, and
+/// the payload [`Pending::Approval`] holds while parked.
+#[derive(Debug, Clone)]
 struct ApprovalCard {
     call: ToolCall,
     remaining: Vec<ToolCall>,
+    /// This card is the blast-radius pause; approving it resumes
+    /// automatic rule approvals for the rest of the run.
     paused_after: Option<u32>,
+    /// The backup taken for this request, and whether THIS request caused
+    /// the clone — a denial discards only a fresh clone, never a baseline
+    /// an earlier approved mutation captured.
     backup_id: Option<String>,
     backup_fresh: bool,
+    /// The pre-mutation backup failed; approving proceeds without one.
     backup_error: Option<String>,
+    /// Beside `backup_error`: approving first re-takes a baseline of the
+    /// file's current content. False when nothing will be re-taken.
     backup_rearm: bool,
+    /// Approving lifts this boundary (runs the shell unconfined).
     escalation: Option<String>,
-    remember_requested: bool,
 }
 
 pub struct SessionRuntime {
@@ -189,22 +180,22 @@ impl SessionRuntime {
             Some(PendingInteraction::Approval(a)) => (
                 Some(Pending::Approval {
                     request_id: a.request_id,
-                    call: a.call,
-                    remaining: replayed.unresolved_calls.clone(),
                     prior_decision: a.decided.map(|d| d.decision),
-                    paused_after: a.paused_after,
-                    // Restored from the log: a denial after restart can now
-                    // discard a clone this request exclusively took (always
-                    // true for a shell tree clone), instead of stranding a
-                    // full-folder copy of a refused command for 30 days.
-                    backup_id: a.backup_id,
-                    backup_fresh: a.backup_fresh,
-                    backup_error: a.backup_error,
-                    backup_rearm: a.backup_rearm,
-                    escalation: a.escalation,
-                    // In-memory intent does not survive a restart; the
-                    // safe direction (an extra card later, never fewer).
-                    remember_requested: false,
+                    card: ApprovalCard {
+                        call: a.call,
+                        remaining: replayed.unresolved_calls.clone(),
+                        paused_after: a.paused_after,
+                        // Restored from the log: a denial after restart can
+                        // now discard a clone this request exclusively took
+                        // (always true for a shell tree clone), instead of
+                        // stranding a full-folder copy of a refused command
+                        // for 30 days.
+                        backup_id: a.backup_id,
+                        backup_fresh: a.backup_fresh,
+                        backup_error: a.backup_error,
+                        backup_rearm: a.backup_rearm,
+                        escalation: a.escalation,
+                    },
                 }),
                 SessionStatus::AwaitingApproval,
             ),
@@ -688,7 +679,6 @@ impl SessionRuntime {
                         backup_error,
                         backup_rearm,
                         escalation,
-                        remember_requested: false,
                     })?;
                     return Ok(DispatchOutcome::Parked(status));
                 }
@@ -795,19 +785,10 @@ impl SessionRuntime {
         (id, fresh, error)
     }
 
-    /// The one PermissionRequest constructor: park_approval uses it for new
-    /// cards and resume() to re-show a restored one, so a new card field
-    /// cannot land in one emitter and not the other (sixth round: three
-    /// hand-mirrored constructions).
-    fn emit_approval_card(
-        &self,
-        request_id: String,
-        call: &ToolCall,
-        paused_after: Option<u32>,
-        backup_error: Option<String>,
-        backup_rearm: bool,
-        escalation: Option<String>,
-    ) {
+    /// The card's tier and summary, derived once per card so the persisted
+    /// entry and the emitted event can never come from separate
+    /// derivations (seventh round).
+    fn card_shape(&self, call: &ToolCall) -> (RiskTier, String) {
         let tool = self.registry.get(&call.name);
         let tier = tool
             .as_ref()
@@ -816,38 +797,47 @@ impl SessionRuntime {
         let summary = tool
             .map(|t| t.summarize(&call.arguments))
             .unwrap_or_else(|| call.name.clone());
+        (tier, summary)
+    }
+
+    /// The one PermissionRequest constructor: park_approval uses it for new
+    /// cards and resume() to re-show a restored one, so a new card field
+    /// cannot land in one emitter and not the other (sixth round: three
+    /// hand-mirrored constructions). Tier and summary come from the caller
+    /// — one derivation per card.
+    fn emit_approval_card(
+        &self,
+        request_id: String,
+        card: &ApprovalCard,
+        tier: RiskTier,
+        summary: String,
+    ) {
         self.emit(AgentEvent::PermissionRequest {
             request_id,
-            call_id: call.id.clone(),
-            tool: call.name.clone(),
+            call_id: card.call.id.clone(),
+            tool: card.call.name.clone(),
             tier,
             summary,
-            args: call.arguments.clone(),
+            args: card.call.arguments.clone(),
             destructive: tier == RiskTier::Delete,
-            can_remember: can_remember(tier, paused_after, backup_error.is_some()),
-            paused_after,
-            backup_error,
-            backup_rearm,
-            escalation,
+            can_remember: can_remember(tier, card.paused_after, card.backup_error.is_some()),
+            paused_after: card.paused_after,
+            backup_error: card.backup_error.clone(),
+            backup_rearm: card.backup_rearm,
+            escalation: card.escalation.clone(),
         });
     }
 
     /// Park the run on a fresh approval card: append the request entry,
     /// emit the event, hold the pending state, set the status. The ONE
     /// place a new card comes into being — dispatch and the approve-time
-    /// re-present both go through here, so they cannot drift. A re-present
-    /// supersedes the previous request for the same call: no decision is
-    /// recorded for it, and replay treats the latest request as the open
-    /// one.
+    /// re-present both go through here, so they cannot drift, and the
+    /// pending state holds the card WHOLE rather than copying it
+    /// field-by-field (seventh round). A re-present supersedes the
+    /// previous request for the same call: no decision is recorded for it,
+    /// and replay treats the latest request as the open one.
     fn park_approval(&mut self, card: ApprovalCard) -> Result<SessionStatus, RuntimeError> {
-        let tool = self.registry.get(&card.call.name);
-        let tier = tool
-            .as_ref()
-            .map(|t| t.tier_for(&card.call.arguments))
-            .unwrap_or(RiskTier::Write);
-        let summary = tool
-            .map(|t| t.summarize(&card.call.arguments))
-            .unwrap_or_else(|| card.call.name.clone());
+        let (tier, summary) = self.card_shape(&card.call);
         let request_id = new_id();
         self.store.append(
             &self.meta.id,
@@ -856,36 +846,21 @@ impl SessionRuntime {
                 ts: now_ms(),
                 call_id: card.call.id.clone(),
                 tool: card.call.name.clone(),
-                summary,
+                summary: summary.clone(),
                 risk: tier,
                 paused_after: card.paused_after,
                 backup_id: card.backup_id.clone(),
                 backup_fresh: card.backup_fresh,
                 backup_error: card.backup_error.clone(),
-                backup_rearm: Some(card.backup_rearm),
+                backup_rearm: card.backup_rearm,
                 escalation: card.escalation.clone(),
             },
         )?;
-        self.emit_approval_card(
-            request_id.clone(),
-            &card.call,
-            card.paused_after,
-            card.backup_error.clone(),
-            card.backup_rearm,
-            card.escalation.clone(),
-        );
+        self.emit_approval_card(request_id.clone(), &card, tier, summary);
         self.pending = Some(Pending::Approval {
             request_id,
-            call: card.call,
-            remaining: card.remaining,
             prior_decision: None,
-            paused_after: card.paused_after,
-            backup_id: card.backup_id,
-            backup_fresh: card.backup_fresh,
-            backup_error: card.backup_error,
-            backup_rearm: card.backup_rearm,
-            escalation: card.escalation,
-            remember_requested: card.remember_requested,
+            card,
         });
         self.set_status(SessionStatus::AwaitingApproval)?;
         Ok(SessionStatus::AwaitingApproval)
@@ -894,10 +869,11 @@ impl SessionRuntime {
     /// Resolve a parked approval. `for_request` names the card the caller
     /// is answering: a stale id is rejected, so a click aimed at a card
     /// that was superseded mid-flight can never answer the replacement the
-    /// user has not seen (sixth round). `None` skips the check — for the
-    /// internal resume paths acting on the pending card they just
-    /// inspected, and tests. Persists the decision FIRST, then executes
-    /// (or records the denial), then continues the run.
+    /// user has not seen (sixth round). Every production caller passes
+    /// `Some` — resume() included; `None` bypasses the check and exists
+    /// only for tests, which answer whatever card their scripted engine
+    /// parked on. Persists the decision FIRST, then executes (or records
+    /// the denial), then continues the run.
     pub async fn resolve_approval(
         &mut self,
         for_request: Option<&str>,
@@ -905,11 +881,14 @@ impl SessionRuntime {
         message: Option<String>,
         remember: bool,
     ) -> Result<SessionStatus, RuntimeError> {
+        // "Replaced" is only true when a DIFFERENT approval is open; with
+        // nothing pending (or a question pending) the accurate answer is
+        // the "already answered" message below — telling the user to
+        // answer a card that does not exist pointed them at a ghost
+        // (seventh round).
         if let Some(want) = for_request
-            && !matches!(
-                &self.pending,
-                Some(Pending::Approval { request_id, .. }) if request_id == want
-            )
+            && let Some(Pending::Approval { request_id, .. }) = &self.pending
+            && request_id != want
         {
             return Err(RuntimeError::InvalidState(
                 "This card was replaced. Answer the one now on screen.".into(),
@@ -917,16 +896,8 @@ impl SessionRuntime {
         }
         let Some(Pending::Approval {
             request_id,
-            call,
-            remaining,
             prior_decision,
-            paused_after,
-            backup_id,
-            backup_fresh,
-            backup_error,
-            backup_rearm,
-            escalation,
-            remember_requested,
+            card,
         }) = self.pending.take()
         else {
             // Reached when a card is answered that the engine no longer
@@ -936,24 +907,26 @@ impl SessionRuntime {
                 "This request was already answered. Send a message to carry on.".into(),
             ));
         };
-
-        // An "Always allow" consumed by an earlier re-present lands with
-        // this card's decision — the re-presented card itself never offers
-        // the checkbox, so the intent rides the pending state instead.
-        let remember = remember || remember_requested;
+        let ApprovalCard {
+            call,
+            remaining,
+            paused_after,
+            backup_id,
+            backup_fresh,
+            backup_error,
+            backup_rearm,
+            escalation,
+        } = card;
 
         // The card the user answered must still be true when the approval
         // lands (the user's 2026-08-10 rule): an approval executes only with
         // the protection its card displayed, and any degradation discovered
         // now re-presents the card instead of executing. The superseded card
         // keeps no decision — the click is consumed by the honest
-        // replacement.
+        // replacement, and a remember choice made on it is dropped with it
+        // (the user's 2026-08-11 decision: the replacement never offers the
+        // checkbox, so the intent can be re-expressed on a later card).
         if approved && let Some(t) = self.registry.get(&call.name) {
-            // A remember choice survives re-presents only when it was made
-            // on a card that could legitimately offer the checkbox.
-            let tier = t.tier_for(&call.arguments);
-            let carried_remember = remember_requested
-                || (remember && can_remember(tier, paused_after, backup_error.is_some()));
             if backup_error.is_none()
                 && backup_id
                     .as_ref()
@@ -991,7 +964,6 @@ impl SessionRuntime {
                         backup_error: Some(error),
                         backup_rearm: rearm,
                         escalation,
-                        remember_requested: carried_remember,
                     });
                 }
                 // The recompute healed cleanly: the card's promise holds,
@@ -1014,24 +986,14 @@ impl SessionRuntime {
                         backup_error: Some(error),
                         backup_rearm: false,
                         escalation,
-                        remember_requested: carried_remember,
                     });
                 }
-            } else if backup_error.is_some() && !t.clones_grant_tree() {
-                // The bare card: the user accepted "nothing restorable".
-                // Leave that acknowledgment on the file's record — without
-                // it, the NEXT mutation would silently clone agent-written
-                // content as a fresh "original" (sixth round). Best-effort
-                // resolve: a target the guard cannot resolve here is one
-                // the write below cannot reach either.
-                for raw in t.mutation_targets(&call.arguments) {
-                    if let Ok(resolved) = self.ctx.guard.resolve(&raw) {
-                        let _ = self.ctx.backup.forfeit_baseline(&resolved);
-                    }
-                }
             }
-            // A shell tree's override card: the card said nothing is
-            // restorable, and approving runs exactly that — bare.
+            // Remaining override shapes — the bare single-file card and a
+            // shell tree's card — proceed: the card said nothing is
+            // restorable, and approving runs exactly that. The bare card's
+            // forfeit bookkeeping happens below, after its decision is on
+            // disk.
         }
 
         // Crash-window replays skip re-writing a decision that's already on
@@ -1055,6 +1017,51 @@ impl SessionRuntime {
                     remember,
                 },
             )?;
+        }
+
+        // The bare card's approval lands on the file's record BEFORE the
+        // write runs — without it, the NEXT mutation would silently clone
+        // agent-written content as a fresh "original" (sixth round).
+        // Recording first is the conservative order: a write that then
+        // fails may have partially mutated the file, so the original is
+        // never presumed intact (the forfeit message claims only that a
+        // change was APPROVED to run bare). A record that cannot be
+        // written blocks the execution outright — the record's whole point
+        // is to survive the write (seventh round: the swallowed error
+        // re-opened the silent-rebaseline hole). The decision is already
+        // on disk, so the log reads truthfully: approved, then the
+        // bookkeeping error, nothing executed.
+        if approved
+            && backup_error.is_some()
+            && !backup_rearm
+            && let Some(t) = self.registry.get(&call.name)
+            && !t.clones_grant_tree()
+        {
+            for raw in t.mutation_targets(&call.arguments) {
+                // A target the guard cannot resolve is one the write below
+                // cannot reach either.
+                if let Ok(resolved) = self.ctx.guard.resolve(&raw)
+                    && let Err(e) = self.ctx.backup.forfeit_baseline(&resolved)
+                {
+                    self.record_tool_result(
+                        &call.id,
+                        &call.name,
+                        ToolResultStatus::Error,
+                        json!({"error": {"type": "backup_bookkeeping_failed", "message": format!(
+                            "Nothing was changed: the approval could not be recorded against future backups ({e}). Try again, or ask the user to check the app's data disk."
+                        )}}),
+                    )?;
+                    self.emit(AgentEvent::ToolFinished {
+                        call_id: call.id.clone(),
+                        status: ToolResultStatus::Error,
+                        summary: call.name.clone(),
+                    });
+                    return match self.dispatch_calls(remaining.clone()).await? {
+                        DispatchOutcome::Parked(status) => Ok(status),
+                        DispatchOutcome::AllDone => self.run_until_blocked().await,
+                    };
+                }
+            }
         }
 
         let tool = self.registry.get(&call.name);
@@ -1155,22 +1162,13 @@ impl SessionRuntime {
             }
             Some(Pending::Approval {
                 request_id,
-                call,
                 prior_decision,
-                paused_after,
-                backup_error,
-                backup_rearm,
-                escalation,
-                ..
+                card,
             }) => {
                 // Per-arguments tier, exactly as dispatch computed it: the
                 // static tier() would restore an argument-escalated call
                 // (an overwriting move is a deletion) as an ordinary write.
-                let tier = self
-                    .registry
-                    .get(&call.name)
-                    .map(|t| t.tier_for(&call.arguments))
-                    .unwrap_or(RiskTier::Write);
+                let (tier, summary) = self.card_shape(&card.call);
                 match prior_decision {
                     // Approved read that never recorded a result: safe to
                     // re-run without asking again.
@@ -1188,7 +1186,7 @@ impl SessionRuntime {
                     _ => {
                         if let Some(Pending::Approval {
                             prior_decision: pd,
-                            backup_fresh,
+                            card: held,
                             ..
                         }) = &mut self.pending
                         {
@@ -1198,18 +1196,11 @@ impl SessionRuntime {
                             // this still-open request exclusively caused —
                             // declining must not discard it.
                             if pd.is_some() {
-                                *backup_fresh = false;
+                                held.backup_fresh = false;
                             }
                             *pd = None; // a fresh decision will be recorded
                         }
-                        self.emit_approval_card(
-                            request_id,
-                            &call,
-                            paused_after,
-                            backup_error,
-                            backup_rearm,
-                            escalation,
-                        );
+                        self.emit_approval_card(request_id, &card, tier, summary);
                         self.set_status(SessionStatus::AwaitingApproval)?;
                         Ok(SessionStatus::AwaitingApproval)
                     }

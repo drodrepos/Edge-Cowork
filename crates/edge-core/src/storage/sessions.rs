@@ -24,6 +24,15 @@ fn default_auto_titled() -> bool {
     true
 }
 
+/// The session format this build writes, stamped into every new session's
+/// meta. The release compatibility contract (2026-08-11): logs from
+/// unreleased dev builds carry no guarantee (they read as version 0 —
+/// pre-versioned — and every absent field takes its plain default, never
+/// an inferred meaning); from v1.0 on, any change to a field's meaning
+/// bumps this number and keys its migration on it, with a captured
+/// fixture test per released format.
+pub const SESSION_FORMAT_VERSION: u32 = 1;
+
 /// Derive a sidebar title from a message: its first non-empty line, cut at
 /// a word boundary when it runs long. Interim until agent-authored titles;
 /// returns an empty string when the content has nothing usable.
@@ -82,6 +91,11 @@ pub enum SessionStatus {
 #[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct SessionMeta {
     pub id: String,
+    /// Which session format wrote this session — see
+    /// [`SESSION_FORMAT_VERSION`]. `0` (the absent-field default) marks a
+    /// pre-versioned session from an unreleased dev build.
+    #[serde(default)]
+    pub format_version: u32,
     pub title: String,
     pub profile_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,14 +227,15 @@ pub enum SessionEntry {
         /// re-takes a baseline of the file's current content (the
         /// single-file override). False when the card's word is final —
         /// shell tree clones are never re-taken, and a failed re-take
-        /// re-presents the card as "nothing restorable". The engine always
-        /// writes `Some`; `None` marks an entry from before the flag
-        /// existed, whose override card promised the old unconditional
-        /// re-take — replay maps it accordingly (sixth round: defaulting
-        /// to false ran those approvals bare).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        backup_rearm: Option<bool>,
+        /// re-presents the card as "nothing restorable". Absent reads as
+        /// false, the conservative side (approving runs bare; protection
+        /// re-arms behind the NEXT card). Per the pre-release log policy
+        /// (2026-08-11), no inference is attempted for entries written by
+        /// unreleased dev builds; from v1.0 on, any change to this field's
+        /// meaning keys on `SessionMeta::format_version` with a captured
+        /// fixture test per released format.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_rearm: bool,
         /// Set when a boundary this call cannot honor was found before the
         /// card (a confinement profile that will not apply): approving is
         /// the explicit decision to lift that boundary. Never rememberable.
@@ -303,6 +318,7 @@ impl SessionStore {
     ) -> Result<SessionMeta, StorageError> {
         let meta = SessionMeta {
             id: new_id(),
+            format_version: SESSION_FORMAT_VERSION,
             title: title.to_string(),
             profile_id: profile_id.to_string(),
             project_id,
@@ -551,6 +567,8 @@ impl SessionStore {
 
         let meta = SessionMeta {
             id: new_id(),
+            // A branch is written by THIS build, whatever its parent was.
+            format_version: SESSION_FORMAT_VERSION,
             title: title.to_string(),
             profile_id: parent_meta.profile_id.clone(),
             project_id: parent_meta.project_id.clone(),
@@ -592,6 +610,33 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = SessionStore::new(DataRoot::at(tmp.path().into()));
         (tmp, s)
+    }
+
+    /// The release compatibility contract (2026-08-11): every new session
+    /// is stamped with the format that wrote it, and a pre-versioned meta
+    /// (an unreleased dev build's, no field) reads as 0 — from v1.0 on,
+    /// migrations key on this number with a captured fixture per released
+    /// format, never on inferring what an absent field meant.
+    #[test]
+    fn sessions_are_stamped_and_old_metas_read_as_preversioned() {
+        let (_tmp, store) = store();
+        let meta = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        assert_eq!(meta.format_version, SESSION_FORMAT_VERSION);
+
+        let old: SessionMeta = serde_json::from_value(json!({
+            "id": "S1",
+            "title": "t",
+            "profile_id": "p",
+            "status": "idle",
+            "permission_mode": meta.permission_mode,
+            "model_label": "m",
+            "created_at": 1,
+            "updated_at": 1,
+        }))
+        .unwrap();
+        assert_eq!(old.format_version, 0, "pre-versioned dev metas read as 0");
     }
 
     /// Reviewer reproduction (2026-08-09): the run loop settles status while
@@ -683,7 +728,7 @@ mod tests {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: None,
+                backup_rearm: false,
                 escalation: None,
             },
             SessionEntry::ApprovalDecision {

@@ -36,6 +36,7 @@ import { useTaskStore } from "./taskStore";
 
 const meta = (id: string, title: string): SessionMeta => ({
   id,
+  format_version: 1,
   title,
   profile_id: "p1",
   project_id: null,

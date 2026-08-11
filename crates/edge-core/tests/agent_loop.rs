@@ -661,7 +661,7 @@ async fn crash_window_read_reruns_silently() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -762,7 +762,7 @@ async fn crash_window_write_reasks_the_user() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -857,7 +857,7 @@ async fn crash_window_denied_completes_the_record() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -1301,7 +1301,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
-            backup_rearm: None,
+            backup_rearm: false,
             escalation: None,
         },
     );
@@ -1333,7 +1333,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
-            backup_rearm: None,
+            backup_rearm: false,
             escalation: None,
         },
     );
@@ -1454,7 +1454,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
-            backup_rearm: None,
+            backup_rearm: false,
             escalation: None,
         },
     );
@@ -1518,7 +1518,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )
@@ -2109,11 +2109,15 @@ async fn an_unverifiable_target_represents_instead_of_executing() {
     h.assert_no_rejections().await;
 }
 
-/// Sixth round: "Always allow" clicked on a card that then gets
-/// superseded must land with the final approval of the honest card — not
-/// silently vanish (the re-presented card never re-offers the checkbox).
+/// The user's 2026-08-11 decision (reversing the sixth round's in-memory
+/// carry, which the seventh round proved never worked in the real app —
+/// the Tauri layer rebuilds the runtime per command): an "Always allow"
+/// clicked on a card that gets superseded is DROPPED with that card. The
+/// honest replacement never offers the checkbox, no rule is armed, its
+/// decision records remember=false, and the intent is re-expressed on a
+/// later ordinary card.
 #[tokio::test]
-async fn a_remember_on_a_superseded_card_lands_with_the_final_approval() {
+async fn a_remember_on_a_superseded_card_is_dropped_with_it() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         vec![
             MockTurn::tool_call(
@@ -2142,12 +2146,12 @@ async fn a_remember_on_a_superseded_card_lands_with_the_final_approval() {
     );
     std::fs::remove_dir_all(session_dir.join("backups")).unwrap();
 
-    // "Always allow" + Allow, consumed by the re-present.
+    // "Always allow" + Allow, consumed by the re-present: the checkbox
+    // dies with the withdrawn card.
     assert_eq!(
         h.rt.resolve_approval(None, true, None, true).await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    // Approving the honest card (no checkbox on it) lands the intent.
     assert_eq!(
         h.rt.resolve_approval(None, true, None, false).await.unwrap(),
         SessionStatus::Idle
@@ -2156,20 +2160,137 @@ async fn a_remember_on_a_superseded_card_lands_with_the_final_approval() {
         std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
         "new a"
     );
+    // The honest card's decision is truthful: no remember it never offered.
+    assert!(
+        !h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::ApprovalDecision { remember: true, .. }
+        )),
+        "no decision may carry a remember the final card never offered"
+    );
     h.drain_events();
 
-    // The rule the user asked for exists: the same-scope write b.md runs
-    // without a card.
+    // No rule was armed: the next same-scope write cards again, and the
+    // user can re-express the choice there.
     h.rt.send_message("edit b").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
-        SessionStatus::Idle,
-        "the remembered rule covers the next same-scope write"
+        SessionStatus::AwaitingApproval,
+        "the dropped checkbox armed nothing"
+    );
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        SessionStatus::Idle
     );
     assert_eq!(
         std::fs::read_to_string(h.grant.path().join("b.md")).unwrap(),
         "new b"
     );
+    h.assert_no_rejections().await;
+}
+
+/// Seventh round: with nothing pending, a stale approval click must hear
+/// the accurate "already answered" guidance — not be told to answer a
+/// replacement card that does not exist.
+#[tokio::test]
+async fn a_click_after_resolution_hears_already_answered() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("a.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.md"), "old").unwrap();
+
+    h.rt.send_message("edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h
+        .drain_events()
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("the card");
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r1), true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+
+    // A duplicated or delayed click lands after everything resolved.
+    let err = h
+        .rt
+        .resolve_approval(Some(&r1), true, None, false)
+        .await
+        .expect_err("nothing is pending");
+    assert!(
+        err.to_string().contains("already answered"),
+        "the guidance must not point at a card that does not exist: {err}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Seventh round: the bare card's forfeit record is the whole point of
+/// the bare path — a record that cannot be written must block the
+/// execution with an honest error, never be swallowed (the same IO
+/// failure class that produced the backup error card in the first place).
+#[tokio::test]
+async fn an_unrecordable_forfeit_blocks_the_bare_write() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("locked.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("locked.md"), "original").unwrap();
+    // The backup index is unwritable (a directory sits at its path), so
+    // card-time backups fail, the re-take fails, AND the forfeit record
+    // will fail — the same failing disk all the way down.
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+    std::fs::create_dir_all(session_dir.join("backup-index.json")).unwrap();
+
+    h.rt.send_message("edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    // Card 1 (re-take promised) → re-present; card 2 (bare) → the forfeit
+    // record fails, so nothing may run.
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        SessionStatus::Idle,
+        "the failed bookkeeping errors the call and the run moves on"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("locked.md")).unwrap(),
+        "original",
+        "nothing may run without the forfeit on record"
+    );
+    let errored = h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::Tool { status: ToolResultStatus::Error, result, .. }
+            if result.to_string().contains("Nothing was changed")
+    ));
+    assert!(errored, "the model hears an honest bookkeeping error");
     h.assert_no_rejections().await;
 }
 
@@ -2261,7 +2382,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 backup_id: Some(baseline_id),
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: None,
+                backup_rearm: false,
                 escalation: None,
             },
         )

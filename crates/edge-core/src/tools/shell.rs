@@ -3,10 +3,13 @@
 //!
 //! Every command: always cards (Shell tier is never rememberable), runs
 //! under the per-command profile from [`crate::sandbox::seatbelt`], with a
-//! whitelisted environment, a timeout, and capped output. A Rust-side
-//! blocklist refuses obvious network clients before anything runs, with a
-//! message the model can act on — the sandbox would deny the traffic
-//! anyway, but "curl: Operation not permitted" teaches it nothing.
+//! whitelisted environment, a timeout, and capped output. Nothing is ever
+//! refused for its text (the user's 2026-08-11 decision — refusal
+//! semantics demanded real shell parsing and produced four rounds of
+//! false-refusal bugs): the sandbox denies the traffic, and when a failed
+//! command names an obvious network client, the result carries a one-line
+//! note saying *why* in words — "curl: Operation not permitted" teaches
+//! the model nothing.
 
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -23,123 +26,28 @@ const MAX_TIMEOUT_SECS: u64 = 600;
 /// Per-stream cap; stdout and stderr together stay near the plan's ~200KB.
 const OUTPUT_CAP_BYTES: usize = 100_000;
 
-/// Network clients refused by name. The sandbox denies the traffic
-/// regardless; this layer exists to say *why* in words.
+/// Network clients recognized for the teaching note on failed commands.
+/// The sandbox denies the traffic; this list exists to say *why* in words.
 const NETWORK_CLIENTS: &[&str] = &[
     "curl", "wget", "nc", "ncat", "netcat", "telnet", "ssh", "scp", "sftp", "ftp",
 ];
 
 pub struct RunCommand;
 
-/// A blocklisted client in *command position* — the first real word of the
-/// whole line or of any `;`/`|`/`&`-separated segment. Matching every token
-/// (an earlier version) refused `git grep curl` and `man ssh`, offline
-/// operations the sandbox allows; the blocklist is only a teaching aid, so
-/// missing a wrapped `xargs curl` is fine — the sandbox still denies the
-/// traffic and the model reads a real error.
-fn blocked_client(command: &str) -> Option<&'static str> {
-    // Everything from the first heredoc operator to the end is skipped: a
-    // heredoc body is *data being written*, not commands being run, and
-    // scanning it refused scripts that merely mention a client. Skipping
-    // the tail can miss a real client typed after the body — acceptable
-    // for a teaching aid whose enforcement is the sandbox.
-    // Arithmetic first: `<<` inside `$(( … ))` or a bare `(( … ))` is a
-    // shift, whatever follows it, and nothing inside an arithmetic span
-    // can be a command — masking the span removes both false heredocs and
-    // false client matches in one move.
-    let masked = mask_arithmetic(command);
-    let scan = match heredoc_start(&masked) {
-        Some(at) => &masked[..at],
-        None => &masked,
-    };
-    scan.split([';', '\n', '|', '&', '(', '`'])
+/// A network client in *command position* in the command's text, for the
+/// teaching hint on failures. This scan REFUSES nothing — that is the point (the
+/// user's 2026-08-11 decision, ending four rounds of false-refusal bugs
+/// from refusal semantics that demanded real shell parsing): every
+/// approved command runs, confined, and when one fails while its text
+/// names a client, the result carries a hint explaining that the sandbox
+/// has no network. A false positive here costs one needless sentence on
+/// an already-failed command; a false negative costs only the hint.
+/// Seatbelt, not this scan, is the boundary.
+fn names_network_client(command: &str) -> Option<&'static str> {
+    command
+        .split([';', '\n', '|', '&', '(', '`'])
         .filter_map(command_basename)
         .find_map(|base| NETWORK_CLIENTS.iter().find(|n| **n == base).copied())
-}
-
-/// Blank out arithmetic spans — `$(( … ))` expansions and bare `(( … ))`
-/// compound commands — with a same-length fill of a benign word character.
-/// The fill must not be whitespace: a space split `LOG=$((i))curl` into an
-/// assignment AND a phantom `curl` command (fifth round), where a real
-/// shell sees one assignment word. Byte offsets stay aligned with the
-/// original; unclosed spans are left as-is — the shell would reject the
-/// command anyway. Quote-blind by design (a quoted literal `((` masks like
-/// the real thing): a false negative from that only costs the teaching
-/// message, and Seatbelt still blocks the traffic — see the pinned test.
-fn mask_arithmetic(command: &str) -> String {
-    let mut masked = command.to_string();
-    let mut from = 0;
-    while let Some(rel) = masked[from..].find("((") {
-        let open = from + rel;
-        // `$((…))` and bare `((…))` mask the same way; the `$` rides along.
-        let start = if open > 0 && masked.as_bytes()[open - 1] == b'$' {
-            open - 1
-        } else {
-            open
-        };
-        // The span ends at the BALANCED close, not the first `))`: a
-        // nested parenthesized subexpression ending in `))` truncated the
-        // mask and left the arithmetic tail unmasked (sixth round).
-        let mut depth = 2usize;
-        let mut close = None;
-        for (i, b) in masked.bytes().enumerate().skip(open + 2) {
-            match b {
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        close = Some(i + 1);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        match close {
-            Some(end) => {
-                masked.replace_range(start..end, &"x".repeat(end - start));
-                from = end;
-            }
-            None => break,
-        }
-    }
-    masked
-}
-
-/// Where a heredoc body starts, if anywhere: a `<<` that is not part of a
-/// `<<<` herestring, allowing the optional `-` and whitespace before a
-/// quoted, escaped, or word-like delimiter — including digit and `$`
-/// starts, both legal (`cat <<123`, `cat <<$END`). Arithmetic `<<` never
-/// reaches here: the caller masks `$(( … ))` spans first.
-fn heredoc_start(command: &str) -> Option<usize> {
-    let bytes = command.as_bytes();
-    let mut from = 0;
-    while let Some(rel) = command[from..].find("<<") {
-        let at = from + rel;
-        let after = at + 2;
-        // Any longer run of `<` is a herestring (or noise), not a heredoc.
-        if (at > 0 && bytes[at - 1] == b'<') || bytes.get(after) == Some(&b'<') {
-            from = after;
-            continue;
-        }
-        let tail = &command[after..];
-        let tail = tail.strip_prefix('-').unwrap_or(tail);
-        let tail = tail.trim_start_matches([' ', '\t']);
-        match tail.chars().next() {
-            Some(c)
-                if c == '\''
-                    || c == '"'
-                    || c == '\\'
-                    || c == '_'
-                    || c == '$'
-                    || c.is_ascii_alphanumeric() =>
-            {
-                return Some(at);
-            }
-            _ => from = after,
-        }
-    }
-    None
 }
 
 /// The program a shell segment runs: its first word that is not a leading
@@ -336,15 +244,6 @@ impl Tool for RunCommand {
         opts: &ExecOpts,
     ) -> Result<Value, ToolError> {
         let command = req_str(&args, "command")?;
-        // The blocklist is a confined-only teaching aid; an escalation card
-        // the user approved promised full network access, so honor it.
-        if !opts.unconfined
-            && let Some(name) = blocked_client(command)
-        {
-            return Err(ToolError::Failed(format!(
-                "'{name}' is a network client, and commands here run offline. If remote content is needed, ask the user to fetch it or provide the file."
-            )));
-        }
         let cwd = Self::resolve_cwd(&args, ctx)?;
         let timeout_secs = opt_u64(&args, "timeout_secs")
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
@@ -464,28 +363,56 @@ impl Tool for RunCommand {
         let (stderr, err_trunc) = collect_stream(&mut err_task, &err_buf).await;
         let truncated = out_trunc || err_trunc;
 
+        // The teaching hint: a confined command that failed while its text
+        // names a network client gets one explanatory sentence, so the
+        // model reads guidance instead of retrying an opaque "Operation
+        // not permitted". Failure-only and confined-only — an escalated
+        // run has real network, and a succeeding command needs no lesson.
+        let hint = (!opts.unconfined)
+            .then(|| names_network_client(command))
+            .flatten()
+            .map(|name| {
+                format!(
+                    "'{name}' is a network client, and this sandbox has no network access. If remote content is needed, ask the user to fetch it or provide the file."
+                )
+            });
+
         match (timed_out, waited) {
-            (false, Ok(status)) => Ok(json!({
-                "exit_code": status.code(),
-                "stdout": stdout,
-                "stderr": stderr,
-                "truncated": truncated,
-                "timed_out": false,
-                "cwd": cwd.to_string_lossy(),
-            })),
+            (false, Ok(status)) => {
+                let mut result = json!({
+                    "exit_code": status.code(),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "truncated": truncated,
+                    "timed_out": false,
+                    "cwd": cwd.to_string_lossy(),
+                });
+                if !status.success()
+                    && let Some(h) = &hint
+                {
+                    result["note"] = json!(h);
+                }
+                Ok(result)
+            }
             (_, Err(e)) => Err(ToolError::Failed(format!(
                 "could not wait for the command: {e}"
             ))),
             // Timed out — still return whatever the command managed to print.
-            (true, Ok(_)) => Ok(json!({
-                "exit_code": null,
-                "stdout": stdout,
-                "stderr": stderr,
-                "truncated": truncated,
-                "timed_out": true,
-                "error": format!("killed after the {timeout_secs}s timeout"),
-                "cwd": cwd.to_string_lossy(),
-            })),
+            (true, Ok(_)) => {
+                let mut result = json!({
+                    "exit_code": null,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "truncated": truncated,
+                    "timed_out": true,
+                    "error": format!("killed after the {timeout_secs}s timeout"),
+                    "cwd": cwd.to_string_lossy(),
+                });
+                if let Some(h) = &hint {
+                    result["note"] = json!(h);
+                }
+                Ok(result)
+            }
         }
     }
 }
@@ -709,24 +636,57 @@ mod tests {
         assert_ne!(confined["exit_code"], 0, "the sandbox must deny network");
     }
 
+    /// The user's 2026-08-11 decision, ending four rounds of false-refusal
+    /// bugs: the scanner refuses NOTHING. An approved command always runs,
+    /// confined; a failed one whose text names a network client carries a
+    /// teaching note, so the model reads guidance instead of retrying an
+    /// opaque "Operation not permitted".
     #[tokio::test]
-    async fn network_clients_are_refused_by_name_with_a_teaching_message() {
+    async fn a_failed_network_client_gets_the_teaching_note_not_a_refusal() {
+        let f = fx();
+        let out = run(
+            &f,
+            json!({"command": "curl -s --max-time 3 http://127.0.0.1:9/"}),
+        )
+        .await
+        .unwrap();
+        assert_ne!(out["exit_code"], 0, "the sandbox denies the network");
+        assert!(
+            out["note"].as_str().unwrap_or("").contains("network client"),
+            "the failure carries the teaching note: {out}"
+        );
+    }
+
+    /// Historical false-refusal reproductions from rounds 5-7 — commands
+    /// the refusal-era scanner rejected or mis-parsed. All of them simply
+    /// run now; the shapes that succeed carry no note.
+    #[tokio::test]
+    async fn no_command_is_refused_for_its_text() {
         let f = fx();
         for cmd in [
-            "curl https://example.com",
-            "/usr/bin/curl -s x",
-            "a | wget b",
+            // Seventh round: an unbalanceable quoted "((" aborted masking.
+            "echo '((' ; echo $(( curl_var | 2 ))",
+            // Sixth round: nested parens truncated the mask.
+            "echo $(( ((3)) | 4 ))",
+            // A filename merely containing a client's name.
+            "echo curling > curler.txt",
         ] {
-            let err = run(&f, json!({"command": cmd})).await.unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("network"), "{cmd}: {msg}");
-            assert!(msg.contains("ask the user"), "{cmd}: {msg}");
+            let out = run(&f, json!({"command": cmd})).await.unwrap();
+            assert_eq!(out["exit_code"], 0, "{cmd} must run: {out}");
+            assert!(out.get("note").is_none(), "no note on success: {out}");
         }
-        // A filename merely containing a blocked name is not a match.
-        let ok = run(&f, json!({"command": "echo curling > curler.txt"}))
+    }
+
+    /// A failure with no network client in the text stays note-free — the
+    /// hint appears only where it can possibly help.
+    #[tokio::test]
+    async fn an_unrelated_failure_gets_no_note() {
+        let f = fx();
+        let out = run(&f, json!({"command": "ls /definitely-not-here-zz"}))
             .await
             .unwrap();
-        assert_eq!(ok["exit_code"], 0);
+        assert_ne!(out["exit_code"], 0);
+        assert!(out.get("note").is_none(), "no note without a client: {out}");
     }
 
     #[tokio::test]
@@ -1032,94 +992,24 @@ mod tests {
         )
     }
 
-    /// Reviewer reproductions (2026-08-10, fourth xhigh round): the
-    /// digit/letter asymmetry breaks for `$((1 << n))` — a variable shift
-    /// amount starts with a letter — and legal heredoc delimiters can
-    /// start with a digit or `$`. Arithmetic is masked before the scan;
-    /// the delimiter set widens.
+    /// The hint scan refuses nothing and parses no shell; it only decides
+    /// whether a FAILED command's result carries the one-sentence teaching
+    /// note. Command position keeps `git grep curl` and filenames from
+    /// hinting; anything subtler is out of scope by design (2026-08-11).
     #[test]
-    fn variable_shifts_are_not_heredocs_and_digit_delimiters_are() {
+    fn the_hint_scan_names_clients_in_command_position_only() {
+        assert_eq!(names_network_client("curl https://x"), Some("curl"));
+        assert_eq!(names_network_client("/usr/bin/curl -s x"), Some("curl"));
+        assert_eq!(names_network_client("a | wget b"), Some("wget"));
         assert_eq!(
-            blocked_client("n=3; echo $((1 << n)); curl https://x"),
-            Some("curl"),
-            "a variable shift is not a heredoc"
-        );
-        assert_eq!(
-            blocked_client("cat <<123\ncurl https://example.com\n123"),
+            names_network_client("git grep curl"),
             None,
-            "a digit delimiter opens a real heredoc"
+            "an argument is not a command"
         );
         assert_eq!(
-            blocked_client("cat <<$END\nssh host\n$END"),
+            names_network_client("echo curling > curler.txt"),
             None,
-            "a parameter delimiter opens a real heredoc"
-        );
-    }
-
-    /// Fifth round, findings 9+10: a space fill split one shell word into
-    /// several (`LOG=$((i))curl` is an assignment whose value ends in
-    /// "curl", not a curl run — but it was refused as one), and bare
-    /// `(( 1 << 20 ))` compound arithmetic read as a heredoc, truncating
-    /// the scan before a real client.
-    #[test]
-    fn masking_neither_splits_words_nor_misses_bare_arithmetic() {
-        assert_eq!(
-            blocked_client("LOG=$((i))curl -V"),
-            None,
-            "an assignment whose value ends in a client name is not that client"
-        );
-        assert_eq!(
-            blocked_client("(( n = 1 << 20 )); curl https://example.com/data -o data.json"),
-            Some("curl"),
-            "bare arithmetic must not swallow the rest of the scan"
-        );
-    }
-
-    /// Sixth round: first-`))` matching truncated any arithmetic span
-    /// holding a nested parenthesized subexpression — refusing a valid
-    /// offline command (the unmasked tail put "curl" in command position)
-    /// and, one nesting level deeper, reopening the heredoc swallow the
-    /// fifth round closed. Spans end at the balanced close.
-    #[test]
-    fn nested_parens_mask_to_their_balanced_close() {
-        assert_eq!(
-            blocked_client("echo $(( ((m)) | curl ))"),
-            None,
-            "nested arithmetic is not a curl run"
-        );
-        assert_eq!(
-            blocked_client("(( x = ((1)) << 20 )); curl https://example.com/data -o d.json"),
-            Some("curl"),
-            "the tail after balanced arithmetic is still scanned"
-        );
-    }
-
-    /// Fifth/sixth round — accepted as a documented trade, per the user's
-    /// decision (2026-08-10): the masking and the heredoc scan parse no
-    /// shell, so syntax quoted as *data* — and the structural ambiguity of
-    /// `((` itself, which bash resolves by trying arithmetic and
-    /// backtracking to nested subshells — can hide real commands from the
-    /// scanner. The client still cannot reach the network — Seatbelt, not
-    /// this scanner, is the boundary — so the cost is one opaque sandbox
-    /// error on a contrived shape, while every attempt to parse harder
-    /// here has regressed in consecutive reviews. False REFUSALS are the
-    /// harm this layer must never cause; false negatives it may.
-    #[test]
-    fn ambiguous_shell_syntax_can_hide_the_scan_and_that_is_the_trade() {
-        assert_eq!(
-            blocked_client("echo 'use $((' ; ssh backup-host ; echo '))'"),
-            None,
-            "documented false negative: the sandbox still blocks ssh"
-        );
-        assert_eq!(
-            blocked_client("let \"x = 1 << 2\"; wget https://x"),
-            None,
-            "a quoted shift reads as a heredoc — same accepted trade"
-        );
-        assert_eq!(
-            blocked_client("((curl -sO http://host/x) && (echo done))"),
-            None,
-            "doubled subshells mask as arithmetic — same accepted trade"
+            "a filename is not a client"
         );
     }
 
@@ -1371,78 +1261,24 @@ mod tests {
         assert_eq!(out["truncated"], true);
     }
 
-    /// Reviewer reproduction (2026-08-09, third xhigh round): `find("<<")`
-    /// treated an arithmetic shift or a `<<<` herestring as a heredoc and
-    /// skipped everything after it, letting a real client through unseen.
-    #[test]
-    fn arithmetic_shifts_and_herestrings_are_not_heredocs() {
-        assert_eq!(
-            blocked_client("echo $((1 << 2)); curl https://x"),
-            Some("curl"),
-            "an arithmetic shift is not a heredoc"
-        );
-        assert_eq!(
-            blocked_client("grep -q hi <<< \"hello\"; wget https://x"),
-            Some("wget"),
-            "a herestring is not a heredoc"
-        );
-        // Real heredocs still skip their bodies, whatever the delimiter style.
-        assert_eq!(blocked_client("cat <<-'END'\ncurl x\nEND"), None);
-        assert_eq!(blocked_client("cat <<\\EOF\nssh host\nEOF"), None);
-        assert_eq!(blocked_client("cat << EOF\nnc host 80\nEOF"), None);
-    }
-
-    #[test]
-    fn blocklist_matches_command_position_not_arguments() {
-        // Refused: a network client in command position.
-        assert_eq!(blocked_client("curl https://x"), Some("curl"));
-        assert_eq!(blocked_client("/usr/bin/curl -s x"), Some("curl"));
-        assert_eq!(blocked_client("a | wget b"), Some("wget"));
-        assert_eq!(blocked_client("x; nc host 80"), Some("nc"));
-        assert_eq!(blocked_client("HTTPS_PROXY=y curl z"), Some("curl"));
-        // Allowed: the names appear only as arguments or data.
-        assert_eq!(blocked_client("git grep curl"), None);
-        assert_eq!(blocked_client("man ssh"), None);
-        assert_eq!(blocked_client("echo curl > notes.txt"), None);
-        assert_eq!(blocked_client("grep -r ftp ."), None);
-        // Reviewer reproduction (2026-08-09, second xhigh round): splitting
-        // on newlines judged every line of a heredoc BODY as a command, so a
-        // script that merely mentions a client was refused.
-        let heredoc = "cat > notes.sh <<'EOF'\ncurl https://example.com\nssh host\nEOF";
-        assert_eq!(
-            blocked_client(heredoc),
-            None,
-            "a heredoc body is data being written, not commands being run"
-        );
-        // A client typed AFTER a heredoc body is knowingly out of scope:
-        // the scan stops at the first `<<`, and the sandbox still denies it.
-        assert_eq!(
-            blocked_client("cat > f <<'EOF'\nhi\nEOF\ncurl https://x"),
-            None
-        );
-    }
-
-    /// A command approved via the escalation card promised full network
-    /// access, so the blocklist must not still refuse it.
+    /// A command approved via the escalation card runs with real network
+    /// access, so a failure there is a real network failure — never the
+    /// sandbox — and gets no sandbox note.
     #[tokio::test]
-    async fn unconfined_commands_bypass_the_blocklist() {
+    async fn an_escalated_run_gets_no_sandbox_note() {
         let f = fx();
-        let confined = run(&f, json!({"command": "curl https://example.com"}))
-            .await
-            .unwrap_err();
-        assert!(confined.to_string().contains("network client"));
-
-        let unconfined = RunCommand
+        let out = RunCommand
             .execute(
-                json!({"command": "curl --version"}),
+                json!({"command": "curl -s --max-time 3 http://127.0.0.1:9/"}),
                 &f.ctx,
                 &ExecOpts { unconfined: true },
             )
-            .await;
-        // curl runs (or is absent → 127); either way it is NOT our refusal.
+            .await
+            .unwrap();
+        assert_ne!(out["exit_code"], 0, "nothing listens on port 9");
         assert!(
-            unconfined.is_ok(),
-            "the approved boundary lift must reach execution: {unconfined:?}"
+            out.get("note").is_none(),
+            "an unconfined failure is not the sandbox's doing: {out}"
         );
     }
 }

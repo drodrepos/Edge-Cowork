@@ -467,9 +467,10 @@ describe("open", () => {
     expect(state.pendingApproval?.canRemember).toBe(false);
   });
 
-  it("maps a pre-flag override card to the re-take it promised", async () => {
-    // Sixth round: entries logged before backup_rearm existed promised the
-    // then-unconditional re-take; absent must not read as "runs bare".
+  it("reads an absent rearm flag as the conservative false", async () => {
+    // Pre-release log policy (2026-08-11): no meaning is inferred from an
+    // absent field; approving such a card runs bare, and protection
+    // re-arms behind the NEXT card — the safe direction.
     (api.getTranscript as Mock).mockResolvedValue([
       { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       assistantWithCall("a1", "c1"),
@@ -480,7 +481,7 @@ describe("open", () => {
     ]);
 
     await useTaskStore.getState().open("A");
-    expect(useTaskStore.getState().pendingApproval?.backupRearm).toBe(true);
+    expect(useTaskStore.getState().pendingApproval?.backupRearm).toBe(false);
   });
 
   it("restores a parked question card from the log", async () => {
@@ -890,6 +891,34 @@ describe("running a turn", () => {
     );
     expect(useTaskStore.getState().pendingApproval).toBeNull();
     expect(useTaskStore.getState().status).toBe("idle");
+  });
+
+  it("restores the stashed card when the respond and the log both fail", async () => {
+    // Seventh round: a rejected respond whose follow-up log read also
+    // fails must not strand a parked session cardless and idle — the
+    // engine may still be holding the card.
+    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    await useTaskStore.getState().open("A");
+    useTaskStore.setState({
+      pendingApproval: {
+        requestId: "r1",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write report.md",
+        args: null,
+        destructive: false,
+        canRemember: true,
+      },
+      status: "awaiting_approval",
+    });
+    (api.resolveApproval as Mock).mockRejectedValue("ipc failed");
+    (api.getTranscript as Mock).mockRejectedValue("log unreadable");
+
+    await useTaskStore.getState().respondToApproval("r1", true, {});
+
+    expect(useTaskStore.getState().pendingApproval?.requestId).toBe("r1");
+    expect(useTaskStore.getState().status).toBe("awaiting_approval");
   });
 
   it("drops a click aimed at a card that is no longer open", async () => {
