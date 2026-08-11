@@ -88,7 +88,11 @@ interface TaskStore {
   /** Clear the view — used when the open session is deleted. */
   clear: () => void;
   send: (content: string) => Promise<void>;
+  /** `requestId` is the card the user saw — bound at render time, so a
+      click racing a card swap is rejected instead of answering the new
+      card blind. */
   respondToApproval: (
+    requestId: string,
     approved: boolean,
     options?: { message?: string; remember?: boolean },
   ) => Promise<void>;
@@ -206,23 +210,44 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     pendingText = "";
     if (token !== openToken || !isCurrent(sessionId)) return;
 
-    let items: TranscriptItem[] | null = null;
+    let entries: SessionEntry[] | null = null;
     try {
-      items = toItems(await api.getTranscript(sessionId));
+      entries = await api.getTranscript(sessionId);
     } catch {
       // The session can vanish mid-run (deleted from the sidebar). Keep
       // whatever is on screen rather than leaving the view stuck mid-stream.
     }
     if (token !== openToken || !isCurrent(sessionId)) return;
 
-    // A parked run keeps its card; only a settled one goes idle.
-    const parked =
-      status === "awaiting_approval" || status === "awaiting_answer";
+    if (!entries) {
+      // Without the log, fall back to the call's own status word.
+      const parked =
+        status === "awaiting_approval" || status === "awaiting_answer";
+      set({
+        streaming: "",
+        liveActions: [],
+        status: parked ? (status as SessionStatus) : "idle",
+      });
+      return;
+    }
+
+    // The log is the truth — including for the pending card, so a card
+    // cleared optimistically by a respond that then FAILED (a stale-card
+    // click the engine rejected) comes back instead of stranding the
+    // session cardless. The live event's card is preferred when it is the
+    // same card the log names: it carries the args a restored card cannot.
+    const fromLog = pendingFromLog(entries);
+    const live = get().pendingApproval;
     set({
-      ...(items ? { items } : {}),
+      items: toItems(entries),
+      ...fromLog,
+      ...(live &&
+      fromLog.pendingApproval &&
+      live.requestId === fromLog.pendingApproval.requestId
+        ? { pendingApproval: live }
+        : {}),
       streaming: "",
       liveActions: [],
-      status: parked ? (status as SessionStatus) : "idle",
     });
   };
 
@@ -335,15 +360,19 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       );
     },
 
-    respondToApproval: async (approved, options) => {
+    respondToApproval: async (requestId, approved, options) => {
       const sessionId = get().sessionId;
       const pending = get().pendingApproval;
       if (!sessionId || !pending) return;
+      // A click aimed at a card that is no longer the open one must not
+      // reach the engine as an answer to the replacement.
+      if (pending.requestId !== requestId) return;
       const token = openToken;
       set({ pendingApproval: null });
       await drive(sessionId, token, (onEvent) =>
         api.resolveApproval(
           sessionId,
+          requestId,
           { approved, message: options?.message, remember: options?.remember },
           onEvent,
         ),
@@ -453,7 +482,12 @@ function pendingFromLog(entries: SessionEntry[]): {
           entry.backup_error == null,
         pausedAfter: entry.paused_after,
         backupError: entry.backup_error,
-        backupRearm: entry.backup_rearm,
+        // Entries from before the flag existed promised the then-
+        // unconditional re-take on their override cards (shell tree
+        // clones never re-took); mirrors replay() in Rust.
+        backupRearm:
+          entry.backup_rearm ??
+          (entry.backup_error != null && entry.risk !== "shell"),
         escalation: entry.escalation,
       },
       pendingQuestions: null,

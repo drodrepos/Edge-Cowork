@@ -213,9 +213,14 @@ pub enum SessionEntry {
         /// re-takes a baseline of the file's current content (the
         /// single-file override). False when the card's word is final —
         /// shell tree clones are never re-taken, and a failed re-take
-        /// re-presents the card as "nothing restorable".
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        backup_rearm: bool,
+        /// re-presents the card as "nothing restorable". The engine always
+        /// writes `Some`; `None` marks an entry from before the flag
+        /// existed, whose override card promised the old unconditional
+        /// re-take — replay maps it accordingly (sixth round: defaulting
+        /// to false ran those approvals bare).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        backup_rearm: Option<bool>,
         /// Set when a boundary this call cannot honor was found before the
         /// card (a confinement profile that will not apply): approving is
         /// the explicit decision to lift that boundary. Never rememberable.
@@ -678,7 +683,7 @@ mod tests {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: None,
-                backup_rearm: false,
+                backup_rearm: None,
                 escalation: None,
             },
             SessionEntry::ApprovalDecision {

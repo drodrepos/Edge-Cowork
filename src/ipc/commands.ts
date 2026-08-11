@@ -60,9 +60,14 @@ export function runTurn(
   return invoke<SessionStatus>("run_turn", { sessionId, onEvent: channel });
 }
 
-/** Answer a parked approval and continue the run. */
+/**
+ * Answer a parked approval and continue the run. `requestId` names the
+ * card being answered: the engine rejects a stale id, so a click that
+ * races a card swap can never answer a card the user has not seen.
+ */
 export function resolveApproval(
   sessionId: string,
+  requestId: string,
   decision: { approved: boolean; message?: string; remember?: boolean },
   onEvent: (event: AgentEvent) => void,
 ): Promise<SessionStatus> {
@@ -70,6 +75,7 @@ export function resolveApproval(
   channel.onmessage = onEvent;
   return invoke<SessionStatus>("resolve_approval", {
     sessionId,
+    requestId,
     approved: decision.approved,
     message: decision.message ?? null,
     remember: decision.remember ?? false,

@@ -212,7 +212,14 @@ export function TaskView({
               request={pendingApproval}
               folders={session?.session_grants ?? []}
               onRespond={(approved, options) =>
-                void respondToApproval(approved, options)
+                // The id is bound at render time: a click that races a card
+                // swap answers the card the user SAW, and the engine
+                // rejects it as stale rather than acting on the new one.
+                void respondToApproval(
+                  pendingApproval.requestId,
+                  approved,
+                  options,
+                )
               }
             />
           ) : null}

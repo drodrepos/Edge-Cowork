@@ -176,6 +176,7 @@ pub async fn run_turn(
 pub async fn resolve_approval(
     state: State<'_, AppState>,
     session_id: String,
+    request_id: String,
     approved: bool,
     message: Option<String>,
     remember: bool,
@@ -186,6 +187,7 @@ pub async fn resolve_approval(
         &session_id,
         on_event,
         Drive::Approval {
+            request_id,
             approved,
             message,
             remember,
@@ -212,6 +214,10 @@ pub async fn answer_question(
 enum Drive {
     Continue,
     Approval {
+        /// The card this decision answers. The engine rejects a stale id,
+        /// so a click aimed at a superseded card cannot answer the
+        /// replacement the user has not seen.
+        request_id: String,
         approved: bool,
         message: Option<String>,
         remember: bool,
@@ -248,10 +254,15 @@ async fn drive(
     let outcome = match how {
         Drive::Continue => runtime.resume().await,
         Drive::Approval {
+            request_id,
             approved,
             message,
             remember,
-        } => runtime.resolve_approval(approved, message, remember).await,
+        } => {
+            runtime
+                .resolve_approval(Some(&request_id), approved, message, remember)
+                .await
+        }
         Drive::Answer { answers } => runtime.answer_question(answers).await,
     };
 

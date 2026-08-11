@@ -77,9 +77,26 @@ fn mask_arithmetic(command: &str) -> String {
         } else {
             open
         };
-        match masked[open + 2..].find("))") {
-            Some(rel_end) => {
-                let end = open + 2 + rel_end + 2;
+        // The span ends at the BALANCED close, not the first `))`: a
+        // nested parenthesized subexpression ending in `))` truncated the
+        // mask and left the arithmetic tail unmasked (sixth round).
+        let mut depth = 2usize;
+        let mut close = None;
+        for (i, b) in masked.bytes().enumerate().skip(open + 2) {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(i + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match close {
+            Some(end) => {
                 masked.replace_range(start..end, &"x".repeat(end - start));
                 from = end;
             }
@@ -220,40 +237,28 @@ fn seed_git_identity(home: &std::path::Path, identity: Option<(String, String)>)
     // Bytes end-to-end: `git config` stores value bytes raw, so the body is
     // not reliably UTF-8 — a defaulted string read here turned one stray
     // byte into an empty body and clobbered every agent-written setting
-    // (fifth round).
-    let mut body = std::fs::read(&config).unwrap_or_default();
-    if is_legacy_seeder_file(&body) {
-        // Session HOMEs from before the include design hold a .gitconfig
-        // wholly owned by the old seeder: one raw, unescaped [user] block,
-        // rewritten every run. Left in place BELOW the include, git's
-        // last-value-wins keeps it in charge forever (and a name with a
-        // backslash keeps the whole file unparseable). The exact legacy
-        // shape is replaced; a body holding anything more is not ours to
-        // rewrite and is left alone.
-        body.clear();
-    }
+    // (fifth round). And unreadable is not empty: rewriting a file we
+    // cannot see is the same clobber through the error path (sixth round),
+    // so anything but a clean read or a clean absence skips this run.
+    let body = match std::fs::read(&config) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return,
+    };
     // The include must BE the file's head, not merely appear somewhere in
     // it: a substring test was fooled by a comment or a longer path (fifth
     // round). A duplicate include lower down is harmless — same content.
+    // The body itself is the session's (git and the agent write it) and is
+    // never rewritten: a fifth-round heuristic that "healed" pre-include
+    // legacy files was byte-indistinguishable from deliberate agent config
+    // and erased it (sixth round). Dev-only session HOMEs from pre-include
+    // builds may still carry a raw [user] block below the include — those
+    // stay broken by their own content, deliberately; Settings > Clear now
+    // resets a session's scratch HOME.
     const INCLUDE_BLOCK: &[u8] = b"[include]\n\tpath = identity.gitconfig\n";
     if !body.starts_with(INCLUDE_BLOCK) {
         let _ = std::fs::write(&config, [INCLUDE_BLOCK, body.as_slice()].concat());
     }
-}
-
-/// Exactly the old seeder's whole-file emission — `[user]` then one raw
-/// name line and one raw email line, nothing else. Anything else at the
-/// head (our include, agent-written sections) means the file is not the
-/// legacy layout and must not be touched.
-fn is_legacy_seeder_file(body: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(body) else {
-        return false;
-    };
-    let mut lines = text.lines();
-    lines.next() == Some("[user]")
-        && lines.next().is_some_and(|l| l.starts_with("\tname = "))
-        && lines.next().is_some_and(|l| l.starts_with("\temail = "))
-        && lines.next().is_none()
 }
 
 impl RunCommand {
@@ -1070,15 +1075,37 @@ mod tests {
         );
     }
 
-    /// Fifth round, finding 11 — accepted as a documented trade, per the
-    /// user's decision (2026-08-10): the masking and the heredoc scan are
-    /// quote-blind, so shell syntax quoted as *data* can hide real
-    /// commands from the scanner. The client still cannot reach the
-    /// network — Seatbelt, not this scanner, is the boundary — so the
-    /// cost is one opaque sandbox error on a contrived shape, and a
-    /// quote-state walker here has regressed in two consecutive reviews.
+    /// Sixth round: first-`))` matching truncated any arithmetic span
+    /// holding a nested parenthesized subexpression — refusing a valid
+    /// offline command (the unmasked tail put "curl" in command position)
+    /// and, one nesting level deeper, reopening the heredoc swallow the
+    /// fifth round closed. Spans end at the balanced close.
     #[test]
-    fn quoted_shell_syntax_can_hide_the_scan_and_that_is_the_trade() {
+    fn nested_parens_mask_to_their_balanced_close() {
+        assert_eq!(
+            blocked_client("echo $(( ((m)) | curl ))"),
+            None,
+            "nested arithmetic is not a curl run"
+        );
+        assert_eq!(
+            blocked_client("(( x = ((1)) << 20 )); curl https://example.com/data -o d.json"),
+            Some("curl"),
+            "the tail after balanced arithmetic is still scanned"
+        );
+    }
+
+    /// Fifth/sixth round — accepted as a documented trade, per the user's
+    /// decision (2026-08-10): the masking and the heredoc scan parse no
+    /// shell, so syntax quoted as *data* — and the structural ambiguity of
+    /// `((` itself, which bash resolves by trying arithmetic and
+    /// backtracking to nested subshells — can hide real commands from the
+    /// scanner. The client still cannot reach the network — Seatbelt, not
+    /// this scanner, is the boundary — so the cost is one opaque sandbox
+    /// error on a contrived shape, while every attempt to parse harder
+    /// here has regressed in consecutive reviews. False REFUSALS are the
+    /// harm this layer must never cause; false negatives it may.
+    #[test]
+    fn ambiguous_shell_syntax_can_hide_the_scan_and_that_is_the_trade() {
         assert_eq!(
             blocked_client("echo 'use $((' ; ssh backup-host ; echo '))'"),
             None,
@@ -1088,6 +1115,11 @@ mod tests {
             blocked_client("let \"x = 1 << 2\"; wget https://x"),
             None,
             "a quoted shift reads as a heredoc — same accepted trade"
+        );
+        assert_eq!(
+            blocked_client("((curl -sO http://host/x) && (echo done))"),
+            None,
+            "doubled subshells mask as arithmetic — same accepted trade"
         );
     }
 
@@ -1237,52 +1269,59 @@ mod tests {
         assert_eq!(safe, "/x", "the existing body survives the prepend");
     }
 
-    /// Fifth round: session HOMEs from before the include design hold a
-    /// .gitconfig wholly owned by the old seeder — one raw, unescaped
-    /// [user] block, rewritten every run. Prepending the include above it
-    /// let git's last-value-wins keep the stale (often unparseable) block
-    /// in charge forever. The exact legacy shape is replaced; a body
-    /// holding anything more is not ours to rewrite.
+    /// Sixth round: a [user]-only body is byte-indistinguishable from the
+    /// pre-include seeder's emission, and a fifth-round heuristic that
+    /// "healed" the latter erased the former — a deliberate agent identity,
+    /// gone on the next seeding. The seeder owns only the include line at
+    /// the head; the body is the session's, byte for byte. (Dev HOMEs from
+    /// pre-include builds keep their own raw [user] block — deliberately
+    /// unhealed; Clear now resets them.)
     #[test]
-    fn a_pre_upgrade_seeder_file_is_replaced_not_outranked() {
+    fn an_agent_written_user_section_is_never_ours_to_rewrite() {
         let home = TempDir::new().unwrap();
         let config = home.path().join(".gitconfig");
-        // The old seeder's exact emission for a backslashed name — a file
-        // git refuses wholesale ("bad config line").
-        std::fs::write(
-            &config,
-            "[user]\n\tname = Domain\\User\n\temail = du@example.com\n",
-        )
-        .unwrap();
+        // Exactly what `git config --global user.name/user.email` write
+        // into an empty HOME — and exactly the old seeder's shape.
+        let agent = b"[user]\n\tname = Agent\n\temail = agent@task\n";
+        std::fs::write(&config, agent).unwrap();
 
         seed_git_identity(
             home.path(),
-            Some((r"Domain\User".into(), "du@example.com".into())),
-        );
-        let (ok, got) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
-        assert!(ok, "the legacy block must not keep outranking the seed");
-        assert_eq!(got, r"Domain\User");
-
-        // A body with agent-written extras is left alone — the include
-        // still goes in above it, and its own values still win.
-        let home2 = TempDir::new().unwrap();
-        std::fs::write(
-            home2.path().join(".gitconfig"),
-            "[user]\n\tname = Ada\n\temail = ada@example.com\n[safe]\n\tdirectory = /kept\n",
-        )
-        .unwrap();
-        seed_git_identity(
-            home2.path(),
             Some(("Seed".into(), "seed@example.com".into())),
         );
-        let (_, safe) = git_in(
-            home2.path(),
-            home2.path(),
-            &["config", "--get", "safe.directory"],
+        let body = std::fs::read(&config).unwrap();
+        assert!(
+            body.starts_with(b"[include]\n\tpath = identity.gitconfig\n"),
+            "the include heads the file"
         );
-        assert_eq!(safe, "/kept");
-        let (_, name) = git_in(home2.path(), home2.path(), &["config", "--get", "user.name"]);
-        assert_eq!(name, "Ada", "agent-written extras keep their own values");
+        assert!(
+            body.ends_with(agent),
+            "the agent's section survives byte-identical"
+        );
+        let (_, name) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
+        assert_eq!(name, "Agent", "the agent's deliberate identity outranks the seed");
+    }
+
+    /// Sixth round: a .gitconfig the seeder cannot READ (chmod 200, a
+    /// transient I/O error) must not be treated as empty and rewritten —
+    /// the write bit may still be set, and the "empty" rewrite erased the
+    /// whole body.
+    #[test]
+    fn an_unreadable_gitconfig_is_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = TempDir::new().unwrap();
+        let config = home.path().join(".gitconfig");
+        std::fs::write(&config, "[safe]\n\tdirectory = /keep-me\n").unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o200)).unwrap();
+
+        seed_git_identity(home.path(), Some(("Ada".into(), "ada@example.com".into())));
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::read(&config).unwrap(),
+            b"[safe]\n\tdirectory = /keep-me\n",
+            "a body the seeder could not read is not the seeder's to replace"
+        );
     }
 
     /// Reviewer reproduction (2026-08-10, fourth xhigh round): a seeded

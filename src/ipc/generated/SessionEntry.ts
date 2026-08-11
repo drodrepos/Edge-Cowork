@@ -46,7 +46,11 @@ backup_error?: string,
  * re-takes a baseline of the file's current content (the
  * single-file override). False when the card's word is final —
  * shell tree clones are never re-taken, and a failed re-take
- * re-presents the card as "nothing restorable".
+ * re-presents the card as "nothing restorable". The engine always
+ * writes `Some`; `None` marks an entry from before the flag
+ * existed, whose override card promised the old unconditional
+ * re-take — replay maps it accordingly (sixth round: defaulting
+ * to false ran those approvals bare).
  */
 backup_rearm?: boolean, 
 /**

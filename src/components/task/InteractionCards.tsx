@@ -180,9 +180,13 @@ export function ApprovalCard({
           ) : null}
           <button
             className="ec-btn ec-btn--filled"
-            // Destructive actions and boundary lifts never get a
-            // default-focused Allow — Enter must not approve them blind.
-            autoFocus={!request.destructive && !escalated}
+            // Destructive actions, boundary lifts, and backup-error cards
+            // never get a default-focused Allow — Enter must not approve
+            // them blind (a re-presented card can appear at the exact spot
+            // an ordinary card just vacated).
+            autoFocus={
+              !request.destructive && !escalated && request.backupError == null
+            }
             onClick={() => onRespond(true)}
           >
             {escalated

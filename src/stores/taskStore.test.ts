@@ -467,6 +467,22 @@ describe("open", () => {
     expect(state.pendingApproval?.canRemember).toBe(false);
   });
 
+  it("maps a pre-flag override card to the re-take it promised", async () => {
+    // Sixth round: entries logged before backup_rearm existed promised the
+    // then-unconditional re-take; absent must not read as "runs bare".
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      assistantWithCall("a1", "c1"),
+      {
+        ...approvalRequest("r1", "c1", "Write report.md"),
+        backup_error: "could not back up",
+      },
+    ]);
+
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().pendingApproval?.backupRearm).toBe(true);
+  });
+
   it("restores a parked question card from the log", async () => {
     // The engine parks on ask_user and the frontend rebuilt only approvals,
     // so the session reopened looking idle with no way to answer.
@@ -803,7 +819,15 @@ describe("running a turn", () => {
   });
 
   it("keeps the session parked when a run stops on an approval", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    // The post-run settle re-reads the log, and the log always holds the
+    // request the engine parked on (it is appended before the event).
+    (api.getTranscript as Mock)
+      .mockResolvedValueOnce([])
+      .mockResolvedValue([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+      ]);
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -829,6 +853,9 @@ describe("running a turn", () => {
 
     const state = useTaskStore.getState();
     expect(state.pendingApproval?.summary).toBe("Write report.md");
+    // The live event's card is kept (it carries args a restored card
+    // cannot), not replaced by the log-derived one.
+    expect(state.pendingApproval?.args).toEqual({ path: "/g/report.md" });
     // Forcing this back to "idle" was what stranded parked sessions.
     expect(state.status).toBe("awaiting_approval");
   });
@@ -851,15 +878,44 @@ describe("running a turn", () => {
     });
 
     (api.resolveApproval as Mock).mockResolvedValue("idle");
-    await useTaskStore.getState().respondToApproval(true, { remember: true });
+    await useTaskStore
+      .getState()
+      .respondToApproval("r1", true, { remember: true });
 
     expect(api.resolveApproval).toHaveBeenCalledWith(
       "A",
+      "r1",
       { approved: true, message: undefined, remember: true },
       expect.any(Function),
     );
     expect(useTaskStore.getState().pendingApproval).toBeNull();
     expect(useTaskStore.getState().status).toBe("idle");
+  });
+
+  it("drops a click aimed at a card that is no longer open", async () => {
+    // Sixth round: a decision names the card it answers. A respond bound
+    // to a superseded card must not reach the engine as an answer to the
+    // replacement.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    useTaskStore.setState({
+      pendingApproval: {
+        requestId: "r2",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write report.md",
+        args: null,
+        destructive: false,
+        canRemember: false,
+      },
+      status: "awaiting_approval",
+    });
+
+    await useTaskStore.getState().respondToApproval("r1", true, {});
+
+    expect(api.resolveApproval).not.toHaveBeenCalled();
+    expect(useTaskStore.getState().pendingApproval?.requestId).toBe("r2");
   });
 
   it("drops the optimistic bubble and rethrows when the send is rejected", async () => {

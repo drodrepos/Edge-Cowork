@@ -52,6 +52,12 @@ enum FileRecord {
     BackedUp { id: String },
     /// The session created this file; there is no original to protect.
     CreatedBySession,
+    /// The file pre-existed but its original is unrecoverable, and the
+    /// user has acknowledged that on a "nothing restorable" card. Later
+    /// mutations keep surfacing the override card and re-arm only behind
+    /// it — without this record, the next mutation would silently clone
+    /// mid-session content as a fresh "original" (sixth round).
+    Forfeit,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -171,6 +177,22 @@ impl BackupStore {
         self.backup_inner(file, true)
     }
 
+    /// Record that a pre-existing file ran a mutation with no backup at
+    /// all — the user approved the bare "nothing restorable" card. A path
+    /// with no record would otherwise get a clean fresh baseline of
+    /// agent-written content on its NEXT mutation (sixth round); the
+    /// Forfeit record keeps routing it through the override card instead.
+    /// A path that already has a record keeps its own truth.
+    pub fn forfeit_baseline(&self, file: &Path) -> Result<(), BackupError> {
+        let mut index = self.load_index()?;
+        let key = file.to_string_lossy().into_owned();
+        if index.files.contains_key(&key) {
+            return Ok(());
+        }
+        index.files.insert(key, FileRecord::Forfeit);
+        self.save_index(&index)
+    }
+
     fn backup_inner(&self, file: &Path, heal: bool) -> Result<Option<BackupOutcome>, BackupError> {
         let mut index = self.load_index()?;
         let key = file.to_string_lossy().into_owned();
@@ -193,6 +215,17 @@ impl BackupStore {
                 }
                 // Healing: fall through to clone the current content into
                 // a new unit, replacing the stale record.
+                had_baseline = true;
+            }
+            Some(FileRecord::Forfeit) => {
+                if !heal {
+                    return Err(BackupError::Failed {
+                        file: file.display().to_string(),
+                        message: "its original was forfeited when an earlier change ran without a backup, so this change would have no restorable original".into(),
+                    });
+                }
+                // Healing re-arms from the current content, exactly as for
+                // a swept baseline: the forfeit was acknowledged once.
                 had_baseline = true;
             }
             None => {}
@@ -882,6 +915,43 @@ mod tests {
         let next = s.ensure_backup(&file).unwrap().expect("record healed");
         assert_eq!(next.id, healed.id);
         assert!(!next.fresh);
+    }
+
+    /// Sixth round: a bare "nothing restorable" approval used to leave the
+    /// path with NO record, so the next mutation silently cloned agent
+    /// content as a fresh clean "original". The forfeit record keeps
+    /// routing the path through the override card, and re-arms only
+    /// behind one.
+    #[test]
+    fn a_forfeited_baseline_keeps_carding_instead_of_rebaselining() {
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("locked.md", "original");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        s.forfeit_baseline(&file).unwrap();
+        std::fs::write(&file, "agent draft").unwrap();
+        let err = s.ensure_backup(&file).unwrap_err();
+        assert!(err.to_string().contains("forfeited"), "{err}");
+
+        // Behind the override card, protection re-arms from what is there
+        // — the user has seen "the original can't be restored".
+        let healed = s.rearm_backup(&file).unwrap().expect("re-armed");
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("S1/backups").join(&healed.id)).unwrap(),
+            "agent draft"
+        );
+
+        // A path that already has a record keeps its own truth: a
+        // session-created file stays exempt, forfeit or no forfeit.
+        let created = grant.path().canonicalize().unwrap().join("draft.md");
+        assert_eq!(s.ensure_backup(&created).unwrap(), None);
+        s.forfeit_baseline(&created).unwrap();
+        std::fs::write(&created, "revision").unwrap();
+        assert_eq!(
+            s.ensure_backup(&created).unwrap(),
+            None,
+            "an existing record is never overwritten by a forfeit"
+        );
     }
 
     /// Reviewer reproduction (2026-08-10, fifth xhigh round): healing a

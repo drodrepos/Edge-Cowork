@@ -94,6 +94,11 @@ struct Request {
     backup_id: Option<String>,
     backup_fresh: bool,
     call: Option<ToolCall>,
+    /// A later request re-claimed this one's call (the runtime re-presented
+    /// its card): the card was withdrawn, so nothing about it — including a
+    /// persisted decision — may act on the session (sixth round: a
+    /// superseded crash-window approval kept rebuilding its gate rule).
+    superseded: bool,
 }
 
 /// Rebuild wire history and pending state from a session log.
@@ -244,6 +249,27 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                         && !resolved.contains(i)
                 });
                 if let Some(i) = index {
+                    if claimed.contains(&i) {
+                        // A re-claim within the turn is the runtime
+                        // re-presenting the card: every earlier request for
+                        // this call is withdrawn, decisions and all.
+                        for r in requests[turn_requests_from..].iter_mut() {
+                            if r.call_index == Some(i) {
+                                r.superseded = true;
+                                // A pause approval it carried is withdrawn
+                                // with it (at most one pause card exists
+                                // per run, so unwinding cannot clobber a
+                                // different card's resume).
+                                if r.paused_after.is_some()
+                                    && decisions
+                                        .get(&r.id)
+                                        .is_some_and(|d| d.decision == ApprovalOutcome::Approved)
+                                {
+                                    bulk_resumed = false;
+                                }
+                            }
+                        }
+                    }
                     claimed.insert(i);
                 }
                 requests.push(Request {
@@ -253,11 +279,18 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     risk: *risk,
                     paused_after: *paused_after,
                     backup_error: backup_error.clone(),
-                    backup_rearm: *backup_rearm,
+                    // Entries from before the flag existed carried the old
+                    // unconditional promise: an override card re-took the
+                    // baseline on approval (tree clones — Shell tier —
+                    // never did). Only an explicit `Some(false)` means the
+                    // card said nothing will be re-taken.
+                    backup_rearm: backup_rearm
+                        .unwrap_or(backup_error.is_some() && *risk != RiskTier::Shell),
                     escalation: escalation.clone(),
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
                     call: index.map(|i| turn_calls[i].clone()),
+                    superseded: false,
                 });
             }
             SessionEntry::ApprovalDecision {
@@ -343,9 +376,12 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         .collect();
 
     // Approvals the user chose to remember, so the gate survives a restart.
-    // Each rule is rebuilt from the call captured with its own request.
+    // Each rule is rebuilt from the call captured with its own request — and
+    // never from a superseded one: its card was withdrawn before the action
+    // ran, so a decision it carries must not arm anything.
     let remembered_calls = requests
         .iter()
+        .filter(|r| !r.superseded)
         .filter_map(|r| {
             let decided = decisions.get(&r.id)?;
             (decided.remember && decided.decision == ApprovalOutcome::Approved)
@@ -444,7 +480,7 @@ mod tests {
             backup_id: None,
             backup_fresh: false,
             backup_error: None,
-            backup_rearm: false,
+            backup_rearm: None,
             escalation: None,
         }
     }
@@ -790,7 +826,7 @@ mod tests {
                 backup_id: None,
                 backup_fresh: false,
                 backup_error: Some("its earlier backup was cleared or expired".into()),
-                backup_rearm: true,
+                backup_rearm: Some(true),
                 escalation: None,
             },
         ];
@@ -806,6 +842,115 @@ mod tests {
             }
             other => panic!("expected the re-presented card, got {other:?}"),
         }
+    }
+
+    /// Sixth round: a superseded request's persisted decision must not act
+    /// on the session. Crash-window shape — approve-with-remember lands on
+    /// disk, the app dies before the result, and the re-asked card is
+    /// re-presented (swept baseline): the old decision must not rebuild
+    /// the "always allow" rule while the honest card sits undecided. A
+    /// decision on the LATEST request still arms normally.
+    #[test]
+    fn a_superseded_decision_arms_nothing() {
+        let represent = |id: &str| SessionEntry::ApprovalRequest {
+            id: id.into(),
+            ts: 0,
+            call_id: "c1".into(),
+            tool: "write_file".into(),
+            summary: "Run write_file".into(),
+            risk: RiskTier::Write,
+            paused_after: None,
+            backup_id: None,
+            backup_fresh: false,
+            backup_error: Some("its earlier backup was cleared or expired".into()),
+            backup_rearm: Some(true),
+            escalation: None,
+        };
+        let entries = vec![
+            user("u1", "write it"),
+            assistant_calls("a1", vec![call("c1", "write_file")]),
+            request("r1", "c1"),
+            decision("r1", ApprovalOutcome::Approved, true),
+            represent("r2"),
+        ];
+        let state = replay(&entries);
+        assert!(
+            state.remembered_calls.is_empty(),
+            "a withdrawn card's decision must not arm a rule"
+        );
+        match state.pending {
+            Some(PendingInteraction::Approval(a)) => {
+                assert_eq!(a.request_id, "r2");
+                assert!(a.decided.is_none(), "the honest card is undecided");
+            }
+            other => panic!("expected the re-presented card, got {other:?}"),
+        }
+
+        // The final card's own approved decision carries the intent.
+        let mut settled = entries;
+        settled.push(decision("r2", ApprovalOutcome::Approved, true));
+        settled.push(tool_ok("c1", "write_file"));
+        assert_eq!(
+            replay(&settled).remembered_calls.len(),
+            1,
+            "the rule arms from the card that actually ran"
+        );
+    }
+
+    /// Sixth round: entries logged before the backup_rearm flag existed
+    /// promised the old unconditional re-take on their override cards, so
+    /// absent must map to that promise — defaulting to false ran those
+    /// approvals bare, a cross-version data-loss window. An explicit
+    /// `false` (a card that SAID nothing will be re-taken) stays false,
+    /// and a shell card never promised one.
+    #[test]
+    fn a_pre_flag_override_card_still_promises_the_rearm() {
+        let old = |tool: &str, risk: &str| -> SessionEntry {
+            serde_json::from_str(&format!(
+                r#"{{"t":"approval_request","id":"r1","call_id":"c1","tool":"{tool}","summary":"s","risk":"{risk}","backup_error":"could not back up"}}"#
+            ))
+            .unwrap()
+        };
+        let pending_rearm = |entries: Vec<SessionEntry>| match replay(&entries).pending {
+            Some(PendingInteraction::Approval(a)) => a.backup_rearm,
+            other => panic!("expected a pending approval, got {other:?}"),
+        };
+
+        assert!(
+            pending_rearm(vec![
+                user("u1", "write it"),
+                assistant_calls("a1", vec![call("c1", "write_file")]),
+                old("write_file", "write"),
+            ]),
+            "the old card's re-take promise survives the upgrade"
+        );
+        assert!(
+            !pending_rearm(vec![
+                user("u1", "run it"),
+                assistant_calls("a1", vec![call("c1", "run_command")]),
+                old("run_command", "shell"),
+            ]),
+            "a tree clone was never re-taken, before the flag or after"
+        );
+
+        let mut bare = request("r1", "c1");
+        if let SessionEntry::ApprovalRequest {
+            backup_error,
+            backup_rearm,
+            ..
+        } = &mut bare
+        {
+            *backup_error = Some("could not back up".into());
+            *backup_rearm = Some(false);
+        }
+        assert!(
+            !pending_rearm(vec![
+                user("u1", "write it"),
+                assistant_calls("a1", vec![call("c1", "write_file")]),
+                bare,
+            ]),
+            "an explicit false is a card that said nothing will be re-taken"
+        );
     }
 
     /// Same class, question side: a parked ask_user whose id repeats an
