@@ -1,0 +1,3 @@
+# ts-rs re-emits these on every cargo test run; formatting them would
+# dirty the working tree after each regeneration.
+src/ipc/generated/

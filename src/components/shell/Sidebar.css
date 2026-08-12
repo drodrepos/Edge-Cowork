@@ -103,7 +103,11 @@
   min-height: 0;
   overflow-y: auto;
   /* Soft fade instead of a hard cut at the bottom. */
-  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent 100%);
+  mask-image: linear-gradient(
+    to bottom,
+    #000 calc(100% - 24px),
+    transparent 100%
+  );
 }
 
 .ec-sidebar__empty {

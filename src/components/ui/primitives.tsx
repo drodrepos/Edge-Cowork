@@ -65,7 +65,10 @@ export function Chip({
   icon,
   children,
   ...rest
-}: { icon?: LucideIcon; children: ReactNode } & ButtonHTMLAttributes<HTMLButtonElement>) {
+}: {
+  icon?: LucideIcon;
+  children: ReactNode;
+} & ButtonHTMLAttributes<HTMLButtonElement>) {
   return (
     <button className="ec-chip" {...rest}>
       {icon ? <Icon as={icon} size={14} /> : null}

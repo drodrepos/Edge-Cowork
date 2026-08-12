@@ -66,7 +66,8 @@ export default function App() {
     const appearance = settings?.appearance ?? "system";
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const paint = () => {
-      const dark = appearance === "dark" || (appearance === "system" && media.matches);
+      const dark =
+        appearance === "dark" || (appearance === "system" && media.matches);
       document.documentElement.dataset.theme = dark ? "dark" : "light";
     };
     paint();
