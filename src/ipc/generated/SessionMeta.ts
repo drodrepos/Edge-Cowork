@@ -6,7 +6,9 @@ export type SessionMeta = { id: string,
 /**
  * Which session format wrote this session — see
  * [`SESSION_FORMAT_VERSION`]. `0` (the absent-field default) marks a
- * pre-versioned session from an unreleased dev build.
+ * pre-versioned session from an unreleased dev build; a stamp newer
+ * than this build's format clamps to 0 in [`SessionStore::load_meta`]
+ * for the same reason.
  */
 format_version: number, title: string, profile_id: string, project_id?: string | null, parent_session_id?: string | null, 
 /**

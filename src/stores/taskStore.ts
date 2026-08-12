@@ -55,6 +55,17 @@ function validQuestions(args: unknown): AskUserArgs | null {
   return ok ? { questions } : null;
 }
 
+/**
+ * A parked question set with the identity the answer must name — the
+ * ask_user call id, bound at render time exactly like an approval card's
+ * requestId, so a submit racing a card swap answers the questions the
+ * user SAW and the engine rejects it as stale.
+ */
+export interface PendingQuestions {
+  callId: string;
+  questions: AskUserArgs;
+}
+
 /** What the transcript renders, derived from log entries plus live text. */
 export interface TranscriptItem {
   key: string;
@@ -81,7 +92,7 @@ interface TaskStore {
   lastRun: { durationMs: number; actionCount: number } | null;
   /** Set while the run is parked waiting on the user. */
   pendingApproval: PendingApproval | null;
-  pendingQuestions: AskUserArgs | null;
+  pendingQuestions: PendingQuestions | null;
   error: string | null;
 
   open: (sessionId: string) => Promise<void>;
@@ -96,7 +107,12 @@ interface TaskStore {
     approved: boolean,
     options?: { message?: string; remember?: boolean },
   ) => Promise<void>;
-  answer: (answers: Record<string, string> | null) => Promise<void>;
+  /** `callId` is the question card the user saw — bound at render time,
+      the same rule as `respondToApproval`'s requestId. */
+  answer: (
+    callId: string,
+    answers: Record<string, string> | null,
+  ) => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -180,7 +196,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         });
         break;
       case "askUser":
-        set({ pendingQuestions: event.questions });
+        set({
+          pendingQuestions: {
+            callId: event.callId,
+            questions: event.questions,
+          },
+        });
         break;
       case "taskState":
         set({ status: event.state });
@@ -260,7 +281,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       live.requestId === fromLog.pendingApproval.requestId
         ? { pendingApproval: live }
         : {}),
-      ...(liveQuestions && fromLog.pendingQuestions
+      ...(liveQuestions &&
+      fromLog.pendingQuestions &&
+      liveQuestions.callId === fromLog.pendingQuestions.callId
         ? { pendingQuestions: liveQuestions }
         : {}),
       streaming: "",
@@ -294,6 +317,34 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         set({ error: String(e) });
     }
     return { ok, sawLog: await settle(sessionId, token, status) };
+  };
+
+  /**
+   * Put a stashed card back after a doubly-failed interaction: the command
+   * itself failed (so the engine still holds the card) AND the log could
+   * not be re-read (so nothing else could restore it). Stands down when
+   * the session changed or any live card arrived meanwhile — a consumed
+   * card must never be redrawn over whatever the run parked on next. One
+   * definition on purpose: the eighth round's two hand copies had already
+   * drifted cosmetically (ninth round).
+   */
+  const restoreIfStranded = (
+    token: number,
+    sessionId: string,
+    ok: boolean,
+    sawLog: boolean,
+    patch: Partial<TaskStore>,
+  ) => {
+    if (
+      !ok &&
+      !sawLog &&
+      token === openToken &&
+      isCurrent(sessionId) &&
+      !get().pendingApproval &&
+      !get().pendingQuestions
+    ) {
+      set(patch);
+    }
   };
 
   return {
@@ -410,44 +461,33 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // cardless (the engine still holds it; worst case an extra click
       // gets the accurate "already answered" error). A respond that
       // succeeded consumed the card: restoring it then would draw a ghost
-      // over whatever the run parked on next (eighth round), so the guard
-      // also stands down if any live card arrived meanwhile.
-      if (
-        !ok &&
-        !sawLog &&
-        token === openToken &&
-        isCurrent(sessionId) &&
-        !get().pendingApproval &&
-        !get().pendingQuestions
-      ) {
-        set({ pendingApproval: pending, status: "awaiting_approval" });
-      }
+      // over whatever the run parked on next (eighth round).
+      restoreIfStranded(token, sessionId, ok, sawLog, {
+        pendingApproval: pending,
+        status: "awaiting_approval",
+      });
     },
 
-    answer: async (answers) => {
+    answer: async (callId, answers) => {
       const sessionId = get().sessionId;
       const pending = get().pendingQuestions;
       if (!sessionId || !pending) return;
+      // A submit aimed at questions that are no longer the open ones must
+      // not reach the engine as an answer to the replacement.
+      if (pending.callId !== callId) return;
       const token = openToken;
       set({ pendingQuestions: null });
       const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
-        api.answerQuestion(sessionId, answers, onEvent),
+        api.answerQuestion(sessionId, callId, answers, onEvent),
       );
       // The same double-failure protection the approval card gets: a
       // rejected answer whose follow-up log read also failed must not
       // leave the session idle and cardless while the engine still holds
-      // the unanswered question (eighth round). And the same stand-down:
-      // any live card that arrived meanwhile outranks the stash.
-      if (
-        !ok &&
-        !sawLog &&
-        token === openToken &&
-        isCurrent(sessionId) &&
-        !get().pendingQuestions &&
-        !get().pendingApproval
-      ) {
-        set({ pendingQuestions: pending, status: "awaiting_answer" });
-      }
+      // the unanswered question (eighth round).
+      restoreIfStranded(token, sessionId, ok, sawLog, {
+        pendingQuestions: pending,
+        status: "awaiting_answer",
+      });
     },
 
     stop: async () => {
@@ -463,7 +503,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
  */
 function pendingFromLog(entries: SessionEntry[]): {
   pendingApproval: PendingApproval | null;
-  pendingQuestions: AskUserArgs | null;
+  pendingQuestions: PendingQuestions | null;
   status: SessionStatus;
 } {
   const idle = {
@@ -564,9 +604,29 @@ function pendingFromLog(entries: SessionEntry[]): {
   if (!questions) return idle;
   return {
     pendingApproval: null,
-    pendingQuestions: questions,
+    pendingQuestions: { callId: asked.id, questions },
     status: "awaiting_answer",
   };
+}
+
+/**
+ * True when the run is parked waiting on the user but no card is on
+ * screen — the engine's card exists in the log; this view just failed to
+ * load it (a lost live event plus a failed transcript read). TaskView
+ * renders a reload affordance for it; deriving at render time covers
+ * every way the state could arise, not just the one that was observed
+ * (the user's 2026-08-12 decision).
+ */
+export function needsCardReload(
+  status: SessionStatus,
+  pendingApproval: PendingApproval | null,
+  pendingQuestions: PendingQuestions | null,
+): boolean {
+  return (
+    (status === "awaiting_approval" || status === "awaiting_answer") &&
+    !pendingApproval &&
+    !pendingQuestions
+  );
 }
 
 /**

@@ -3,7 +3,11 @@ import { ArrowUp, Check, Cloud, Copy, Monitor, Square, X } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
-import { mergeLiveActions, useTaskStore } from "@/stores/taskStore";
+import {
+  mergeLiveActions,
+  needsCardReload,
+  useTaskStore,
+} from "@/stores/taskStore";
 import { EmptyState, IconButton } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { FolderChip } from "./FolderChip";
@@ -34,6 +38,7 @@ export function TaskView({
   const stop = useTaskStore((s) => s.stop);
   const respondToApproval = useTaskStore((s) => s.respondToApproval);
   const answer = useTaskStore((s) => s.answer);
+  const reopen = useTaskStore((s) => s.open);
   const settings = useAppStore((s) => s.settings);
   const model = activeModel(settings);
   // The approval card's confinement line names this task's folders.
@@ -226,9 +231,33 @@ export function TaskView({
 
           {pendingQuestions ? (
             <QuestionCard
-              request={pendingQuestions}
-              onAnswer={(answers) => void answer(answers)}
+              request={pendingQuestions.questions}
+              onAnswer={(answers) =>
+                // Bound at render time like the approval card's requestId:
+                // a submit that races a card swap answers the questions
+                // the user SAW, and the engine rejects it as stale.
+                void answer(pendingQuestions.callId, answers)
+              }
             />
+          ) : null}
+
+          {needsCardReload(status, pendingApproval, pendingQuestions) ? (
+            // Parked, but the card could not be loaded (a lost live event
+            // plus a failed transcript read). The card is safe in the log;
+            // never redraw a consumed one — offer the honest reload
+            // instead of a silent empty view.
+            <div className="ec-msg ec-msg--assistant">
+              <p className="ec-task__working">
+                The task is waiting for your input, but the card couldn't be
+                loaded.
+              </p>
+              <button
+                className="ec-task__setup"
+                onClick={() => void reopen(sessionId)}
+              >
+                Reload the card
+              </button>
+            </div>
           ) : null}
 
           {streaming ? (

@@ -40,7 +40,13 @@ fn default_auto_titled() -> bool {
 /// appending anything; appending newer-format entries into an
 /// older-stamped log would make the stamp attribute entries it cannot
 /// vouch for. (No such machinery exists yet — building it is a
-/// precondition of ever bumping this number past 1.)
+/// precondition of ever bumping this number past 1.) Two corollaries
+/// already implemented: a stamp NEWER than this build's format reads as
+/// pre-versioned ([`SessionStore::load_meta`] clamps it — pre-release,
+/// such logs are another dev build's; the v1.0 flip must revisit this
+/// into a refusal, since post-release a future stamp means a downgraded
+/// app), and [`SessionStore::branch`] stamps the PARENT's format because
+/// the copied entries are the parent's — both are flip-audit sites.
 pub const SESSION_FORMAT_VERSION: u32 = 0;
 
 /// Derive a sidebar title from a message: its first non-empty line, cut at
@@ -103,7 +109,9 @@ pub struct SessionMeta {
     pub id: String,
     /// Which session format wrote this session — see
     /// [`SESSION_FORMAT_VERSION`]. `0` (the absent-field default) marks a
-    /// pre-versioned session from an unreleased dev build.
+    /// pre-versioned session from an unreleased dev build; a stamp newer
+    /// than this build's format clamps to 0 in [`SessionStore::load_meta`]
+    /// for the same reason.
     #[serde(default)]
     pub format_version: u32,
     pub title: String,
@@ -381,10 +389,22 @@ impl SessionStore {
         Ok(meta)
     }
 
+    /// Every meta read funnels through here — `list`, `update_meta`, and
+    /// `branch` included — so the clamp below holds everywhere.
     pub fn load_meta(&self, id: &str) -> Result<SessionMeta, StorageError> {
         let path = self.meta_path(id);
         let bytes = fs::read(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let mut meta: SessionMeta = serde_json::from_slice(&bytes)?;
+        // A stamp newer than this build's format was written by a newer
+        // dev build (the short-lived 1-stamping builds of 2026-08-11):
+        // its log is still a guarantee-free dev log, so it reads as
+        // pre-versioned rather than letting the stamp vouch for entries
+        // this build cannot read as claimed — and rather than letting
+        // v1.0's stamp-keyed migration mistake it for released format.
+        if meta.format_version > SESSION_FORMAT_VERSION {
+            meta.format_version = 0;
+        }
+        Ok(meta)
     }
 
     pub fn list(&self) -> Result<Vec<SessionMeta>, StorageError> {
@@ -577,8 +597,10 @@ impl SessionStore {
 
         let meta = SessionMeta {
             id: new_id(),
-            // A branch is written by THIS build, whatever its parent was.
-            format_version: SESSION_FORMAT_VERSION,
+            // The copied entries are the PARENT's format, so the stamp is
+            // too — stamping this build's constant would let the stamp
+            // vouch for entries it cannot (the whole-log invariant).
+            format_version: parent_meta.format_version,
             title: title.to_string(),
             profile_id: parent_meta.profile_id.clone(),
             project_id: parent_meta.project_id.clone(),
@@ -637,8 +659,11 @@ mod tests {
         assert_eq!(
             SESSION_FORMAT_VERSION, 0,
             "pre-release builds stamp 0 — flipping this to 1 is the v1.0 \
-             release act, and the flip must update this assertion (and bring \
-             the whole-log migration contract) deliberately"
+             release act, and the flip must update this assertion \
+             deliberately, bring the whole-log migration contract, revisit \
+             clamp_future_format (a future stamp becomes a refusal, not a \
+             silent downgrade), and audit branch() with a 0-stamped-parent \
+             fixture"
         );
 
         let old: SessionMeta = serde_json::from_value(json!({
@@ -653,6 +678,70 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.format_version, 0, "pre-versioned dev metas read as 0");
+    }
+
+    /// Ninth round: interim dev builds stamped 1 before the constant went
+    /// back to 0. A stamp NEWER than the running build's format is by
+    /// definition another dev build's — pre-release it reads as
+    /// pre-versioned, or the stamp would vouch for entries this build
+    /// cannot (and at v1.0, migration keyed on the stamp would skip those
+    /// mixed logs entirely).
+    #[test]
+    fn a_future_stamp_reads_as_preversioned() {
+        let (_tmp, store) = store();
+        let meta = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+
+        // Hand the on-disk meta a stamp from a newer dev build; every
+        // read goes through load_meta, so the clamp is what all callers
+        // see.
+        let path = store.data_root().session_dir(&meta.id).join("meta.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["format_version"] = json!(SESSION_FORMAT_VERSION + 1);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        assert_eq!(
+            store.load_meta(&meta.id).unwrap().format_version,
+            0,
+            "a stamp newer than this build's format is another dev build's"
+        );
+    }
+
+    /// Ninth round: a branch copies the parent's entries verbatim, so its
+    /// meta must carry the PARENT's format stamp, never this build's
+    /// constant — the whole-log invariant says the stamp vouches for the
+    /// entries, and the copied entries are the parent's format. Honesty
+    /// note: pre-release every effective stamp is 0, so parent and
+    /// constant coincide and this test cannot fail yet — it pins the
+    /// contract, and becomes discriminating the moment the constant moves
+    /// past a parent's stamp (the v1.0 fixture suite must include a
+    /// 0-stamped-parent branch).
+    #[test]
+    fn a_branch_carries_its_parents_format_stamp() {
+        let (_tmp, store) = store();
+        let parent = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        store
+            .append(
+                &parent.id,
+                &SessionEntry::User {
+                    id: "u1".into(),
+                    ts: 1,
+                    content: "hello".into(),
+                    queued: false,
+                },
+            )
+            .unwrap();
+
+        let child = store.branch(&parent.id, "u1", "b").unwrap();
+        assert_eq!(
+            child.format_version,
+            store.load_meta(&parent.id).unwrap().format_version,
+            "the copied entries are the parent's format, so the stamp is too"
+        );
     }
 
     /// Reviewer reproduction (2026-08-09): the run loop settles status while

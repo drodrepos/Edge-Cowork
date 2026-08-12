@@ -84,11 +84,15 @@ export function resolveApproval(
 }
 
 /**
- * Answer a parked question set and continue the run. Pass null to skip,
- * which tells the model to proceed with sensible defaults.
+ * Answer a parked question set and continue the run. `callId` names the
+ * ask_user call being answered: the engine rejects a stale id, so a
+ * submit that races a card swap can never answer questions the user has
+ * not seen. Pass null answers to skip, which tells the model to proceed
+ * with sensible defaults.
  */
 export function answerQuestion(
   sessionId: string,
+  callId: string,
   answers: Record<string, string> | null,
   onEvent: (event: AgentEvent) => void,
 ): Promise<SessionStatus> {
@@ -96,6 +100,7 @@ export function answerQuestion(
   channel.onmessage = onEvent;
   return invoke<SessionStatus>("answer_question", {
     sessionId,
+    callId,
     answers,
     onEvent: channel,
   });

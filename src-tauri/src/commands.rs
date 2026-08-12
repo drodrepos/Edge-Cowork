@@ -197,16 +197,19 @@ pub async fn resolve_approval(
 }
 
 /// Answer (or skip) a parked question card and carry the run on from there.
-/// `answers` maps each question's text to the chosen label or free text;
-/// `None` means the user skipped.
+/// `call_id` names the ask_user call being answered — the engine rejects a
+/// stale id, so a submit that races a card swap cannot answer questions
+/// the user has not seen. `answers` maps each question's text to the
+/// chosen label or free text; `None` means the user skipped.
 #[tauri::command]
 pub async fn answer_question(
     state: State<'_, AppState>,
     session_id: String,
+    call_id: String,
     answers: Option<serde_json::Value>,
     on_event: Channel<AgentEvent>,
 ) -> AppResult<SessionStatus> {
-    drive(&state, &session_id, on_event, Drive::Answer { answers }).await
+    drive(&state, &session_id, on_event, Drive::Answer { call_id, answers }).await
 }
 
 /// How to get the session moving: continue from wherever it is, or first
@@ -223,6 +226,9 @@ enum Drive {
         remember: bool,
     },
     Answer {
+        /// The ask_user call this submit answers; the engine rejects a
+        /// stale id (mirrors `Approval::request_id`).
+        call_id: String,
         answers: Option<serde_json::Value>,
     },
 }
@@ -263,7 +269,9 @@ async fn drive(
                 .resolve_approval(Some(&request_id), approved, message, remember)
                 .await
         }
-        Drive::Answer { answers } => runtime.answer_question(answers).await,
+        Drive::Answer { call_id, answers } => {
+            runtime.answer_question(Some(&call_id), answers).await
+        }
     };
 
     drop(claim); // releases the session's run slot

@@ -155,6 +155,11 @@ impl Harness {
         out
     }
 
+    /// Append an entry to the session log, as the replay fixtures do.
+    fn append(&self, e: &SessionEntry) {
+        self.store.append(&self.session_id, e).unwrap();
+    }
+
     /// The mock server rejects histories a real provider would reject; any
     /// rejection means we built an invalid wire history.
     async fn assert_no_rejections(&self) {
@@ -439,7 +444,11 @@ async fn ask_user_parks_and_answers_flow_back() {
     );
 
     let answers = json!({"How long should the summary be?": "One page (Recommended)"});
-    let status = h.rt.answer_question(Some(answers.clone())).await.unwrap();
+    let status = h
+        .rt
+        .answer_question(None, Some(answers.clone()))
+        .await
+        .unwrap();
     assert_eq!(status, SessionStatus::Idle);
 
     // The answer landed as the ask_user call's tool result…
@@ -1234,29 +1243,13 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
     )));
 }
 
-/// Reviewer reproductions (2026-08-09): every drive command rebuilds the
-/// runtime — and with it the gate — so the blast-radius budget refilled on
-/// each card answer and "keep approving" was forgotten at the next park.
-/// The log knows better; load must ask it.
-#[tokio::test]
-async fn blast_radius_state_survives_reload_while_parked() {
-    fn append(h: &Harness, e: &SessionEntry) {
-        h.store.append(&h.session_id, e).unwrap();
-    }
-    fn write_result(h: &Harness, call_id: &str) {
-        append(
-            h,
-            &SessionEntry::Tool {
-                call_id: call_id.into(),
-                ts: 5,
-                name: "write_file".into(),
-                status: ToolResultStatus::Ok,
-                result: json!({}),
-            },
-        );
-    }
-
-    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+/// Seed the log with the shared pause-card shape: a remembered rule armed
+/// on c0's card covers twenty-one writes unattended, and the
+/// twenty-second call (c21) parks on the blast-radius pause card —
+/// carrying `backup_error` when a test needs the bare-backup shape on it.
+/// One seeding site on purpose: a diverged hand-copy would let a test
+/// exercise a log shape the engine never writes (ninth round).
+fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
     let calls: Vec<ToolCall> = (0..22)
         .map(|i| ToolCall {
             id: format!("c{i}"),
@@ -1265,78 +1258,89 @@ async fn blast_radius_state_survives_reload_while_parked() {
         })
         .collect();
 
-    append(
-        &h,
-        &SessionEntry::User {
-            id: "u1".into(),
-            ts: 1,
-            content: "go".into(),
-            queued: false,
-        },
-    );
-    append(
-        &h,
-        &SessionEntry::Assistant {
-            id: "a1".into(),
-            ts: 2,
-            content: None,
-            tool_calls: calls.clone(),
-            model: "m".into(),
-            usage: None,
-            stop: None,
-            interrupted: false,
-        },
-    );
+    h.append(&SessionEntry::User {
+        id: "u1".into(),
+        ts: 1,
+        content: "go".into(),
+        queued: false,
+    });
+    h.append(&SessionEntry::Assistant {
+        id: "a1".into(),
+        ts: 2,
+        content: None,
+        tool_calls: calls,
+        model: "m".into(),
+        usage: None,
+        stop: None,
+        interrupted: false,
+    });
     // The rule came from an explicit click on the first call's card…
-    append(
-        &h,
-        &SessionEntry::ApprovalRequest {
-            id: "r0".into(),
-            ts: 3,
-            call_id: "c0".into(),
-            tool: "write_file".into(),
-            summary: "Write f0.md".into(),
-            risk: RiskTier::Write,
-            paused_after: None,
-            backup_id: None,
-            backup_fresh: false,
-            backup_error: None,
-            backup_rearm: false,
-            escalation: None,
-        },
-    );
-    append(
-        &h,
-        &SessionEntry::ApprovalDecision {
-            request_id: "r0".into(),
-            ts: 4,
-            decision: ApprovalOutcome::Approved,
-            message: None,
-            remember: true,
-        },
-    );
+    h.append(&SessionEntry::ApprovalRequest {
+        id: "r0".into(),
+        ts: 3,
+        call_id: "c0".into(),
+        tool: "write_file".into(),
+        summary: "Write f0.md".into(),
+        risk: RiskTier::Write,
+        paused_after: None,
+        backup_id: None,
+        backup_fresh: false,
+        backup_error: None,
+        backup_rearm: false,
+        escalation: None,
+    });
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: "r0".into(),
+        ts: 4,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: true,
+    });
     // …which then covered twenty writes unattended…
     for i in 0..21 {
-        write_result(&h, &format!("c{i}"));
+        h.append(&SessionEntry::Tool {
+            call_id: format!("c{i}"),
+            ts: 5,
+            name: "write_file".into(),
+            status: ToolResultStatus::Ok,
+            result: json!({}),
+        });
     }
     // …and the twenty-second call parked on the pause card.
-    append(
-        &h,
-        &SessionEntry::ApprovalRequest {
-            id: "rp".into(),
-            ts: 6,
-            call_id: "c21".into(),
-            tool: "write_file".into(),
-            summary: "Write f21.md".into(),
-            risk: RiskTier::Write,
-            paused_after: Some(20),
-            backup_id: None,
-            backup_fresh: false,
-            backup_error: None,
-            backup_rearm: false,
-            escalation: None,
-        },
-    );
+    h.append(&SessionEntry::ApprovalRequest {
+        id: "rp".into(),
+        ts: 6,
+        call_id: "c21".into(),
+        tool: "write_file".into(),
+        summary: "Write f21.md".into(),
+        risk: RiskTier::Write,
+        paused_after: Some(20),
+        backup_id: None,
+        backup_fresh: false,
+        backup_error,
+        backup_rearm: false,
+        escalation: None,
+    });
+}
+
+/// Reviewer reproductions (2026-08-09): every drive command rebuilds the
+/// runtime — and with it the gate — so the blast-radius budget refilled on
+/// each card answer and "keep approving" was forgotten at the next park.
+/// The log knows better; load must ask it.
+#[tokio::test]
+async fn blast_radius_state_survives_reload_while_parked() {
+    fn write_result(h: &Harness, call_id: &str) {
+        h.append(&SessionEntry::Tool {
+            call_id: call_id.into(),
+            ts: 5,
+            name: "write_file".into(),
+            status: ToolResultStatus::Ok,
+            result: json!({}),
+        });
+    }
+
+    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+    seed_covered_pause(&h, None);
 
     // Parked on the pause card, the budget is spent — denying it must not
     // hand the model twenty more silent writes.
@@ -1346,8 +1350,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
 
     // The user approves the card, and the run later parks on a question:
     // "keep approving" must still be in force in the next drive's gate.
-    append(
-        &h,
+    h.append(
         &SessionEntry::ApprovalDecision {
             request_id: "rp".into(),
             ts: 7,
@@ -1357,8 +1360,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         },
     );
     write_result(&h, "c21");
-    append(
-        &h,
+    h.append(
         &SessionEntry::Assistant {
             id: "a2".into(),
             ts: 9,
@@ -1379,8 +1381,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
 
     // The run completes: the next run starts fresh, exactly as run_ended()
     // leaves a live gate.
-    append(
-        &h,
+    h.append(
         &SessionEntry::Tool {
             call_id: "q1".into(),
             ts: 10,
@@ -1389,8 +1390,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             result: json!({"skipped": true}),
         },
     );
-    append(
-        &h,
+    h.append(
         &SessionEntry::Assistant {
             id: "a3".into(),
             ts: 11,
@@ -1407,8 +1407,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
     assert!(!h.rt.gate().is_bulk_resumed());
 
     // A later run in the same session counts only its own writes.
-    append(
-        &h,
+    h.append(
         &SessionEntry::User {
             id: "u2".into(),
             ts: 12,
@@ -1416,8 +1415,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             queued: false,
         },
     );
-    append(
-        &h,
+    h.append(
         &SessionEntry::Assistant {
             id: "a4".into(),
             ts: 13,
@@ -1441,8 +1439,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         },
     );
     write_result(&h, "c30");
-    append(
-        &h,
+    h.append(
         &SessionEntry::ApprovalRequest {
             id: "r31".into(),
             ts: 14,
@@ -2290,24 +2287,324 @@ async fn a_stale_click_never_consumes_a_parked_question() {
         SessionStatus::AwaitingAnswer
     );
 
-    // The duplicated click lands while the question is on screen.
+    // The duplicated click lands while the question is on screen. The
+    // guidance must point at the question — "send a message" while parked
+    // only queues, so it would steer the user away from the one action
+    // that actually carries on (ninth round).
     let err = h
         .rt
         .resolve_approval(Some(&r1), true, None, false)
         .await
         .expect_err("no approval is pending");
     assert!(
-        err.to_string().contains("already answered"),
-        "the stale click hears the accurate guidance: {err}"
+        err.to_string().contains("already answered")
+            && err.to_string().contains("Answer the question now on screen"),
+        "the stale click hears the accurate next step: {err}"
+    );
+    assert!(
+        !err.to_string().contains("Send a message"),
+        "queued-only advice must not be offered while a question is parked: {err}"
     );
 
     // The question survives the stale click and is still answerable.
     let answers = json!({"Which tone?": "Formal"});
     assert_eq!(
-        h.rt.answer_question(Some(answers)).await.unwrap(),
+        h.rt.answer_question(Some("q1"), Some(answers)).await.unwrap(),
         SessionStatus::Idle,
         "the stale click must not have consumed the parked question"
     );
+    h.assert_no_rejections().await;
+}
+
+/// Ninth round, the mirror of the eighth: a stale or duplicated ANSWER
+/// submit that lands while an approval is parked must hear accurate
+/// guidance WITHOUT consuming the approval — answer_question's unguarded
+/// take() destroyed the parked card and stranded the turn.
+#[tokio::test]
+async fn a_stale_answer_never_consumes_a_parked_approval() {
+    let questions = json!({
+        "questions": [{
+            "question": "Which tone?",
+            "header": "Tone",
+            "options": [
+                {"label": "Formal", "description": "Business"},
+                {"label": "Casual", "description": "Friendly"}
+            ]
+        }]
+    });
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("a.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.md"), "old").unwrap();
+
+    h.rt.send_message("ask, then edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+    let answers = json!({"Which tone?": "Formal"});
+    assert_eq!(
+        h.rt.answer_question(Some("q1"), Some(answers.clone()))
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h
+        .drain_events()
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("the write parked on a card");
+
+    // The duplicated submit lands while the approval card is on screen.
+    let err = h
+        .rt
+        .answer_question(Some("q1"), Some(answers))
+        .await
+        .expect_err("no question is pending");
+    assert!(
+        err.to_string().contains("Answer the card now on screen"),
+        "the stale submit hears the accurate next step: {err}"
+    );
+
+    // The approval survives the stale submit and still executes.
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r1), true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle,
+        "the stale submit must not have consumed the parked approval"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
+        "new"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Ninth round: a decision names the card it answers — the rule the
+/// approval path has carried since the sixth round now covers questions.
+/// A delayed retry of question set A's submit must never be recorded as
+/// the answer to a later question set B.
+#[tokio::test]
+async fn a_stale_answer_cannot_answer_a_newer_question() {
+    let ask = |text: &str| {
+        json!({
+            "questions": [{
+                "question": text,
+                "header": "Choice",
+                "options": [
+                    {"label": "First", "description": "one"},
+                    {"label": "Second", "description": "two"}
+                ]
+            }]
+        })
+    };
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("qa", "ask_user", &ask("Which tone?")),
+            MockTurn::tool_call("qb", "ask_user", &ask("Delete which folder?")),
+            MockTurn::text("Done."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    h.rt.send_message("two questions").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+    let answers_a = json!({"Which tone?": "Formal"});
+    assert_eq!(
+        h.rt.answer_question(Some("qa"), Some(answers_a.clone()))
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingAnswer,
+        "question set B parks next"
+    );
+
+    // A's delayed retry lands while B is on screen: rejected, and B's
+    // answer slot stays empty.
+    let err = h
+        .rt
+        .answer_question(Some("qa"), Some(answers_a))
+        .await
+        .expect_err("A was already answered");
+    assert!(
+        err.to_string().contains("already answered"),
+        "the retry hears what happened: {err}"
+    );
+    assert!(
+        !h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, .. } if call_id == "qb"
+        )),
+        "B must not have been answered by A's retry"
+    );
+
+    // B is still answerable with B's own answers.
+    let answers_b = json!({"Delete which folder?": "First"});
+    assert_eq!(
+        h.rt.answer_question(Some("qb"), Some(answers_b.clone()))
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, result, .. }
+                if call_id == "qb" && result["answers"] == answers_b
+        )),
+        "B's recorded answers are the user's answers to B"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Ninth round: the decision is consumed only once it is on disk. A
+/// transient failure writing the ApprovalDecision entry used to leave
+/// pending empty — nothing recorded, nothing executed, and every retry
+/// heard a false "already answered" for as long as the runtime lived.
+#[tokio::test]
+async fn a_failed_decision_append_keeps_the_card_open() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("a.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.md"), "old").unwrap();
+
+    h.rt.send_message("edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h
+        .drain_events()
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("the card");
+
+    // The log becomes unappendable exactly when the user clicks Approve.
+    let log = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("session.jsonl");
+    let saved = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    h.rt.resolve_approval(Some(&r1), true, None, false)
+        .await
+        .expect_err("the decision could not land");
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
+        "old",
+        "nothing may run without its decision on disk"
+    );
+
+    // The disk recovers; the SAME card is still the open one and the
+    // retry decides and executes it.
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::write(&log, saved).unwrap();
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r1), true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle,
+        "the retry answers the still-open card, not a ghost"
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
+        "new"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Ninth round, the question-side mirror: an answer whose Tool entry
+/// cannot land must leave the question parked — the old path destroyed it
+/// in-instance while recording nothing, so every retry heard "no question
+/// is pending" with the card still on screen.
+#[tokio::test]
+async fn a_failed_answer_append_keeps_the_question_open() {
+    let questions = json!({
+        "questions": [{
+            "question": "Which tone?",
+            "header": "Tone",
+            "options": [
+                {"label": "Formal", "description": "Business"},
+                {"label": "Casual", "description": "Friendly"}
+            ]
+        }]
+    });
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::text("Done."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    h.rt.send_message("ask me").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+
+    let log = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("session.jsonl");
+    let saved = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_file(&log).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    let answers = json!({"Which tone?": "Formal"});
+    h.rt.answer_question(Some("q1"), Some(answers.clone()))
+        .await
+        .expect_err("the answer could not land");
+
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::write(&log, saved).unwrap();
+    assert_eq!(
+        h.rt.answer_question(Some("q1"), Some(answers.clone()))
+            .await
+            .unwrap(),
+        SessionStatus::Idle,
+        "the retry answers the still-open question"
+    );
+    let recorded = h
+        .entries()
+        .iter()
+        .filter(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, result, .. }
+                if call_id == "q1" && result["answers"] == answers
+        ))
+        .count();
+    assert_eq!(recorded, 1, "the answer landed exactly once");
     h.assert_no_rejections().await;
 }
 
@@ -2372,10 +2669,6 @@ async fn an_unrecordable_forfeit_blocks_the_bare_write() {
 /// the turn carded individually, contradicting what the card displayed.
 #[tokio::test]
 async fn a_blocked_forfeit_still_honors_the_pause_cards_promise() {
-    fn append(h: &Harness, e: &SessionEntry) {
-        h.store.append(&h.session_id, e).unwrap();
-    }
-
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         vec![
             MockTurn::tool_call(
@@ -2391,91 +2684,7 @@ async fn a_blocked_forfeit_still_honors_the_pause_cards_promise() {
     // A remembered rule covered twenty writes, and the twenty-second call
     // parked on the pause card — which ALSO carries a backup error (the
     // bare shape), so approving it goes through forfeit bookkeeping.
-    let calls: Vec<ToolCall> = (0..22)
-        .map(|i| ToolCall {
-            id: format!("c{i}"),
-            name: "write_file".into(),
-            arguments: json!({"path": h.grant_path(&format!("f{i}.md")), "content": "x"}),
-        })
-        .collect();
-    append(
-        &h,
-        &SessionEntry::User {
-            id: "u1".into(),
-            ts: 1,
-            content: "write everything".into(),
-            queued: false,
-        },
-    );
-    append(
-        &h,
-        &SessionEntry::Assistant {
-            id: "a1".into(),
-            ts: 2,
-            content: None,
-            tool_calls: calls,
-            model: "m".into(),
-            usage: None,
-            stop: None,
-            interrupted: false,
-        },
-    );
-    append(
-        &h,
-        &SessionEntry::ApprovalRequest {
-            id: "r0".into(),
-            ts: 3,
-            call_id: "c0".into(),
-            tool: "write_file".into(),
-            summary: "Write f0.md".into(),
-            risk: RiskTier::Write,
-            paused_after: None,
-            backup_id: None,
-            backup_fresh: false,
-            backup_error: None,
-            backup_rearm: false,
-            escalation: None,
-        },
-    );
-    append(
-        &h,
-        &SessionEntry::ApprovalDecision {
-            request_id: "r0".into(),
-            ts: 4,
-            decision: ApprovalOutcome::Approved,
-            message: None,
-            remember: true,
-        },
-    );
-    for i in 0..21 {
-        append(
-            &h,
-            &SessionEntry::Tool {
-                call_id: format!("c{i}"),
-                ts: 5,
-                name: "write_file".into(),
-                status: ToolResultStatus::Ok,
-                result: json!({}),
-            },
-        );
-    }
-    append(
-        &h,
-        &SessionEntry::ApprovalRequest {
-            id: "rp".into(),
-            ts: 6,
-            call_id: "c21".into(),
-            tool: "write_file".into(),
-            summary: "Write f21.md".into(),
-            risk: RiskTier::Write,
-            paused_after: Some(20),
-            backup_id: None,
-            backup_fresh: false,
-            backup_error: Some("the disk failed".into()),
-            backup_rearm: false,
-            escalation: None,
-        },
-    );
+    seed_covered_pause(&h, Some("the disk failed".into()));
     h.reload(PermissionMode::AskToMakeChanges);
     assert!(!h.rt.gate().is_bulk_resumed());
 

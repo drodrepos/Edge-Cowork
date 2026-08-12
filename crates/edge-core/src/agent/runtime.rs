@@ -895,13 +895,12 @@ impl SessionRuntime {
             ));
         }
         // A parked question (or nothing at all) is not this method's to
-        // consume — take() only once an approval is confirmed pending, so
+        // consume — take only once an approval is confirmed pending, so
         // the error path below cannot destroy a question the user is
         // still answering (eighth round).
-        let held = match &self.pending {
-            Some(Pending::Approval { .. }) => self.pending.take(),
-            _ => None,
-        };
+        let held = self
+            .pending
+            .take_if(|p| matches!(p, Pending::Approval { .. }));
         let Some(Pending::Approval {
             request_id,
             prior_decision,
@@ -909,10 +908,17 @@ impl SessionRuntime {
         }) = held
         else {
             // Reached when a card is answered that the engine no longer
-            // considers open — the user needs a next step, not an internal
-            // state name.
+            // considers open — the user needs the ACCURATE next step: with
+            // a question parked, "send a message" only queues, so the
+            // guidance must point at the question instead (ninth round).
             return Err(RuntimeError::InvalidState(
-                "This request was already answered. Send a message to carry on.".into(),
+                match &self.pending {
+                    Some(Pending::Question { .. }) => {
+                        "This request was already answered. Answer the question now on screen."
+                    }
+                    _ => "This request was already answered. Send a message to carry on.",
+                }
+                .into(),
             ));
         };
         // The one lookup this resolution needs: the degradation checks,
@@ -959,12 +965,9 @@ impl SessionRuntime {
                     self.compute_backups(t.as_ref(), &card.call.arguments, false, true)
                 };
                 if let Some(error) = err {
-                    let mut card = card;
-                    card.backup_id = id;
-                    card.backup_fresh = fresh;
-                    card.backup_error = Some(error);
-                    card.backup_rearm = !t.clones_grant_tree();
-                    return self.park_approval(card);
+                    let rearm = !t.clones_grant_tree();
+                    return self
+                        .repark_degraded(request_id, prior_decision, card, id, fresh, error, rearm);
                 }
                 // The recompute healed cleanly: the card's promise holds,
                 // and the approve path below never reads the ids again.
@@ -978,12 +981,8 @@ impl SessionRuntime {
                 let (id, fresh, err) =
                     self.compute_backups(t.as_ref(), &card.call.arguments, true, true);
                 if let Some(error) = err {
-                    let mut card = card;
-                    card.backup_id = id;
-                    card.backup_fresh = fresh;
-                    card.backup_error = Some(error);
-                    card.backup_rearm = false;
-                    return self.park_approval(card);
+                    return self
+                        .repark_degraded(request_id, prior_decision, card, id, fresh, error, false);
                 }
             }
             // Remaining override shapes — the bare single-file card and a
@@ -991,6 +990,39 @@ impl SessionRuntime {
             // restorable, and approving runs exactly that. The bare card's
             // forfeit bookkeeping happens below, after its decision is on
             // disk.
+        }
+        // Crash-window replays skip re-writing a decision that's already on
+        // disk with the same outcome.
+        let already_decided = matches!(
+            (&prior_decision, approved),
+            (Some(ApprovalOutcome::Approved), true) | (Some(ApprovalOutcome::Denied), false)
+        );
+        if !already_decided
+            && let Err(e) = self.store.append(
+                &self.meta.id,
+                &SessionEntry::ApprovalDecision {
+                    request_id: request_id.clone(),
+                    ts: now_ms(),
+                    decision: if approved {
+                        ApprovalOutcome::Approved
+                    } else {
+                        ApprovalOutcome::Denied
+                    },
+                    message: message.clone(),
+                    remember,
+                },
+            )
+        {
+            // The decision never landed, so the card is still the open one
+            // — in memory as in the log. Without this, a transient disk
+            // error made every retry hear "already answered" while nothing
+            // was recorded and nothing ran (ninth round).
+            self.pending = Some(Pending::Approval {
+                request_id,
+                prior_decision,
+                card,
+            });
+            return Err(e.into());
         }
         let ApprovalCard {
             call,
@@ -1002,29 +1034,6 @@ impl SessionRuntime {
             backup_rearm,
             escalation,
         } = card;
-
-        // Crash-window replays skip re-writing a decision that's already on
-        // disk with the same outcome.
-        let already_decided = matches!(
-            (&prior_decision, approved),
-            (Some(ApprovalOutcome::Approved), true) | (Some(ApprovalOutcome::Denied), false)
-        );
-        if !already_decided {
-            self.store.append(
-                &self.meta.id,
-                &SessionEntry::ApprovalDecision {
-                    request_id,
-                    ts: now_ms(),
-                    decision: if approved {
-                        ApprovalOutcome::Approved
-                    } else {
-                        ApprovalOutcome::Denied
-                    },
-                    message: message.clone(),
-                    remember,
-                },
-            )?;
-        }
 
         // Approving the pause card means "keep approving automatically for
         // the rest of this turn" — that is what the card asks, and the
@@ -1133,13 +1142,80 @@ impl SessionRuntime {
         }
     }
 
-    /// Answer (or skip) a parked ask_user question set.
+    /// Park the degraded replacement for a card whose promised protection
+    /// failed at approve time. If parking the replacement fails before
+    /// anything was parked (its request entry could not land), the
+    /// ORIGINAL card stays the open one — memory mirrors the log, which
+    /// still shows that request unanswered. Without the restore, the
+    /// failure left pending empty and every retry heard "already
+    /// answered" (ninth round).
+    #[allow(clippy::too_many_arguments)]
+    fn repark_degraded(
+        &mut self,
+        request_id: String,
+        prior_decision: Option<ApprovalOutcome>,
+        card: ApprovalCard,
+        backup_id: Option<String>,
+        backup_fresh: bool,
+        error: String,
+        backup_rearm: bool,
+    ) -> Result<SessionStatus, RuntimeError> {
+        let mut degraded = card.clone();
+        degraded.backup_id = backup_id;
+        degraded.backup_fresh = backup_fresh;
+        degraded.backup_error = Some(error);
+        degraded.backup_rearm = backup_rearm;
+        match self.park_approval(degraded) {
+            Ok(status) => Ok(status),
+            Err(e) => {
+                // Restore only when the failure left nothing parked: a
+                // later failure (the status write after the entry landed)
+                // leaves the DEGRADED card pending, and the log agrees.
+                if self.pending.is_none() {
+                    self.pending = Some(Pending::Approval {
+                        request_id,
+                        prior_decision,
+                        card,
+                    });
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Answer (or skip) a parked ask_user question set. `for_call` names
+    /// the ask_user call being answered — a stale id is rejected, so a
+    /// delayed or duplicated submit can never be recorded as the answer
+    /// to a later question set the user has not seen (ninth round; the
+    /// approval side has carried this rule since the sixth). Every
+    /// production caller passes `Some`; `None` bypasses the check and
+    /// exists only for tests.
     pub async fn answer_question(
         &mut self,
+        for_call: Option<&str>,
         answers: Option<Value>,
     ) -> Result<SessionStatus, RuntimeError> {
-        let Some(Pending::Question { call, remaining }) = self.pending.take() else {
-            return Err(RuntimeError::InvalidState("no question is pending".into()));
+        // Consume pending only when it is the question this submit names:
+        // an unguarded take() here destroyed a parked APPROVAL on a stale
+        // answer click (ninth round — the mirror of the eighth round's
+        // approval-side fix).
+        let held = self.pending.take_if(|p| match p {
+            Pending::Question { call, .. } => for_call.is_none_or(|want| call.id == want),
+            _ => false,
+        });
+        let Some(Pending::Question { call, remaining }) = held else {
+            return Err(RuntimeError::InvalidState(
+                match &self.pending {
+                    Some(Pending::Approval { .. }) => {
+                        "No questions are waiting. Answer the card now on screen."
+                    }
+                    Some(Pending::Question { .. }) => {
+                        "These questions were already answered. Answer the ones now on screen."
+                    }
+                    None => "These questions were already answered. Send a message to carry on.",
+                }
+                .into(),
+            ));
         };
         let result = match answers {
             Some(a) => json!({"answers": a}),
@@ -1147,9 +1223,17 @@ impl SessionRuntime {
                 json!({"skipped": true, "note": "The user skipped these questions. Proceed with sensible defaults."})
             }
         };
-        self.record_tool_result(&call.id, &call.name, ToolResultStatus::Ok, result)?;
+        // The question is consumed only once its answer is on disk: a
+        // failed append otherwise destroyed the parked question in this
+        // runtime instance while recording nothing (ninth round).
+        if let Err(e) =
+            self.record_tool_result(&call.id, &call.name, ToolResultStatus::Ok, result)
+        {
+            self.pending = Some(Pending::Question { call, remaining });
+            return Err(e);
+        }
 
-        match self.dispatch_calls(remaining.clone()).await? {
+        match self.dispatch_calls(remaining).await? {
             DispatchOutcome::Parked(status) => Ok(status),
             DispatchOutcome::AllDone => self.run_until_blocked().await,
         }

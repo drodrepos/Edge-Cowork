@@ -19,7 +19,12 @@ vi.mock("@/ipc/commands", () => ({
 }));
 
 import * as api from "@/ipc/commands";
-import { mergeLiveActions, toItems, useTaskStore } from "./taskStore";
+import {
+  mergeLiveActions,
+  needsCardReload,
+  toItems,
+  useTaskStore,
+} from "./taskStore";
 
 // Flush streaming buffers synchronously so assertions do not race a frame.
 globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
@@ -537,7 +542,10 @@ describe("open", () => {
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
     expect(state.status).toBe("awaiting_answer");
-    expect(state.pendingQuestions?.questions[0].question).toBe("Which format?");
+    expect(state.pendingQuestions?.callId).toBe("q1");
+    expect(state.pendingQuestions?.questions.questions[0].question).toBe(
+      "Which format?",
+    );
     expect(state.pendingApproval).toBeNull();
   });
 
@@ -580,7 +588,9 @@ describe("open", () => {
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
     expect(state.status).toBe("awaiting_answer");
-    expect(state.pendingQuestions?.questions[0].question).toBe("Which format?");
+    expect(state.pendingQuestions?.questions.questions[0].question).toBe(
+      "Which format?",
+    );
   });
 
   it("keeps an approval parked when a sibling call shares its id", async () => {
@@ -984,7 +994,10 @@ describe("running a turn", () => {
     await useTaskStore.getState().respondToApproval("r1", true, {});
 
     expect(useTaskStore.getState().pendingApproval).toBeNull();
-    expect(useTaskStore.getState().pendingQuestions).toEqual(questions);
+    expect(useTaskStore.getState().pendingQuestions).toEqual({
+      callId: "c1",
+      questions,
+    });
     expect(useTaskStore.getState().status).toBe("awaiting_answer");
   });
 
@@ -1006,16 +1019,92 @@ describe("running a turn", () => {
       ],
     };
     useTaskStore.setState({
-      pendingQuestions: questions,
+      pendingQuestions: { callId: "q1", questions },
       status: "awaiting_answer",
     });
     (api.answerQuestion as Mock).mockRejectedValue("ipc failed");
     (api.getTranscript as Mock).mockRejectedValue("log unreadable");
 
-    await useTaskStore.getState().answer({ "Which tone?": "Formal" });
+    await useTaskStore.getState().answer("q1", { "Which tone?": "Formal" });
 
-    expect(useTaskStore.getState().pendingQuestions).toEqual(questions);
+    expect(useTaskStore.getState().pendingQuestions).toEqual({
+      callId: "q1",
+      questions,
+    });
     expect(useTaskStore.getState().status).toBe("awaiting_answer");
+  });
+
+  it("offers the reload affordance when parked with no loadable card", async () => {
+    // Ninth round (decision 2026-08-12): the answer SUCCEEDED and the run
+    // re-parked, but the live event was lost AND the log read failed. The
+    // consumed card must not come back (the ghost bug), so the view knows
+    // only "parked, card unknown" — needsCardReload must say so, and the
+    // reload path (open) restores the real card once the log is readable.
+    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    await useTaskStore.getState().open("A");
+    const questions = {
+      questions: [
+        {
+          question: "Which tone?",
+          header: "Tone",
+          options: [{ label: "Formal", description: "Business" }],
+          multi_select: false,
+        },
+      ],
+    };
+    useTaskStore.setState({
+      pendingQuestions: { callId: "q1", questions },
+      status: "awaiting_answer",
+    });
+    // The answer resolves with a parked status but its events were lost,
+    // and the follow-up transcript read fails.
+    (api.answerQuestion as Mock).mockResolvedValue("awaiting_approval");
+    (api.getTranscript as Mock).mockRejectedValue("log unreadable");
+
+    await useTaskStore.getState().answer("q1", { "Which tone?": "Formal" });
+
+    const s = useTaskStore.getState();
+    expect(s.status).toBe("awaiting_approval");
+    expect(s.pendingApproval).toBeNull();
+    expect(s.pendingQuestions).toBeNull();
+    expect(
+      needsCardReload(s.status, s.pendingApproval, s.pendingQuestions),
+    ).toBe(true);
+
+    // A loaded card, or a session that is not parked, needs no affordance.
+    expect(needsCardReload("idle", null, null)).toBe(false);
+    expect(needsCardReload("running", null, null)).toBe(false);
+    expect(
+      needsCardReload("awaiting_answer", null, { callId: "q1", questions }),
+    ).toBe(false);
+  });
+
+  it("drops a submit aimed at questions that are no longer open", async () => {
+    // Ninth round: an answer names the questions it addresses — the same
+    // rule approvals have carried since the sixth round. A submit bound
+    // to a superseded question card must not reach the engine as the
+    // answer to the replacement.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    const questions = {
+      questions: [
+        {
+          question: "Delete which folder?",
+          header: "Target",
+          options: [{ label: "Old drafts", description: "cleanup" }],
+          multi_select: false,
+        },
+      ],
+    };
+    useTaskStore.setState({
+      pendingQuestions: { callId: "q2", questions },
+      status: "awaiting_answer",
+    });
+
+    await useTaskStore.getState().answer("q1", { "Which tone?": "Formal" });
+
+    expect(api.answerQuestion).not.toHaveBeenCalled();
+    expect(useTaskStore.getState().pendingQuestions?.callId).toBe("q2");
   });
 
   it("drops a click aimed at a card that is no longer open", async () => {
