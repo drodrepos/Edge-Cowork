@@ -1079,6 +1079,47 @@ describe("running a turn", () => {
     ).toBe(false);
   });
 
+  it("reload restores the real card once the log is readable", async () => {
+    // Tenth round: the affordance's handler itself, success direction —
+    // the log has healed and holds the parked request; reloading brings
+    // the true card back without resetting the view.
+    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    await useTaskStore.getState().open("A");
+    useTaskStore.setState({ status: "awaiting_approval" });
+    (api.getTranscript as Mock).mockResolvedValue([
+      assistantWithCall("a1", "c1"),
+      approvalRequest("r1", "c1", "Write report.md"),
+    ]);
+
+    await useTaskStore.getState().reloadCard();
+
+    const s = useTaskStore.getState();
+    expect(s.pendingApproval?.requestId).toBe("r1");
+    expect(s.status).toBe("awaiting_approval");
+    expect(
+      needsCardReload(s.status, s.pendingApproval, s.pendingQuestions),
+    ).toBe(false);
+  });
+
+  it("reload keeps the honest parked notice when the log still fails", async () => {
+    // Tenth round: the failure direction — a repeat read failure must NOT
+    // erase the parked status; the notice and the affordance stay, so the
+    // click can never make the view lie harder than before it.
+    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    await useTaskStore.getState().open("A");
+    useTaskStore.setState({ status: "awaiting_answer" });
+    (api.getTranscript as Mock).mockRejectedValue("log unreadable");
+
+    await useTaskStore.getState().reloadCard();
+
+    const s = useTaskStore.getState();
+    expect(s.status).toBe("awaiting_answer");
+    expect(s.error).toContain("log unreadable");
+    expect(
+      needsCardReload(s.status, s.pendingApproval, s.pendingQuestions),
+    ).toBe(true);
+  });
+
   it("drops a submit aimed at questions that are no longer open", async () => {
     // Ninth round: an answer names the questions it addresses — the same
     // rule approvals have carried since the sixth round. A submit bound

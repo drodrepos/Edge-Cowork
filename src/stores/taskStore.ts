@@ -113,6 +113,10 @@ interface TaskStore {
     callId: string,
     answers: Record<string, string> | null,
   ) => Promise<void>;
+  /** The reload affordance's handler: re-read the log WITHOUT resetting
+      the view, so a repeat failure keeps the honest parked notice on
+      screen instead of leaving the session looking idle. */
+  reloadCard: () => Promise<void>;
   stop: () => Promise<void>;
 }
 
@@ -267,12 +271,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // The log is the truth — including for the pending card, so a card
     // cleared optimistically by a respond that then FAILED (a stale-card
     // click the engine rejected) comes back instead of stranding the
-    // session cardless. The live event's cards are preferred when they
-    // match what the log names: the approval carries args a restored card
-    // cannot, and the questions were already validated by the engine.
+    // session cardless. A live APPROVAL card is preferred when it matches
+    // what the log names, because it carries args a restored card cannot;
+    // questions get no such preference — the live and log-rebuilt payloads
+    // are render-equivalent (validQuestions mirrors the engine validator),
+    // so the log's card simply wins (tenth round).
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
-    const liveQuestions = get().pendingQuestions;
     set({
       items: toItems(entries),
       ...fromLog,
@@ -280,11 +285,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       fromLog.pendingApproval &&
       live.requestId === fromLog.pendingApproval.requestId
         ? { pendingApproval: live }
-        : {}),
-      ...(liveQuestions &&
-      fromLog.pendingQuestions &&
-      liveQuestions.callId === fromLog.pendingQuestions.callId
-        ? { pendingQuestions: liveQuestions }
         : {}),
       streaming: "",
       liveActions: [],
@@ -478,7 +478,15 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       const token = openToken;
       set({ pendingQuestions: null });
       const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
-        api.answerQuestion(sessionId, callId, answers, onEvent),
+        // The submit names what the user SAW — the id and the question
+        // set — because models reuse call ids (tenth round).
+        api.answerQuestion(
+          sessionId,
+          callId,
+          pending.questions,
+          answers,
+          onEvent,
+        ),
       );
       // The same double-failure protection the approval card gets: a
       // rejected answer whose follow-up log read also failed must not
@@ -488,6 +496,26 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         pendingQuestions: pending,
         status: "awaiting_answer",
       });
+    },
+
+    reloadCard: async () => {
+      const sessionId = get().sessionId;
+      if (!sessionId) return;
+      const token = openToken;
+      let entries: SessionEntry[] = [];
+      try {
+        entries = await api.getTranscript(sessionId);
+      } catch (e) {
+        // The log is still unreadable: keep the parked status and the
+        // affordance exactly as they are — going through open() here
+        // reset status to idle and made a parked session render as an
+        // idle empty view (tenth round).
+        if (token === openToken && isCurrent(sessionId))
+          set({ error: String(e) });
+        return;
+      }
+      if (token !== openToken || !isCurrent(sessionId)) return;
+      set({ items: toItems(entries), ...pendingFromLog(entries), error: null });
     },
 
     stop: async () => {

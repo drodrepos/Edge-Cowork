@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use edge_core::agent::events::AgentEvent;
-use edge_core::agent::runtime::{RuntimeConfig, SessionRuntime};
+use edge_core::agent::runtime::{AnsweredQuestions, RuntimeConfig, SessionRuntime};
+use edge_core::tools::interaction::AskUserArgs;
 use edge_core::keychain::model_account;
 use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
@@ -197,19 +198,31 @@ pub async fn resolve_approval(
 }
 
 /// Answer (or skip) a parked question card and carry the run on from there.
-/// `call_id` names the ask_user call being answered — the engine rejects a
-/// stale id, so a submit that races a card swap cannot answer questions
-/// the user has not seen. `answers` maps each question's text to the
-/// chosen label or free text; `None` means the user skipped.
+/// `call_id` and `questions` name the card being answered — the id AND
+/// the exact question set displayed, because models reuse call ids — so
+/// a submit that races a card swap cannot answer questions the user has
+/// not seen. `answers` maps each question's text to the chosen label or
+/// free text; `None` means the user skipped.
 #[tauri::command]
 pub async fn answer_question(
     state: State<'_, AppState>,
     session_id: String,
     call_id: String,
+    questions: AskUserArgs,
     answers: Option<serde_json::Value>,
     on_event: Channel<AgentEvent>,
 ) -> AppResult<SessionStatus> {
-    drive(&state, &session_id, on_event, Drive::Answer { call_id, answers }).await
+    drive(
+        &state,
+        &session_id,
+        on_event,
+        Drive::Answer {
+            call_id,
+            questions,
+            answers,
+        },
+    )
+    .await
 }
 
 /// How to get the session moving: continue from wherever it is, or first
@@ -226,9 +239,11 @@ enum Drive {
         remember: bool,
     },
     Answer {
-        /// The ask_user call this submit answers; the engine rejects a
-        /// stale id (mirrors `Approval::request_id`).
+        /// The card this submit answers: the ask_user call id AND the
+        /// question set the user saw (models reuse call ids, so the id
+        /// alone cannot name a card; mirrors `Approval::request_id`).
         call_id: String,
+        questions: AskUserArgs,
         answers: Option<serde_json::Value>,
     },
 }
@@ -269,8 +284,20 @@ async fn drive(
                 .resolve_approval(Some(&request_id), approved, message, remember)
                 .await
         }
-        Drive::Answer { call_id, answers } => {
-            runtime.answer_question(Some(&call_id), answers).await
+        Drive::Answer {
+            call_id,
+            questions,
+            answers,
+        } => {
+            runtime
+                .answer_question(
+                    Some(AnsweredQuestions {
+                        call_id: &call_id,
+                        questions: &questions,
+                    }),
+                    answers,
+                )
+                .await
         }
     };
 

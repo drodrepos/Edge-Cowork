@@ -380,30 +380,47 @@ impl SessionStore {
         // A poisoned lock means another thread panicked mid-update; the
         // disk state is still coherent (writes are atomic), so recover.
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        let mut meta = self.load_meta(id)?;
+        // Load RAW: saving the clamped view back would launder a newer
+        // build's stamp into 0 on any unrelated touch (tenth round).
+        let mut meta = self.load_meta_raw(id)?;
         if f(&mut meta) {
             self.save_meta(&meta)?;
             // Re-read so the caller sees the updated_at the save stamped.
-            meta = self.load_meta(id)?;
+            meta = self.load_meta_raw(id)?;
         }
+        // Callers consume the read-side view; only the disk keeps raw.
+        Self::clamp_stamp(&mut meta);
         Ok(meta)
     }
 
-    /// Every meta read funnels through here — `list`, `update_meta`, and
-    /// `branch` included — so the clamp below holds everywhere.
-    pub fn load_meta(&self, id: &str) -> Result<SessionMeta, StorageError> {
+    /// The raw on-disk meta, clamp NOT applied. The WRITE path must load
+    /// through here: a load-modify-save cycle through the clamped view
+    /// laundered a newer build's stamp into 0 on any unrelated meta
+    /// touch, destroying on disk the evidence the v1.0 flip's refusal
+    /// will need (tenth round).
+    fn load_meta_raw(&self, id: &str) -> Result<SessionMeta, StorageError> {
         let path = self.meta_path(id);
         let bytes = fs::read(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
-        let mut meta: SessionMeta = serde_json::from_slice(&bytes)?;
-        // A stamp newer than this build's format was written by a newer
-        // dev build (the short-lived 1-stamping builds of 2026-08-11):
-        // its log is still a guarantee-free dev log, so it reads as
-        // pre-versioned rather than letting the stamp vouch for entries
-        // this build cannot read as claimed — and rather than letting
-        // v1.0's stamp-keyed migration mistake it for released format.
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// A stamp newer than this build's format was written by a newer dev
+    /// build (the short-lived 1-stamping builds of 2026-08-11): its log
+    /// is still a guarantee-free dev log, so it READS as pre-versioned
+    /// rather than letting the stamp vouch for entries this build cannot
+    /// read as claimed — and rather than letting v1.0's stamp-keyed
+    /// migration mistake it for released format. A view, never persisted.
+    fn clamp_stamp(meta: &mut SessionMeta) {
         if meta.format_version > SESSION_FORMAT_VERSION {
             meta.format_version = 0;
         }
+    }
+
+    /// Every meta READ funnels through here — `list` included — so the
+    /// clamp holds everywhere a caller consumes a meta.
+    pub fn load_meta(&self, id: &str) -> Result<SessionMeta, StorageError> {
+        let mut meta = self.load_meta_raw(id)?;
+        Self::clamp_stamp(&mut meta);
         Ok(meta)
     }
 
@@ -563,7 +580,10 @@ impl SessionStore {
         entry_id: &str,
         title: &str,
     ) -> Result<SessionMeta, StorageError> {
-        let parent_meta = self.load_meta(parent_id)?;
+        // RAW: the child's disk stamp must be the parent's true stamp —
+        // the copied entries are the parent's format, and copying the
+        // clamped view would launder a newer stamp (tenth round).
+        let parent_meta = self.load_meta_raw(parent_id)?;
         let entries = self.entries(parent_id)?;
 
         let cut = entries
@@ -628,6 +648,10 @@ impl SessionStore {
             buf.push(b'\n');
         }
         fs::write(self.log_path(&meta.id), buf)?;
+        // The disk keeps the raw inherited stamp; the caller, like every
+        // reader, sees the clamped view.
+        let mut meta = meta;
+        Self::clamp_stamp(&mut meta);
         Ok(meta)
     }
 }
@@ -709,15 +733,47 @@ mod tests {
         );
     }
 
-    /// Ninth round: a branch copies the parent's entries verbatim, so its
-    /// meta must carry the PARENT's format stamp, never this build's
-    /// constant — the whole-log invariant says the stamp vouches for the
-    /// entries, and the copied entries are the parent's format. Honesty
-    /// note: pre-release every effective stamp is 0, so parent and
-    /// constant coincide and this test cannot fail yet — it pins the
-    /// contract, and becomes discriminating the moment the constant moves
-    /// past a parent's stamp (the v1.0 fixture suite must include a
-    /// 0-stamped-parent branch).
+    /// Tenth round: the clamp is a READ-side view. The write path must
+    /// never launder a newer stamp into 0 — update_meta's load-modify-save
+    /// used to persist the clamped view, destroying on disk the very
+    /// evidence the v1.0 flip's refusal will need.
+    #[test]
+    fn an_update_never_launders_a_newer_stamp() {
+        let (_tmp, store) = store();
+        let meta = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        let path = store.data_root().session_dir(&meta.id).join("meta.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["format_version"] = json!(SESSION_FORMAT_VERSION + 1);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        // An unrelated meta touch (a rename) must not rewrite the stamp.
+        let seen = store
+            .update_meta(&meta.id, |m| {
+                m.title = "renamed".into();
+                true
+            })
+            .unwrap();
+        assert_eq!(seen.format_version, 0, "callers still see the clamped view");
+
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["format_version"],
+            json!(SESSION_FORMAT_VERSION + 1),
+            "the disk keeps the newer build's stamp"
+        );
+    }
+
+    /// Ninth/tenth round: a branch copies the parent's entries verbatim,
+    /// so its meta must carry the PARENT's RAW format stamp, never this
+    /// build's constant — the whole-log invariant says the stamp vouches
+    /// for the entries, and the copied entries are the parent's format.
+    /// A newer-build parent makes the test discriminating today: the
+    /// child's disk stamp is the parent's raw stamp, while every reader
+    /// of either sees the clamped view.
     #[test]
     fn a_branch_carries_its_parents_format_stamp() {
         let (_tmp, store) = store();
@@ -735,12 +791,22 @@ mod tests {
                 },
             )
             .unwrap();
+        // The parent was written by a newer dev build.
+        let parent_path = store.data_root().session_dir(&parent.id).join("meta.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&parent_path).unwrap()).unwrap();
+        raw["format_version"] = json!(SESSION_FORMAT_VERSION + 1);
+        std::fs::write(&parent_path, serde_json::to_vec(&raw).unwrap()).unwrap();
 
         let child = store.branch(&parent.id, "u1", "b").unwrap();
+        assert_eq!(child.format_version, 0, "readers see the clamped view");
+        let child_path = store.data_root().session_dir(&child.id).join("meta.json");
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&child_path).unwrap()).unwrap();
         assert_eq!(
-            child.format_version,
-            store.load_meta(&parent.id).unwrap().format_version,
-            "the copied entries are the parent's format, so the stamp is too"
+            raw["format_version"],
+            json!(SESSION_FORMAT_VERSION + 1),
+            "the copied entries are the parent's format, so the disk stamp is too"
         );
     }
 

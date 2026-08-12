@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use edge_core::agent::events::AgentEvent;
-use edge_core::agent::runtime::{RuntimeConfig, SessionRuntime};
+use edge_core::agent::runtime::{AnsweredQuestions, RuntimeConfig, SessionRuntime};
+use edge_core::tools::interaction::AskUserArgs;
 use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
 use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
@@ -158,6 +159,44 @@ impl Harness {
     /// Append an entry to the session log, as the replay fixtures do.
     fn append(&self, e: &SessionEntry) {
         self.store.append(&self.session_id, e).unwrap();
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.store
+            .data_root()
+            .session_dir(&self.session_id)
+            .join("session.jsonl")
+    }
+
+    /// Make the session log unappendable (a directory sits at its path),
+    /// returning the saved contents for [`Harness::heal_log`]. One
+    /// definition on purpose: a drifted hand copy that forgot the
+    /// create_dir would let the append recreate the file and silently
+    /// test a weaker failure than intended (tenth round).
+    fn break_log(&self) -> String {
+        let log = self.log_path();
+        let saved = std::fs::read_to_string(&log).unwrap();
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        saved
+    }
+
+    /// Undo [`Harness::break_log`], restoring the saved contents.
+    fn heal_log(&self, saved: String) {
+        let log = self.log_path();
+        std::fs::remove_dir(&log).unwrap();
+        std::fs::write(&log, saved).unwrap();
+    }
+
+    /// The parked card's request id, drained from the event stream.
+    fn parked_request_id(&mut self) -> String {
+        self.drain_events()
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .expect("a card parked")
     }
 
     /// The mock server rejects histories a real provider would reject; any
@@ -2000,14 +2039,7 @@ async fn a_stale_click_cannot_answer_the_represented_card() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let r1 = h
-        .drain_events()
-        .iter()
-        .find_map(|e| match e {
-            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        })
-        .expect("the first card");
+    let r1 = h.parked_request_id();
     std::fs::remove_dir_all(session_dir.join("backups")).unwrap();
 
     // Click 1, aimed at r1: consumed by the re-present.
@@ -2209,14 +2241,7 @@ async fn a_click_after_resolution_hears_already_answered() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let r1 = h
-        .drain_events()
-        .iter()
-        .find_map(|e| match e {
-            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        })
-        .expect("the card");
+    let r1 = h.parked_request_id();
     assert_eq!(
         h.rt.resolve_approval(Some(&r1), true, None, false)
             .await
@@ -2272,14 +2297,7 @@ async fn a_stale_click_never_consumes_a_parked_question() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let r1 = h
-        .drain_events()
-        .iter()
-        .find_map(|e| match e {
-            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        })
-        .expect("the card");
+    let r1 = h.parked_request_id();
     assert_eq!(
         h.rt.resolve_approval(Some(&r1), true, None, false)
             .await
@@ -2307,11 +2325,74 @@ async fn a_stale_click_never_consumes_a_parked_question() {
     );
 
     // The question survives the stale click and is still answerable.
+    let qs = AskUserArgs::parse(&questions).unwrap();
     let answers = json!({"Which tone?": "Formal"});
     assert_eq!(
-        h.rt.answer_question(Some("q1"), Some(answers)).await.unwrap(),
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "q1",
+                questions: &qs
+            }),
+            Some(answers)
+        )
+        .await
+        .unwrap(),
         SessionStatus::Idle,
         "the stale click must not have consumed the parked question"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Tenth round: the question card must be emitted BEFORE its status
+/// event, the order park_approval already uses. Status-first opened a
+/// gap in which the frontend renders "parked, no card" — flashing the
+/// reload affordance before every question card.
+#[tokio::test]
+async fn the_question_card_precedes_its_status_event() {
+    let questions = json!({
+        "questions": [{
+            "question": "Which tone?",
+            "header": "Tone",
+            "options": [
+                {"label": "Formal", "description": "Business"},
+                {"label": "Casual", "description": "Friendly"}
+            ]
+        }]
+    });
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::text("Done."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+
+    h.rt.send_message("ask me").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+    let events = h.drain_events();
+    let card = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::AskUser { .. }))
+        .expect("the question card event");
+    let status = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AgentEvent::TaskState {
+                    state: SessionStatus::AwaitingAnswer
+                }
+            )
+        })
+        .expect("the parked status event");
+    assert!(
+        card < status,
+        "the card arrives before the status that announces it, so no \
+         frame ever shows parked-without-card ({card} vs {status})"
     );
     h.assert_no_rejections().await;
 }
@@ -2351,26 +2432,32 @@ async fn a_stale_answer_never_consumes_a_parked_approval() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingAnswer
     );
+    let qs = AskUserArgs::parse(&questions).unwrap();
     let answers = json!({"Which tone?": "Formal"});
     assert_eq!(
-        h.rt.answer_question(Some("q1"), Some(answers.clone()))
-            .await
-            .unwrap(),
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "q1",
+                questions: &qs
+            }),
+            Some(answers.clone())
+        )
+        .await
+        .unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let r1 = h
-        .drain_events()
-        .iter()
-        .find_map(|e| match e {
-            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        })
-        .expect("the write parked on a card");
+    let r1 = h.parked_request_id();
 
     // The duplicated submit lands while the approval card is on screen.
     let err = h
         .rt
-        .answer_question(Some("q1"), Some(answers))
+        .answer_question(
+            Some(AnsweredQuestions {
+                call_id: "q1",
+                questions: &qs,
+            }),
+            Some(answers),
+        )
         .await
         .expect_err("no question is pending");
     assert!(
@@ -2411,15 +2498,19 @@ async fn a_stale_answer_cannot_answer_a_newer_question() {
             }]
         })
     };
+    let qa_json = ask("Which tone?");
+    let qb_json = ask("Delete which folder?");
     let mut h = Harness::start(
         vec![
-            MockTurn::tool_call("qa", "ask_user", &ask("Which tone?")),
-            MockTurn::tool_call("qb", "ask_user", &ask("Delete which folder?")),
+            MockTurn::tool_call("qa", "ask_user", &qa_json),
+            MockTurn::tool_call("qb", "ask_user", &qb_json),
             MockTurn::text("Done."),
         ],
         PermissionMode::AskToMakeChanges,
     )
     .await;
+    let qa = AskUserArgs::parse(&qa_json).unwrap();
+    let qb = AskUserArgs::parse(&qb_json).unwrap();
 
     h.rt.send_message("two questions").unwrap();
     assert_eq!(
@@ -2428,9 +2519,15 @@ async fn a_stale_answer_cannot_answer_a_newer_question() {
     );
     let answers_a = json!({"Which tone?": "Formal"});
     assert_eq!(
-        h.rt.answer_question(Some("qa"), Some(answers_a.clone()))
-            .await
-            .unwrap(),
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "qa",
+                questions: &qa
+            }),
+            Some(answers_a.clone())
+        )
+        .await
+        .unwrap(),
         SessionStatus::AwaitingAnswer,
         "question set B parks next"
     );
@@ -2439,7 +2536,13 @@ async fn a_stale_answer_cannot_answer_a_newer_question() {
     // answer slot stays empty.
     let err = h
         .rt
-        .answer_question(Some("qa"), Some(answers_a))
+        .answer_question(
+            Some(AnsweredQuestions {
+                call_id: "qa",
+                questions: &qa,
+            }),
+            Some(answers_a),
+        )
         .await
         .expect_err("A was already answered");
     assert!(
@@ -2457,9 +2560,15 @@ async fn a_stale_answer_cannot_answer_a_newer_question() {
     // B is still answerable with B's own answers.
     let answers_b = json!({"Delete which folder?": "First"});
     assert_eq!(
-        h.rt.answer_question(Some("qb"), Some(answers_b.clone()))
-            .await
-            .unwrap(),
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "qb",
+                questions: &qb
+            }),
+            Some(answers_b.clone())
+        )
+        .await
+        .unwrap(),
         SessionStatus::Idle
     );
     assert!(
@@ -2469,6 +2578,169 @@ async fn a_stale_answer_cannot_answer_a_newer_question() {
                 if call_id == "qb" && result["answers"] == answers_b
         )),
         "B's recorded answers are the user's answers to B"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Tenth round: models REUSE call ids — the id alone cannot name a
+/// question card. A stale retry whose call id matches the newer parked
+/// question must still be rejected when the QUESTIONS differ; only a
+/// byte-identical set may match (and then the answer is the same either
+/// way).
+#[tokio::test]
+async fn a_reused_call_id_cannot_carry_answers_to_different_questions() {
+    let ask = |text: &str| {
+        json!({
+            "questions": [{
+                "question": text,
+                "header": "Choice",
+                "options": [
+                    {"label": "First", "description": "one"},
+                    {"label": "Second", "description": "two"}
+                ]
+            }]
+        })
+    };
+    let qa_json = ask("Which tone?");
+    let qb_json = ask("Delete which folder?");
+    // The model reuses "q1" for BOTH question sets.
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("q1", "ask_user", &qa_json),
+            MockTurn::tool_call("q1", "ask_user", &qb_json),
+            MockTurn::text("Done."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    let qa = AskUserArgs::parse(&qa_json).unwrap();
+    let qb = AskUserArgs::parse(&qb_json).unwrap();
+
+    h.rt.send_message("two questions, one id").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+    let answers_a = json!({"Which tone?": "Formal"});
+    assert_eq!(
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "q1",
+                questions: &qa
+            }),
+            Some(answers_a.clone())
+        )
+        .await
+        .unwrap(),
+        SessionStatus::AwaitingAnswer,
+        "question set B parks next, under the same call id"
+    );
+
+    // A's delayed retry matches on id but NOT on questions: rejected.
+    h.rt.answer_question(
+        Some(AnsweredQuestions {
+            call_id: "q1",
+            questions: &qa,
+        }),
+        Some(answers_a.clone()),
+    )
+    .await
+    .expect_err("the questions on screen are not the ones this submit answers");
+    let answered = |h: &Harness| {
+        h.entries()
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::Tool { call_id, .. } if call_id == "q1"))
+            .count()
+    };
+    assert_eq!(answered(&h), 1, "B must not carry A's answers");
+
+    // B answers normally under the shared id.
+    let answers_b = json!({"Delete which folder?": "First"});
+    assert_eq!(
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "q1",
+                questions: &qb
+            }),
+            Some(answers_b.clone())
+        )
+        .await
+        .unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, result, .. }
+                if call_id == "q1" && result["answers"] == answers_b
+        )),
+        "B's recorded answers are the user's answers to B"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Tenth round: when the promised re-take SUCCEEDS but the decision
+/// append then fails, the restored card must carry the clone it just
+/// took — the id used to live only in a dropped local, so a later Deny
+/// discarded nothing and a copy of a file the user refused to let the
+/// agent touch survived (the sixth-round surveillance-by-accident rule).
+#[tokio::test]
+async fn a_denied_retry_after_a_failed_approve_keeps_no_copy() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("locked.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Understood."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("locked.md"), "original").unwrap();
+    // Card time: the backup index is unwritable, so the card parks as the
+    // override shape (backup_error + re-take promise).
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+    std::fs::create_dir_all(session_dir.join("backup-index.json")).unwrap();
+
+    h.rt.send_message("edit").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approve time: the backup disk recovered (the re-take will succeed)
+    // but the LOG is now unappendable, so the decision cannot land.
+    std::fs::remove_dir(session_dir.join("backup-index.json")).unwrap();
+    let saved = h.break_log();
+    h.rt.resolve_approval(Some(&r1), true, None, false)
+        .await
+        .expect_err("the decision could not land");
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("locked.md")).unwrap(),
+        "original",
+        "nothing ran"
+    );
+
+    // The disk recovers and the user changes their mind: Deny must leave
+    // no copy of the refused file behind — including the clone the failed
+    // approve's successful re-take just captured.
+    h.heal_log(saved);
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r1), false, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("locked.md")).unwrap(),
+        "original"
+    );
+    let leftovers: Vec<_> = walkdir_files(&session_dir.join("backups"));
+    assert!(
+        leftovers.is_empty(),
+        "the refused file's clone must be discarded: {leftovers:?}"
     );
     h.assert_no_rejections().await;
 }
@@ -2497,24 +2769,10 @@ async fn a_failed_decision_append_keeps_the_card_open() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let r1 = h
-        .drain_events()
-        .iter()
-        .find_map(|e| match e {
-            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        })
-        .expect("the card");
+    let r1 = h.parked_request_id();
 
     // The log becomes unappendable exactly when the user clicks Approve.
-    let log = h
-        .store
-        .data_root()
-        .session_dir(&h.session_id)
-        .join("session.jsonl");
-    let saved = std::fs::read_to_string(&log).unwrap();
-    std::fs::remove_file(&log).unwrap();
-    std::fs::create_dir(&log).unwrap();
+    let saved = h.break_log();
     h.rt.resolve_approval(Some(&r1), true, None, false)
         .await
         .expect_err("the decision could not land");
@@ -2526,8 +2784,7 @@ async fn a_failed_decision_append_keeps_the_card_open() {
 
     // The disk recovers; the SAME card is still the open one and the
     // retry decides and executes it.
-    std::fs::remove_dir(&log).unwrap();
-    std::fs::write(&log, saved).unwrap();
+    h.heal_log(saved);
     assert_eq!(
         h.rt.resolve_approval(Some(&r1), true, None, false)
             .await
@@ -2573,25 +2830,30 @@ async fn a_failed_answer_append_keeps_the_question_open() {
         SessionStatus::AwaitingAnswer
     );
 
-    let log = h
-        .store
-        .data_root()
-        .session_dir(&h.session_id)
-        .join("session.jsonl");
-    let saved = std::fs::read_to_string(&log).unwrap();
-    std::fs::remove_file(&log).unwrap();
-    std::fs::create_dir(&log).unwrap();
+    let saved = h.break_log();
+    let qs = AskUserArgs::parse(&questions).unwrap();
     let answers = json!({"Which tone?": "Formal"});
-    h.rt.answer_question(Some("q1"), Some(answers.clone()))
-        .await
-        .expect_err("the answer could not land");
+    h.rt.answer_question(
+        Some(AnsweredQuestions {
+            call_id: "q1",
+            questions: &qs,
+        }),
+        Some(answers.clone()),
+    )
+    .await
+    .expect_err("the answer could not land");
 
-    std::fs::remove_dir(&log).unwrap();
-    std::fs::write(&log, saved).unwrap();
+    h.heal_log(saved);
     assert_eq!(
-        h.rt.answer_question(Some("q1"), Some(answers.clone()))
-            .await
-            .unwrap(),
+        h.rt.answer_question(
+            Some(AnsweredQuestions {
+                call_id: "q1",
+                questions: &qs
+            }),
+            Some(answers.clone())
+        )
+        .await
+        .unwrap(),
         SessionStatus::Idle,
         "the retry answers the still-open question"
     );

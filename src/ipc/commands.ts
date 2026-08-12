@@ -8,6 +8,7 @@ import type {
   AgentEvent,
   Appearance,
   AppSettings,
+  AskUserArgs,
   AttachOutcome,
   BackupStats,
   Bootstrap,
@@ -84,15 +85,17 @@ export function resolveApproval(
 }
 
 /**
- * Answer a parked question set and continue the run. `callId` names the
- * ask_user call being answered: the engine rejects a stale id, so a
- * submit that races a card swap can never answer questions the user has
- * not seen. Pass null answers to skip, which tells the model to proceed
+ * Answer a parked question set and continue the run. `callId` AND
+ * `questions` name the card being answered — the id plus the exact
+ * question set displayed, because models reuse call ids — so a submit
+ * that races a card swap can never answer questions the user has not
+ * seen. Pass null answers to skip, which tells the model to proceed
  * with sensible defaults.
  */
 export function answerQuestion(
   sessionId: string,
   callId: string,
+  questions: AskUserArgs,
   answers: Record<string, string> | null,
   onEvent: (event: AgentEvent) => void,
 ): Promise<SessionStatus> {
@@ -101,6 +104,7 @@ export function answerQuestion(
   return invoke<SessionStatus>("answer_question", {
     sessionId,
     callId,
+    questions,
     answers,
     onEvent: channel,
   });

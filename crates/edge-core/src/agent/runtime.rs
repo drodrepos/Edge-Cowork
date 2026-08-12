@@ -96,6 +96,24 @@ struct ApprovalCard {
     escalation: Option<String>,
 }
 
+/// The question card as the user saw it: the ask_user call id AND the
+/// exact question set displayed. Both are the identity an answer must
+/// name — see [`SessionRuntime::answer_question`].
+#[derive(Debug)]
+pub struct AnsweredQuestions<'a> {
+    pub call_id: &'a str,
+    pub questions: &'a AskUserArgs,
+}
+
+/// The backup half of an ApprovalCard, named so a re-present site cannot
+/// silently transpose two adjacent bools (tenth round).
+struct BackupDegrade {
+    id: Option<String>,
+    fresh: bool,
+    error: Option<String>,
+    rearm: bool,
+}
+
 pub struct SessionRuntime {
     meta: SessionMeta,
     store: SessionStore,
@@ -580,11 +598,15 @@ impl SessionRuntime {
                             call: call.clone(),
                             remaining: queue.into_iter().collect(),
                         });
-                        self.set_status(SessionStatus::AwaitingAnswer)?;
+                        // Card BEFORE status — the order park_approval uses.
+                        // Status-first opened a frame in which the frontend
+                        // saw "parked, no card" and flashed its reload
+                        // affordance before every question (tenth round).
                         self.emit(AgentEvent::AskUser {
                             call_id: call.id.clone(),
                             questions,
                         });
+                        self.set_status(SessionStatus::AwaitingAnswer)?;
                         return Ok(DispatchOutcome::Parked(SessionStatus::AwaitingAnswer));
                     }
                     Err(e) => {
@@ -670,16 +692,20 @@ impl SessionRuntime {
                     // A single-file override card promises a re-take on
                     // approval; a tree clone's card never does.
                     let backup_rearm = backup_error.is_some() && !tool.clones_grant_tree();
-                    let status = self.park_approval(ApprovalCard {
-                        call: call.clone(),
-                        remaining: queue.into_iter().collect(),
-                        paused_after,
-                        backup_id,
-                        backup_fresh,
-                        backup_error,
-                        backup_rearm,
-                        escalation,
-                    })?;
+                    // A fresh park has no prior card to restore; the
+                    // returned card (if any) is dropped with the error.
+                    let status = self
+                        .park_approval(ApprovalCard {
+                            call: call.clone(),
+                            remaining: queue.into_iter().collect(),
+                            paused_after,
+                            backup_id,
+                            backup_fresh,
+                            backup_error,
+                            backup_rearm,
+                            escalation,
+                        })
+                        .map_err(|(e, _)| e)?;
                     return Ok(DispatchOutcome::Parked(status));
                 }
             }
@@ -836,10 +862,18 @@ impl SessionRuntime {
     /// field-by-field (seventh round). A re-present supersedes the
     /// previous request for the same call: no decision is recorded for it,
     /// and replay treats the latest request as the open one.
-    fn park_approval(&mut self, card: ApprovalCard) -> Result<SessionStatus, RuntimeError> {
+    /// On an append failure nothing was parked and the card comes back to
+    /// the caller (repark_degraded restores it as the still-open
+    /// original); on a status-write failure the card IS parked — the log
+    /// and pending agree — and the error carries no card. Boxed: the card
+    /// holds full call arguments, too big for an Err variant by value.
+    fn park_approval(
+        &mut self,
+        card: ApprovalCard,
+    ) -> Result<SessionStatus, (RuntimeError, Option<Box<ApprovalCard>>)> {
         let (tier, summary) = self.card_shape(&card.call);
         let request_id = new_id();
-        self.store.append(
+        if let Err(e) = self.store.append(
             &self.meta.id,
             &SessionEntry::ApprovalRequest {
                 id: request_id.clone(),
@@ -855,14 +889,18 @@ impl SessionRuntime {
                 backup_rearm: card.backup_rearm,
                 escalation: card.escalation.clone(),
             },
-        )?;
+        ) {
+            return Err((e.into(), Some(Box::new(card))));
+        }
         self.emit_approval_card(request_id.clone(), &card, tier, summary);
         self.pending = Some(Pending::Approval {
             request_id,
             prior_decision: None,
             card,
         });
-        self.set_status(SessionStatus::AwaitingApproval)?;
+        if let Err(e) = self.set_status(SessionStatus::AwaitingApproval) {
+            return Err((e, None));
+        }
         Ok(SessionStatus::AwaitingApproval)
     }
 
@@ -904,7 +942,7 @@ impl SessionRuntime {
         let Some(Pending::Approval {
             request_id,
             prior_decision,
-            card,
+            mut card,
         }) = held
         else {
             // Reached when a card is answered that the engine no longer
@@ -966,11 +1004,26 @@ impl SessionRuntime {
                 };
                 if let Some(error) = err {
                     let rearm = !t.clones_grant_tree();
-                    return self
-                        .repark_degraded(request_id, prior_decision, card, id, fresh, error, rearm);
+                    return self.repark_degraded(
+                        request_id,
+                        prior_decision,
+                        card,
+                        BackupDegrade {
+                            id,
+                            fresh,
+                            error: Some(error),
+                            rearm,
+                        },
+                    );
                 }
-                // The recompute healed cleanly: the card's promise holds,
-                // and the approve path below never reads the ids again.
+                // The recompute healed cleanly — and the card now CARRIES
+                // the clone it just took: a failed decision append below
+                // restores a card whose Deny can discard the new copy, and
+                // an approve retry finds it instead of cloning again
+                // (tenth round: the id lived only in a dropped local, so a
+                // copy of a refused file survived the denial).
+                card.backup_id = id;
+                card.backup_fresh = fresh;
             } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree()
             {
                 // The override card promised a re-take of the file's
@@ -981,9 +1034,27 @@ impl SessionRuntime {
                 let (id, fresh, err) =
                     self.compute_backups(t.as_ref(), &card.call.arguments, true, true);
                 if let Some(error) = err {
-                    return self
-                        .repark_degraded(request_id, prior_decision, card, id, fresh, error, false);
+                    return self.repark_degraded(
+                        request_id,
+                        prior_decision,
+                        card,
+                        BackupDegrade {
+                            id,
+                            fresh,
+                            error: Some(error),
+                            rearm: false,
+                        },
+                    );
                 }
+                // The promised re-take happened, so record it ON the card:
+                // it is an ordinary protected card now. A failed decision
+                // append below then restores a discardable, already-armed
+                // card — not one that re-takes another clone per retry and
+                // strands each copy (tenth round).
+                card.backup_id = id;
+                card.backup_fresh = fresh;
+                card.backup_error = None;
+                card.backup_rearm = false;
             }
             // Remaining override shapes — the bare single-file card and a
             // shell tree's card — proceed: the card said nothing is
@@ -1148,30 +1219,43 @@ impl SessionRuntime {
     /// ORIGINAL card stays the open one — memory mirrors the log, which
     /// still shows that request unanswered. Without the restore, the
     /// failure left pending empty and every retry heard "already
-    /// answered" (ninth round).
-    #[allow(clippy::too_many_arguments)]
+    /// answered" (ninth round). Only the four small backup fields are
+    /// snapshotted for that rare restore; the card itself — with its full
+    /// arguments payload — moves into the replacement and comes back
+    /// whole exactly when the restore needs it (tenth round: the old
+    /// whole-card clone copied megabytes per degraded click for a path
+    /// almost never taken).
     fn repark_degraded(
         &mut self,
         request_id: String,
         prior_decision: Option<ApprovalOutcome>,
-        card: ApprovalCard,
-        backup_id: Option<String>,
-        backup_fresh: bool,
-        error: String,
-        backup_rearm: bool,
+        mut card: ApprovalCard,
+        degrade: BackupDegrade,
     ) -> Result<SessionStatus, RuntimeError> {
-        let mut degraded = card.clone();
-        degraded.backup_id = backup_id;
-        degraded.backup_fresh = backup_fresh;
-        degraded.backup_error = Some(error);
-        degraded.backup_rearm = backup_rearm;
-        match self.park_approval(degraded) {
+        let prior = BackupDegrade {
+            id: card.backup_id.clone(),
+            fresh: card.backup_fresh,
+            error: card.backup_error.clone(),
+            rearm: card.backup_rearm,
+        };
+        card.backup_id = degrade.id;
+        card.backup_fresh = degrade.fresh;
+        card.backup_error = degrade.error;
+        card.backup_rearm = degrade.rearm;
+        match self.park_approval(card) {
             Ok(status) => Ok(status),
-            Err(e) => {
-                // Restore only when the failure left nothing parked: a
-                // later failure (the status write after the entry landed)
-                // leaves the DEGRADED card pending, and the log agrees.
-                if self.pending.is_none() {
+            Err((e, returned)) => {
+                // The card comes back exactly when nothing was parked; a
+                // status-write failure after the entry landed leaves the
+                // DEGRADED card pending, and the log agrees.
+                if let Some(returned) = returned
+                    && self.pending.is_none()
+                {
+                    let mut card = *returned;
+                    card.backup_id = prior.id;
+                    card.backup_fresh = prior.fresh;
+                    card.backup_error = prior.error;
+                    card.backup_rearm = prior.rearm;
                     self.pending = Some(Pending::Approval {
                         request_id,
                         prior_decision,
@@ -1183,16 +1267,23 @@ impl SessionRuntime {
         }
     }
 
-    /// Answer (or skip) a parked ask_user question set. `for_call` names
-    /// the ask_user call being answered — a stale id is rejected, so a
-    /// delayed or duplicated submit can never be recorded as the answer
-    /// to a later question set the user has not seen (ninth round; the
-    /// approval side has carried this rule since the sixth). Every
-    /// production caller passes `Some`; `None` bypasses the check and
-    /// exists only for tests.
+    /// Answer (or skip) a parked ask_user question set. `saw` names the
+    /// card being answered — the ask_user call id AND the exact question
+    /// set displayed — so a delayed or duplicated submit can never be
+    /// recorded as the answer to a later question set the user has not
+    /// seen (ninth round; the approval side has carried the naming rule
+    /// since the sixth). The id alone is not enough: models REUSE call
+    /// ids, unlike the engine-minted approval request ids, so the
+    /// question set is the rest of the identity — and it is
+    /// log-derivable, so a rebuilt runtime agrees with the frontend
+    /// (tenth round). If two consecutive sets are byte-identical the
+    /// match is harmless by construction: answering one is
+    /// indistinguishable from answering the other. Every production
+    /// caller passes `Some`; `None` bypasses the check and exists only
+    /// for tests.
     pub async fn answer_question(
         &mut self,
-        for_call: Option<&str>,
+        saw: Option<AnsweredQuestions<'_>>,
         answers: Option<Value>,
     ) -> Result<SessionStatus, RuntimeError> {
         // Consume pending only when it is the question this submit names:
@@ -1200,7 +1291,10 @@ impl SessionRuntime {
         // answer click (ninth round — the mirror of the eighth round's
         // approval-side fix).
         let held = self.pending.take_if(|p| match p {
-            Pending::Question { call, .. } => for_call.is_none_or(|want| call.id == want),
+            Pending::Question { call, .. } => saw.as_ref().is_none_or(|s| {
+                call.id == s.call_id
+                    && AskUserArgs::parse(&call.arguments).is_ok_and(|q| &q == s.questions)
+            }),
             _ => false,
         });
         let Some(Pending::Question { call, remaining }) = held else {

@@ -38,7 +38,7 @@ export function TaskView({
   const stop = useTaskStore((s) => s.stop);
   const respondToApproval = useTaskStore((s) => s.respondToApproval);
   const answer = useTaskStore((s) => s.answer);
-  const reopen = useTaskStore((s) => s.open);
+  const reloadCard = useTaskStore((s) => s.reloadCard);
   const settings = useAppStore((s) => s.settings);
   const model = activeModel(settings);
   // The approval card's confinement line names this task's folders.
@@ -62,7 +62,13 @@ export function TaskView({
       bottom resumes it. */
   const followRef = useRef(true);
   const running = status === "running";
-  const parked = Boolean(pendingApproval || pendingQuestions);
+  // Parked is a STATUS, not just a loaded card: in the reload-affordance
+  // state (parked, card unloadable) the composer must not invite a new
+  // task that would only queue behind the unanswered card (tenth round).
+  const parked =
+    Boolean(pendingApproval || pendingQuestions) ||
+    status === "awaiting_approval" ||
+    status === "awaiting_answer";
   // A resumed run re-announces a call the transcript already lists; show one
   // row for it, not two in disagreeing states.
   const { items: shownItems, live: freshLive } = mergeLiveActions(
@@ -253,7 +259,7 @@ export function TaskView({
               </p>
               <button
                 className="ec-task__setup"
-                onClick={() => void reopen(sessionId)}
+                onClick={() => void reloadCard()}
               >
                 Reload the card
               </button>
