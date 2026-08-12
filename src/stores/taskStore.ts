@@ -56,15 +56,45 @@ function validQuestions(args: unknown): AskUserArgs | null {
 }
 
 /**
- * A parked question set. The WHOLE object is the identity an answer must
- * name — TaskView binds it at render time and answer() compares by
- * reference, because models reuse call ids and a swapped-in card can
- * wear the same id (eleventh round). The engine independently checks the
- * attested questions against its parked call.
+ * A parked question set. The whole CONTENT is the identity an answer
+ * must name — TaskView binds the card at render time, and answer()
+ * compares call id plus the full displayed content, because models
+ * reuse call ids and a swapped-in card can wear the same id (eleventh
+ * round). The engine independently checks the attested questions
+ * against its parked call.
  */
 export interface PendingQuestions {
   callId: string;
   questions: AskUserArgs;
+}
+
+/**
+ * The engine's question identity, mirrored exactly: same call id AND
+ * byte-identical displayed content. NOT object reference — settle()
+ * rebuilds the pendingQuestions object after every driving command, so
+ * a reference comparison made the frontend stricter than the rule it
+ * enforces and silently swallowed a submit that raced the rebuild of an
+ * identical card (twelfth round: a dead Submit click).
+ */
+function sameQuestionCard(a: PendingQuestions, b: PendingQuestions): boolean {
+  if (a.callId !== b.callId) return false;
+  const qa = a.questions.questions;
+  const qb = b.questions.questions;
+  if (qa.length !== qb.length) return false;
+  return qa.every((q, i) => {
+    const p = qb[i];
+    return (
+      q.question === p.question &&
+      q.header === p.header &&
+      q.multi_select === p.multi_select &&
+      q.options.length === p.options.length &&
+      q.options.every(
+        (o, j) =>
+          o.label === p.options[j].label &&
+          o.description === p.options[j].description,
+      )
+    );
+  });
 }
 
 /** What the transcript renders, derived from log entries plus live text. */
@@ -245,7 +275,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   const settle = async (
     sessionId: string,
     token: number,
-    status: string,
+    status: SessionStatus,
   ): Promise<boolean> => {
     pendingText = "";
     if (token !== openToken || !isCurrent(sessionId)) return true;
@@ -263,11 +293,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // Without the log, fall back to the call's own status word and leave
       // the pending cards alone — the caller (respondToApproval) restores
       // its own card when both the call and this read failed.
-      const parked = isParkedStatus(status as SessionStatus);
       set({
         streaming: "",
         liveActions: [],
-        status: parked ? (status as SessionStatus) : "idle",
+        status: isParkedStatus(status) ? status : "idle",
       });
       return false;
     }
@@ -308,9 +337,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   const drive = async (
     sessionId: string,
     token: number,
-    call: (onEvent: (e: AgentEvent) => void) => Promise<string>,
+    call: (onEvent: (e: AgentEvent) => void) => Promise<SessionStatus>,
   ): Promise<{ ok: boolean; sawLog: boolean }> => {
-    let status = "idle";
+    // Typed end to end (twelfth round): the wrapped IPC calls already
+    // return SessionStatus, and the casts the plain string forced would
+    // hide an added or renamed parked status from the compiler — the
+    // fallback below would silently render it as idle, cardless.
+    let status: SessionStatus = "idle";
     let ok = true;
     try {
       set({ status: "running" });
@@ -496,10 +529,11 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (!sessionId || !pending) return;
       // A submit aimed at a card that is no longer the open one must not
       // reach the engine as an answer to the replacement. The comparison
-      // is the render-bound OBJECT, not just the id: models reuse call
-      // ids, so an id-only check let a raced submit attest the swapped-in
-      // card's questions as "what the user saw" (eleventh round).
-      if (pending !== saw) return;
+      // is the render-bound card's CONTENT, not just the id (models
+      // reuse call ids — eleventh round) and not the object reference
+      // (settle() rebuilds an identical object routinely, and the engine
+      // itself accepts byte-identical sets — twelfth round).
+      if (!sameQuestionCard(pending, saw)) return;
       const token = openToken;
       set({ pendingQuestions: null });
       const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>

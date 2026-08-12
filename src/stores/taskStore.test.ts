@@ -7,7 +7,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
-import type { AgentEvent, SessionEntry } from "@/ipc/types";
+import type { AgentEvent, AskUserArgs, SessionEntry } from "@/ipc/types";
 
 vi.mock("@/ipc/commands", () => ({
   getTranscript: vi.fn(),
@@ -77,6 +77,25 @@ const toolResult = (
   name,
   status,
   result,
+});
+
+/**
+ * One valid question-card payload for every test that needs one — four
+ * hand copies of this shape had already begun to diverge (twelfth
+ * round); `text` keys the answers map.
+ */
+const ask = (text: string): AskUserArgs => ({
+  questions: [
+    {
+      question: text,
+      header: "Choice",
+      options: [
+        { label: "First", description: "one" },
+        { label: "Second", description: "two" },
+      ],
+      multi_select: false,
+    },
+  ],
 });
 
 beforeEach(() => {
@@ -968,16 +987,7 @@ describe("running a turn", () => {
       },
       status: "awaiting_approval",
     });
-    const questions = {
-      questions: [
-        {
-          question: "Which tone?",
-          header: "Tone",
-          options: [{ label: "Formal", description: "Business" }],
-          multi_select: false,
-        },
-      ],
-    };
+    const questions = ask("Which tone?");
     (api.resolveApproval as Mock).mockImplementation(
       async (
         _s: string,
@@ -1008,16 +1018,7 @@ describe("running a turn", () => {
     // engine still holds the unanswered question.
     (api.getTranscript as Mock).mockResolvedValueOnce([]);
     await useTaskStore.getState().open("A");
-    const questions = {
-      questions: [
-        {
-          question: "Which tone?",
-          header: "Tone",
-          options: [{ label: "Formal", description: "Business" }],
-          multi_select: false,
-        },
-      ],
-    };
+    const questions = ask("Which tone?");
     const card = { callId: "q1", questions };
     useTaskStore.setState({
       pendingQuestions: card,
@@ -1043,16 +1044,7 @@ describe("running a turn", () => {
     // reload path (open) restores the real card once the log is readable.
     (api.getTranscript as Mock).mockResolvedValueOnce([]);
     await useTaskStore.getState().open("A");
-    const questions = {
-      questions: [
-        {
-          question: "Which tone?",
-          header: "Tone",
-          options: [{ label: "Formal", description: "Business" }],
-          multi_select: false,
-        },
-      ],
-    };
+    const questions = ask("Which tone?");
     const card = { callId: "q1", questions };
     useTaskStore.setState({
       pendingQuestions: card,
@@ -1129,29 +1121,8 @@ describe("running a turn", () => {
     // answer to the replacement.
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
-    const staleCard = {
-      callId: "q1",
-      questions: {
-        questions: [
-          {
-            question: "Which tone?",
-            header: "Tone",
-            options: [{ label: "Formal", description: "Business" }],
-            multi_select: false,
-          },
-        ],
-      },
-    };
-    const questions = {
-      questions: [
-        {
-          question: "Delete which folder?",
-          header: "Target",
-          options: [{ label: "Old drafts", description: "cleanup" }],
-          multi_select: false,
-        },
-      ],
-    };
+    const staleCard = { callId: "q1", questions: ask("Which tone?") };
+    const questions = ask("Delete which folder?");
     useTaskStore.setState({
       pendingQuestions: { callId: "q2", questions },
       status: "awaiting_answer",
@@ -1165,6 +1136,35 @@ describe("running a turn", () => {
     expect(useTaskStore.getState().pendingQuestions?.callId).toBe("q2");
   });
 
+  it("accepts a submit for a rebuilt but identical question card", async () => {
+    // Twelfth round: settle() rebuilds the pendingQuestions object after
+    // every driving command, so the render-bound card and the store's
+    // card are routinely different OBJECTS with identical content. The
+    // engine's identity rule accepts byte-identical sets; a reference
+    // comparison made the frontend stricter than the rule it enforces,
+    // silently swallowing the submit — a dead Submit click.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    // The card the user rendered…
+    const sawCard = { callId: "q1", questions: ask("Which tone?") };
+    // …and the store's REBUILT copy: identical content, new object.
+    useTaskStore.setState({
+      pendingQuestions: { callId: "q1", questions: ask("Which tone?") },
+      status: "awaiting_answer",
+    });
+    (api.answerQuestion as Mock).mockResolvedValue("idle");
+
+    await useTaskStore.getState().answer(sawCard, { "Which tone?": "First" });
+
+    expect(api.answerQuestion).toHaveBeenCalledWith(
+      "A",
+      "q1",
+      sawCard.questions,
+      { "Which tone?": "First" },
+      expect.any(Function),
+    );
+  });
+
   it("drops a raced submit even when the swapped-in card reuses the id", async () => {
     // Eleventh round: models reuse call ids, so an id-only comparison let
     // a submit racing a card swap attest the REPLACEMENT's questions to
@@ -1172,16 +1172,6 @@ describe("running a turn", () => {
     // card object itself; anything else is stale.
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
-    const ask = (text: string) => ({
-      questions: [
-        {
-          question: text,
-          header: "Choice",
-          options: [{ label: "First", description: "one" }],
-          multi_select: false,
-        },
-      ],
-    });
     // The card the user rendered and answered…
     const sawCard = { callId: "q1", questions: ask("Which tone?") };
     // …and the replacement that swapped in under the SAME call id.

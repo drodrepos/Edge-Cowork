@@ -375,6 +375,13 @@ impl SessionStore {
     /// anything: a no-op writes nothing, so `updated_at` (the sidebar's
     /// recency order) only moves when something real happened. Returns the
     /// meta as it stands after the call either way.
+    ///
+    /// `format_version` is NOT this method's to change: any value the
+    /// closure writes there is discarded and the on-disk stamp preserved
+    /// (twelfth round: making this the restamp path would also make it
+    /// the laundering path). There is deliberately NO restamp API before
+    /// v1.0 — the flip's migration machinery must add its own explicit
+    /// store method, named in the flip-guard test's checklist.
     pub fn update_meta<F>(&self, id: &str, f: F) -> Result<SessionMeta, StorageError>
     where
         F: FnOnce(&mut SessionMeta) -> bool,
@@ -596,15 +603,42 @@ impl SessionStore {
         // the copied entries are the parent's format, and copying the
         // clamped view would launder a newer stamp (tenth round).
         let parent_meta = self.load_meta_raw(parent_id)?;
-        // The parsed entries drive the cut logic only; what gets COPIED
-        // is the raw line bytes. Re-serializing through this build's
-        // schema silently rewrote newer-format entries (dropping their
-        // unknown fields) while the inherited stamp kept vouching for
-        // the newer format (eleventh round). lines() here and in
-        // entries() walk the same file, so the indices agree.
-        let raw = fs::read_to_string(self.log_path(parent_id))?;
-        let raw_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-        let entries = self.entries(parent_id)?;
+        // ONE read of the parent log: the raw lines are what gets COPIED
+        // (re-serializing through this build's schema silently rewrote
+        // newer-format entries while the inherited stamp kept vouching
+        // for them — eleventh round), and the parsed entries that drive
+        // the cut logic come from those SAME lines, so the two index
+        // spaces cannot desynchronize under a concurrent append (twelfth
+        // round: a second read could see more lines than the first and
+        // index out of bounds, or copy a torn fragment into the child).
+        // Mirrors entries(): missing log = NotFound, torn final line
+        // dropped, blank lines skipped.
+        let raw = fs::read_to_string(self.log_path(parent_id))
+            .map_err(|_| StorageError::NotFound(parent_id.to_string()))?;
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut raw_lines: Vec<&str> = Vec::with_capacity(lines.len());
+        let mut entries: Vec<SessionEntry> = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<SessionEntry>(line) {
+                Ok(e) => {
+                    raw_lines.push(line);
+                    entries.push(e);
+                }
+                Err(_) if i == lines.len() - 1 => {
+                    tracing::warn!(session = parent_id, "dropping torn final log line");
+                    break;
+                }
+                Err(source) => {
+                    return Err(StorageError::Corrupt {
+                        line: i + 1,
+                        source,
+                    });
+                }
+            }
+        }
 
         let cut = entries
             .iter()
@@ -693,7 +727,7 @@ mod tests {
     /// drifted hand copy that wrote to the wrong path would leave its
     /// test silently non-discriminating (eleventh round).
     fn stamp_on_disk(store: &SessionStore, id: &str, v: u32) {
-        let path = store.data_root().session_dir(id).join("meta.json");
+        let path = store.meta_path(id);
         let mut raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         raw["format_version"] = json!(v);
@@ -702,7 +736,7 @@ mod tests {
 
     /// The raw on-disk stamp, read past every clamped view.
     fn disk_stamp(store: &SessionStore, id: &str) -> serde_json::Value {
-        let path = store.data_root().session_dir(id).join("meta.json");
+        let path = store.meta_path(id);
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         raw["format_version"].clone()
@@ -725,9 +759,11 @@ mod tests {
             "pre-release builds stamp 0 — flipping this to 1 is the v1.0 \
              release act, and the flip must update this assertion \
              deliberately, bring the whole-log migration contract, revisit \
-             clamp_future_format (a future stamp becomes a refusal, not a \
-             silent downgrade), and audit branch() with a 0-stamped-parent \
-             fixture"
+             the load_meta clamp (a future stamp becomes a refusal, not a \
+             silent downgrade), audit branch() with a 0-stamped-parent \
+             fixture, and add an explicit restamp store method — \
+             update_meta deliberately discards format_version writes, so \
+             no restamp path exists until the migration builds its own"
         );
 
         let old: SessionMeta = serde_json::from_value(json!({
@@ -782,10 +818,7 @@ mod tests {
             .unwrap();
         // A newer build wrote this entry: it carries a field this build's
         // schema does not know.
-        let log = store
-            .data_root()
-            .session_dir(&parent.id)
-            .join("session.jsonl");
+        let log = store.log_path(&parent.id);
         std::fs::write(
             &log,
             concat!(
@@ -796,17 +829,27 @@ mod tests {
         .unwrap();
 
         let child = store.branch(&parent.id, "u1", "b").unwrap();
-        let child_log = std::fs::read_to_string(
-            store
-                .data_root()
-                .session_dir(&child.id)
-                .join("session.jsonl"),
-        )
-        .unwrap();
+        let child_log = std::fs::read_to_string(store.log_path(&child.id)).unwrap();
         assert!(
             child_log.contains("novel_field"),
             "the copied bytes are the parent's, unknown fields included: {child_log}"
         );
+    }
+
+    /// Twelfth round: a missing parent log surfaces as NotFound from
+    /// branch(), the shape entries() always mapped it to — the raw read
+    /// leaked a bare io::Error past callers matching on NotFound.
+    #[test]
+    fn branching_a_logless_session_says_not_found() {
+        let (_tmp, store) = store();
+        let parent = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        std::fs::remove_file(store.log_path(&parent.id)).unwrap();
+        assert!(matches!(
+            store.branch(&parent.id, "u1", "b"),
+            Err(StorageError::NotFound(_))
+        ));
     }
 
     /// Tenth round: the clamp is a READ-side view. The write path must

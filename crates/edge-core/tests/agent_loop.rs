@@ -2682,6 +2682,107 @@ async fn a_reused_call_id_cannot_carry_answers_to_different_questions() {
     h.assert_no_rejections().await;
 }
 
+/// Twelfth round: undoing a failed approve must restore the RECORD the
+/// re-take replaced, not just remove the clone — discard() erases the
+/// record too, so a Forfeit silently became "no record" and the file's
+/// NEXT mutation rebaselined agent-written content as the user's
+/// original with an ordinary-looking card (the sixth-round
+/// silent-rebaseline hole, re-opened by the eleventh round's undo).
+/// The test crosses the reload boundary and asserts the invariant the
+/// Forfeit record exists for: the next mutation still cards honestly.
+#[tokio::test]
+async fn a_forfeit_survives_a_failed_approve_and_its_denial() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("locked.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "v1"})),
+            MockTurn::text("One."),
+            MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "v2"})),
+            MockTurn::text("Two."),
+            MockTurn::tool_call("w3", "write_file", &json!({"path": path, "content": "v3"})),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("locked.md"), "original").unwrap();
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+
+    // Turn one establishes the Forfeit: a broken backup index cards the
+    // write (re-take promised), the re-take fails too (bare card), the
+    // index heals, and approving the bare card records the forfeit and
+    // runs the write.
+    std::fs::create_dir_all(session_dir.join("backup-index.json")).unwrap();
+    h.rt.send_message("turn one").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the failed re-take re-presents the bare card"
+    );
+    std::fs::remove_dir(session_dir.join("backup-index.json")).unwrap();
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        SessionStatus::Idle,
+        "the bare approval records the forfeit and runs"
+    );
+
+    // Turn two: the next mutation cards through the forfeit chain
+    // (re-take promised). Approving it re-takes successfully — replacing
+    // the Forfeit record — but the decision append fails, so the undo
+    // must put the Forfeit BACK, not erase the file's record.
+    h.rt.send_message("turn two").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r2 = h.parked_request_id();
+    let saved = h.break_log();
+    h.rt.resolve_approval(Some(&r2), true, None, false)
+        .await
+        .expect_err("the decision could not land");
+    h.heal_log(saved);
+
+    // As in production, the user's Deny arrives in a FRESH runtime.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r2), false, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The invariant the record exists for: the file's NEXT mutation must
+    // still present the honest override card — under the erased record it
+    // silently rebaselined agent-written content and showed an
+    // ordinary-looking card instead.
+    h.rt.send_message("turn three").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let card = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                call_id,
+                backup_error,
+                ..
+            } if call_id == "w3" => Some(backup_error.clone()),
+            _ => None,
+        })
+        .expect("the third write parked on a card");
+    assert!(
+        card.is_some(),
+        "the forfeit chain still cards honestly; a clean backup here means \
+         agent content was silently rebaselined as the user's original"
+    );
+    h.assert_no_rejections().await;
+}
+
 /// Tenth/eleventh round: when the promised re-take SUCCEEDS but the
 /// decision append then fails, the resolution must UNDO the clone it
 /// took — recording it on the in-memory card (the tenth round's fix)

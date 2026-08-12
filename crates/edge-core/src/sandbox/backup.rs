@@ -71,6 +71,17 @@ struct Index {
     roots: HashMap<String, String>,
 }
 
+/// An opaque snapshot of one file's index record, taken BEFORE a re-take
+/// so a failed resolution can put the record back via
+/// [`BackupStore::restore_record`]. [`BackupStore::discard`] alone erases
+/// the record along with the clone, silently downgrading a Forfeit (or
+/// stale baseline) to "no record" — and the next mutation would then
+/// rebaseline agent content as the user's original (twelfth round).
+pub struct RecordSnapshot {
+    key: String,
+    record: Option<FileRecord>,
+}
+
 /// One session's backup folder, its index, and the grant roots backups are
 /// relative to.
 pub struct BackupStore {
@@ -191,6 +202,38 @@ impl BackupStore {
         }
         index.files.insert(key, FileRecord::Forfeit);
         self.save_index(&index)
+    }
+
+    /// The file's current record, for [`BackupStore::restore_record`].
+    /// Taken before a re-take that might need undoing; opaque, so callers
+    /// carry it without interpreting it.
+    pub fn snapshot_record(&self, file: &Path) -> RecordSnapshot {
+        let key = file.to_string_lossy().into_owned();
+        let record = self
+            .load_index()
+            .ok()
+            .and_then(|index| index.files.get(&key).cloned());
+        RecordSnapshot { key, record }
+    }
+
+    /// Put a file's record back as it was at [`BackupStore::snapshot_record`]
+    /// time — the record half of undoing a re-take (the clone half is
+    /// [`BackupStore::discard`], which also erases whatever record the
+    /// re-take wrote; without this restore, a Forfeit or stale baseline
+    /// silently became "no record" and the next mutation rebaselined
+    /// agent content as the user's original (twelfth round).
+    pub fn restore_record(&self, snapshot: RecordSnapshot) {
+        if let Ok(mut index) = self.load_index() {
+            match snapshot.record {
+                Some(record) => {
+                    index.files.insert(snapshot.key, record);
+                }
+                None => {
+                    index.files.remove(&snapshot.key);
+                }
+            }
+            let _ = self.save_index(&index);
+        }
     }
 
     fn backup_inner(&self, file: &Path, heal: bool) -> Result<Option<BackupOutcome>, BackupError> {
