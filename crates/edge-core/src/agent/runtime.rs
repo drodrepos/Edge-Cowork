@@ -114,6 +114,22 @@ struct BackupDegrade {
     rearm: bool,
 }
 
+impl BackupDegrade {
+    /// Swap these fields with the card's, returning what the card held.
+    /// The ONE place the four fields cross between the two shapes — a
+    /// hand copy that missed a field restored a card mixing new and
+    /// stale backup state (eleventh round), and mem::replace moves the
+    /// values instead of cloning them.
+    fn swap(self, card: &mut ApprovalCard) -> BackupDegrade {
+        BackupDegrade {
+            id: std::mem::replace(&mut card.backup_id, self.id),
+            fresh: std::mem::replace(&mut card.backup_fresh, self.fresh),
+            error: std::mem::replace(&mut card.backup_error, self.error),
+            rearm: std::mem::replace(&mut card.backup_rearm, self.rearm),
+        }
+    }
+}
+
 pub struct SessionRuntime {
     meta: SessionMeta,
     store: SessionStore,
@@ -890,6 +906,20 @@ impl SessionRuntime {
                 escalation: card.escalation.clone(),
             },
         ) {
+            // This request's fresh clone must not outlive the failed park:
+            // the log has no entry naming it and no card will ever exist
+            // to deny it, so left alone a file snapshot — or a whole tree
+            // copy, for shell — would sit until the GC (eleventh round).
+            // Coverage note: unreachable end-to-end in the harness — every
+            // path to a park appends an assistant or result entry first,
+            // and the only fault injection available (log-as-directory)
+            // fails all appends alike, so the earlier append dies before
+            // any clone is taken. The mirror of this rule at the
+            // decision-append site IS reproduced across a reload
+            // (a_denied_retry_after_a_failed_approve_keeps_no_copy).
+            if card.backup_fresh && let Some(id) = &card.backup_id {
+                self.ctx.backup.discard(id);
+            }
             return Err((e.into(), Some(Box::new(card))));
         }
         self.emit_approval_card(request_id.clone(), &card, tier, summary);
@@ -942,7 +972,7 @@ impl SessionRuntime {
         let Some(Pending::Approval {
             request_id,
             prior_decision,
-            mut card,
+            card,
         }) = held
         else {
             // Reached when a card is answered that the engine no longer
@@ -963,6 +993,14 @@ impl SessionRuntime {
         // the forfeit bookkeeping, and the execution all speak about the
         // same call.
         let tool = self.registry.get(&card.call.name);
+
+        // Any clone the checks below take is remembered so a FAILED
+        // resolution can undo it. Recording it on the in-memory card (the
+        // tenth round's answer) evaporates at the per-command runtime
+        // rebuild production always performs — the log still holds the
+        // park-time card, so no later runtime could ever discard the
+        // orphan (eleventh round).
+        let mut fresh_clone: Option<String> = None;
 
         // The card the user answered must still be true when the approval
         // lands (the user's 2026-08-10 rule): an approval executes only with
@@ -1016,14 +1054,12 @@ impl SessionRuntime {
                         },
                     );
                 }
-                // The recompute healed cleanly — and the card now CARRIES
-                // the clone it just took: a failed decision append below
-                // restores a card whose Deny can discard the new copy, and
-                // an approve retry finds it instead of cloning again
-                // (tenth round: the id lived only in a dropped local, so a
-                // copy of a refused file survived the denial).
-                card.backup_id = id;
-                card.backup_fresh = fresh;
+                // The recompute healed cleanly. The approve path never
+                // reads the ids again; remember the clone only so a
+                // failed append below can undo it.
+                if fresh {
+                    fresh_clone = id;
+                }
             } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree()
             {
                 // The override card promised a re-take of the file's
@@ -1046,15 +1082,12 @@ impl SessionRuntime {
                         },
                     );
                 }
-                // The promised re-take happened, so record it ON the card:
-                // it is an ordinary protected card now. A failed decision
-                // append below then restores a discardable, already-armed
-                // card — not one that re-takes another clone per retry and
-                // strands each copy (tenth round).
-                card.backup_id = id;
-                card.backup_fresh = fresh;
-                card.backup_error = None;
-                card.backup_rearm = false;
+                // The promised re-take happened. The approve path never
+                // reads the card's ids again; remember the clone only so
+                // a failed append below can undo it.
+                if fresh {
+                    fresh_clone = id;
+                }
             }
             // Remaining override shapes — the bare single-file card and a
             // shell tree's card — proceed: the card said nothing is
@@ -1087,7 +1120,14 @@ impl SessionRuntime {
             // The decision never landed, so the card is still the open one
             // — in memory as in the log. Without this, a transient disk
             // error made every retry hear "already answered" while nothing
-            // was recorded and nothing ran (ninth round).
+            // was recorded and nothing ran (ninth round). Any clone this
+            // resolution took is undone HERE: the log knows nothing of it,
+            // so no later runtime — and production rebuilds one per
+            // command — could ever discard it (eleventh round); the retry
+            // simply re-takes.
+            if let Some(id) = &fresh_clone {
+                self.ctx.backup.discard(id);
+            }
             self.pending = Some(Pending::Approval {
                 request_id,
                 prior_decision,
@@ -1232,30 +1272,19 @@ impl SessionRuntime {
         mut card: ApprovalCard,
         degrade: BackupDegrade,
     ) -> Result<SessionStatus, RuntimeError> {
-        let prior = BackupDegrade {
-            id: card.backup_id.clone(),
-            fresh: card.backup_fresh,
-            error: card.backup_error.clone(),
-            rearm: card.backup_rearm,
-        };
-        card.backup_id = degrade.id;
-        card.backup_fresh = degrade.fresh;
-        card.backup_error = degrade.error;
-        card.backup_rearm = degrade.rearm;
+        let prior = degrade.swap(&mut card);
         match self.park_approval(card) {
             Ok(status) => Ok(status),
             Err((e, returned)) => {
-                // The card comes back exactly when nothing was parked; a
-                // status-write failure after the entry landed leaves the
-                // DEGRADED card pending, and the log agrees.
-                if let Some(returned) = returned
-                    && self.pending.is_none()
-                {
+                // The card comes back exactly when nothing was parked
+                // (the append failed before pending was touched) — that
+                // is park_approval's contract, so no second check of
+                // pending is needed here. A status-write failure after
+                // the entry landed returns no card: the DEGRADED card is
+                // pending, and the log agrees.
+                if let Some(returned) = returned {
                     let mut card = *returned;
-                    card.backup_id = prior.id;
-                    card.backup_fresh = prior.fresh;
-                    card.backup_error = prior.error;
-                    card.backup_rearm = prior.rearm;
+                    prior.swap(&mut card);
                     self.pending = Some(Pending::Approval {
                         request_id,
                         prior_decision,

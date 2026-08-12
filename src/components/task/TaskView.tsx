@@ -4,6 +4,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
 import {
+  isParkedStatus,
   mergeLiveActions,
   needsCardReload,
   useTaskStore,
@@ -66,9 +67,7 @@ export function TaskView({
   // state (parked, card unloadable) the composer must not invite a new
   // task that would only queue behind the unanswered card (tenth round).
   const parked =
-    Boolean(pendingApproval || pendingQuestions) ||
-    status === "awaiting_approval" ||
-    status === "awaiting_answer";
+    Boolean(pendingApproval || pendingQuestions) || isParkedStatus(status);
   // A resumed run re-announces a call the transcript already lists; show one
   // row for it, not two in disagreeing states.
   const { items: shownItems, live: freshLive } = mergeLiveActions(
@@ -239,10 +238,11 @@ export function TaskView({
             <QuestionCard
               request={pendingQuestions.questions}
               onAnswer={(answers) =>
-                // Bound at render time like the approval card's requestId:
-                // a submit that races a card swap answers the questions
-                // the user SAW, and the engine rejects it as stale.
-                void answer(pendingQuestions.callId, answers)
+                // The WHOLE card is bound at render time — not just the
+                // id, which models reuse: the submit attests exactly the
+                // questions the user answered, and both the store and
+                // the engine reject anything else as stale.
+                void answer(pendingQuestions, answers)
               }
             />
           ) : null}

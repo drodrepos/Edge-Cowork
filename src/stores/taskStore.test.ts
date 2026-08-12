@@ -1018,14 +1018,15 @@ describe("running a turn", () => {
         },
       ],
     };
+    const card = { callId: "q1", questions };
     useTaskStore.setState({
-      pendingQuestions: { callId: "q1", questions },
+      pendingQuestions: card,
       status: "awaiting_answer",
     });
     (api.answerQuestion as Mock).mockRejectedValue("ipc failed");
     (api.getTranscript as Mock).mockRejectedValue("log unreadable");
 
-    await useTaskStore.getState().answer("q1", { "Which tone?": "Formal" });
+    await useTaskStore.getState().answer(card, { "Which tone?": "Formal" });
 
     expect(useTaskStore.getState().pendingQuestions).toEqual({
       callId: "q1",
@@ -1052,8 +1053,9 @@ describe("running a turn", () => {
         },
       ],
     };
+    const card = { callId: "q1", questions };
     useTaskStore.setState({
-      pendingQuestions: { callId: "q1", questions },
+      pendingQuestions: card,
       status: "awaiting_answer",
     });
     // The answer resolves with a parked status but its events were lost,
@@ -1061,7 +1063,7 @@ describe("running a turn", () => {
     (api.answerQuestion as Mock).mockResolvedValue("awaiting_approval");
     (api.getTranscript as Mock).mockRejectedValue("log unreadable");
 
-    await useTaskStore.getState().answer("q1", { "Which tone?": "Formal" });
+    await useTaskStore.getState().answer(card, { "Which tone?": "Formal" });
 
     const s = useTaskStore.getState();
     expect(s.status).toBe("awaiting_approval");
@@ -1127,6 +1129,19 @@ describe("running a turn", () => {
     // answer to the replacement.
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
+    const staleCard = {
+      callId: "q1",
+      questions: {
+        questions: [
+          {
+            question: "Which tone?",
+            header: "Tone",
+            options: [{ label: "Formal", description: "Business" }],
+            multi_select: false,
+          },
+        ],
+      },
+    };
     const questions = {
       questions: [
         {
@@ -1142,10 +1157,48 @@ describe("running a turn", () => {
       status: "awaiting_answer",
     });
 
-    await useTaskStore.getState().answer("q1", { "Which tone?": "Formal" });
+    await useTaskStore
+      .getState()
+      .answer(staleCard, { "Which tone?": "Formal" });
 
     expect(api.answerQuestion).not.toHaveBeenCalled();
     expect(useTaskStore.getState().pendingQuestions?.callId).toBe("q2");
+  });
+
+  it("drops a raced submit even when the swapped-in card reuses the id", async () => {
+    // Eleventh round: models reuse call ids, so an id-only comparison let
+    // a submit racing a card swap attest the REPLACEMENT's questions to
+    // the engine as "what the user saw". The identity is the render-bound
+    // card object itself; anything else is stale.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    const ask = (text: string) => ({
+      questions: [
+        {
+          question: text,
+          header: "Choice",
+          options: [{ label: "First", description: "one" }],
+          multi_select: false,
+        },
+      ],
+    });
+    // The card the user rendered and answered…
+    const sawCard = { callId: "q1", questions: ask("Which tone?") };
+    // …and the replacement that swapped in under the SAME call id.
+    useTaskStore.setState({
+      pendingQuestions: {
+        callId: "q1",
+        questions: ask("Delete which folder?"),
+      },
+      status: "awaiting_answer",
+    });
+
+    await useTaskStore.getState().answer(sawCard, { "Which tone?": "Formal" });
+
+    expect(api.answerQuestion).not.toHaveBeenCalled();
+    expect(
+      useTaskStore.getState().pendingQuestions?.questions.questions[0].question,
+    ).toBe("Delete which folder?");
   });
 
   it("drops a click aimed at a card that is no longer open", async () => {

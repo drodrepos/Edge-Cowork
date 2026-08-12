@@ -188,10 +188,14 @@ impl Harness {
         std::fs::write(&log, saved).unwrap();
     }
 
-    /// The parked card's request id, drained from the event stream.
+    /// The OPEN card's request id — the NEWEST PermissionRequest in the
+    /// drained buffer. A drain window can span a re-present, and then the
+    /// last request is the one on screen; taking the first named the
+    /// superseded card (eleventh round).
     fn parked_request_id(&mut self) -> String {
         self.drain_events()
             .iter()
+            .rev()
             .find_map(|e| match e {
                 AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
                 _ => None,
@@ -2049,14 +2053,7 @@ async fn a_stale_click_cannot_answer_the_represented_card() {
             .unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let r2 = h
-        .drain_events()
-        .iter()
-        .find_map(|e| match e {
-            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
-            _ => None,
-        })
-        .expect("the re-presented card");
+    let r2 = h.parked_request_id();
     assert_ne!(r1, r2);
 
     // Click 2, still aimed at r1: rejected, nothing runs, the honest card
@@ -2636,7 +2633,11 @@ async fn a_reused_call_id_cannot_carry_answers_to_different_questions() {
         "question set B parks next, under the same call id"
     );
 
-    // A's delayed retry matches on id but NOT on questions: rejected.
+    // A's delayed retry arrives — as in production — at a FRESH runtime
+    // rebuilt from the log (the identity must be log-derivable, or a
+    // rebuilt engine and the frontend disagree about which card is open).
+    // It matches on id but NOT on questions: rejected.
+    h.reload(PermissionMode::AskToMakeChanges);
     h.rt.answer_question(
         Some(AnsweredQuestions {
             call_id: "q1",
@@ -2654,7 +2655,9 @@ async fn a_reused_call_id_cannot_carry_answers_to_different_questions() {
     };
     assert_eq!(answered(&h), 1, "B must not carry A's answers");
 
-    // B answers normally under the shared id.
+    // B answers normally under the shared id — again through a rebuilt
+    // runtime, which must accept the legitimate submit.
+    h.reload(PermissionMode::AskToMakeChanges);
     let answers_b = json!({"Delete which folder?": "First"});
     assert_eq!(
         h.rt.answer_question(
@@ -2679,11 +2682,14 @@ async fn a_reused_call_id_cannot_carry_answers_to_different_questions() {
     h.assert_no_rejections().await;
 }
 
-/// Tenth round: when the promised re-take SUCCEEDS but the decision
-/// append then fails, the restored card must carry the clone it just
-/// took — the id used to live only in a dropped local, so a later Deny
-/// discarded nothing and a copy of a file the user refused to let the
-/// agent touch survived (the sixth-round surveillance-by-accident rule).
+/// Tenth/eleventh round: when the promised re-take SUCCEEDS but the
+/// decision append then fails, the resolution must UNDO the clone it
+/// took — recording it on the in-memory card (the tenth round's fix)
+/// evaporates at the per-command runtime rebuild production always
+/// performs, so a retried Deny in a fresh runtime discarded nothing and
+/// a copy of a file the user refused to let the agent touch survived
+/// (the sixth-round surveillance-by-accident rule). The test crosses
+/// the reload boundary exactly where production does.
 #[tokio::test]
 async fn a_denied_retry_after_a_failed_approve_keeps_no_copy() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
@@ -2723,10 +2729,20 @@ async fn a_denied_retry_after_a_failed_approve_keeps_no_copy() {
         "nothing ran"
     );
 
-    // The disk recovers and the user changes their mind: Deny must leave
-    // no copy of the refused file behind — including the clone the failed
-    // approve's successful re-take just captured.
+    // The failed resolution must have UNDONE its re-take on the spot: an
+    // in-memory record of the clone cannot survive the rebuild below, so
+    // leaving the clone until "the retry discards it" leaks it instead.
+    let leftovers: Vec<_> = walkdir_files(&session_dir.join("backups"));
+    assert!(
+        leftovers.is_empty(),
+        "a failed approve leaves no clone behind: {leftovers:?}"
+    );
+
+    // The disk recovers, and — as in production, where every command
+    // rebuilds the runtime from the log — the user's Deny arrives in a
+    // FRESH runtime whose card is replayed from the request entry.
     h.heal_log(saved);
+    h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(
         h.rt.resolve_approval(Some(&r1), false, None, false)
             .await

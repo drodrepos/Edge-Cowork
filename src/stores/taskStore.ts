@@ -56,10 +56,11 @@ function validQuestions(args: unknown): AskUserArgs | null {
 }
 
 /**
- * A parked question set with the identity the answer must name — the
- * ask_user call id, bound at render time exactly like an approval card's
- * requestId, so a submit racing a card swap answers the questions the
- * user SAW and the engine rejects it as stale.
+ * A parked question set. The WHOLE object is the identity an answer must
+ * name — TaskView binds it at render time and answer() compares by
+ * reference, because models reuse call ids and a swapped-in card can
+ * wear the same id (eleventh round). The engine independently checks the
+ * attested questions against its parked call.
  */
 export interface PendingQuestions {
   callId: string;
@@ -107,10 +108,14 @@ interface TaskStore {
     approved: boolean,
     options?: { message?: string; remember?: boolean },
   ) => Promise<void>;
-  /** `callId` is the question card the user saw — bound at render time,
-      the same rule as `respondToApproval`'s requestId. */
+  /** `saw` is the question card the user saw — the WHOLE card, bound at
+      render time: the callId alone cannot name a card because models
+      reuse call ids, and reading the questions back out of the store at
+      submit time would attest whatever card had swapped in meanwhile
+      (eleventh round). Same rule as `respondToApproval`'s requestId,
+      one level deeper. */
   answer: (
-    callId: string,
+    saw: PendingQuestions,
     answers: Record<string, string> | null,
   ) => Promise<void>;
   /** The reload affordance's handler: re-read the log WITHOUT resetting
@@ -258,8 +263,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // Without the log, fall back to the call's own status word and leave
       // the pending cards alone — the caller (respondToApproval) restores
       // its own card when both the call and this read failed.
-      const parked =
-        status === "awaiting_approval" || status === "awaiting_answer";
+      const parked = isParkedStatus(status as SessionStatus);
       set({
         streaming: "",
         liveActions: [],
@@ -320,6 +324,31 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   };
 
   /**
+   * Guarded transcript refresh WITHOUT resetting the view: read the log,
+   * and only if this session is still the one on screen, apply it as
+   * truth. On failure only the error is surfaced — parked status and any
+   * cards stay exactly as they were, so a repeat failure never makes the
+   * view claim less than it knows (tenth round). One definition for
+   * open()'s tail and reloadCard: the eleventh round found the two
+   * hand copies already differing on error clearing.
+   */
+  const refreshFromLog = async (
+    sessionId: string,
+    token: number,
+  ): Promise<void> => {
+    let entries: SessionEntry[] = [];
+    try {
+      entries = await api.getTranscript(sessionId);
+    } catch (e) {
+      if (token === openToken && isCurrent(sessionId))
+        set({ error: String(e) });
+      return;
+    }
+    if (token !== openToken || !isCurrent(sessionId)) return;
+    set({ items: toItems(entries), ...pendingFromLog(entries), error: null });
+  };
+
+  /**
    * Put a stashed card back after a doubly-failed interaction: the command
    * itself failed (so the engine still holds the card) AND the log could
    * not be re-read (so nothing else could restore it). Stands down when
@@ -373,16 +402,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         status: "idle",
       });
 
-      let entries: SessionEntry[] = [];
-      try {
-        entries = await api.getTranscript(sessionId);
-      } catch (e) {
-        if (token === openToken) set({ error: String(e) });
-        return;
-      }
-      // A newer open() started while this read was in flight: discard.
-      if (token !== openToken) return;
-      set({ items: toItems(entries), ...pendingFromLog(entries) });
+      // Same guarded read reloadCard uses; a newer open() started while
+      // this read was in flight is discarded by the token check inside.
+      await refreshFromLog(sessionId, token);
     },
 
     clear: () => {
@@ -468,22 +490,24 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       });
     },
 
-    answer: async (callId, answers) => {
+    answer: async (saw, answers) => {
       const sessionId = get().sessionId;
       const pending = get().pendingQuestions;
       if (!sessionId || !pending) return;
-      // A submit aimed at questions that are no longer the open ones must
-      // not reach the engine as an answer to the replacement.
-      if (pending.callId !== callId) return;
+      // A submit aimed at a card that is no longer the open one must not
+      // reach the engine as an answer to the replacement. The comparison
+      // is the render-bound OBJECT, not just the id: models reuse call
+      // ids, so an id-only check let a raced submit attest the swapped-in
+      // card's questions as "what the user saw" (eleventh round).
+      if (pending !== saw) return;
       const token = openToken;
       set({ pendingQuestions: null });
       const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
-        // The submit names what the user SAW — the id and the question
-        // set — because models reuse call ids (tenth round).
+        // The submit names what the user SAW — the render-bound card.
         api.answerQuestion(
           sessionId,
-          callId,
-          pending.questions,
+          saw.callId,
+          saw.questions,
           answers,
           onEvent,
         ),
@@ -501,21 +525,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     reloadCard: async () => {
       const sessionId = get().sessionId;
       if (!sessionId) return;
-      const token = openToken;
-      let entries: SessionEntry[] = [];
-      try {
-        entries = await api.getTranscript(sessionId);
-      } catch (e) {
-        // The log is still unreadable: keep the parked status and the
-        // affordance exactly as they are — going through open() here
-        // reset status to idle and made a parked session render as an
-        // idle empty view (tenth round).
-        if (token === openToken && isCurrent(sessionId))
-          set({ error: String(e) });
-        return;
-      }
-      if (token !== openToken || !isCurrent(sessionId)) return;
-      set({ items: toItems(entries), ...pendingFromLog(entries), error: null });
+      await refreshFromLog(sessionId, openToken);
     },
 
     stop: async () => {
@@ -638,6 +648,15 @@ function pendingFromLog(entries: SessionEntry[]): {
 }
 
 /**
+ * The engine is parked waiting on the user. One definition (eleventh
+ * round: the pair was hand-written in three places, so a future parked
+ * status added to one would miss the others).
+ */
+export function isParkedStatus(status: SessionStatus): boolean {
+  return status === "awaiting_approval" || status === "awaiting_answer";
+}
+
+/**
  * True when the run is parked waiting on the user but no card is on
  * screen — the engine's card exists in the log; this view just failed to
  * load it (a lost live event plus a failed transcript read). TaskView
@@ -650,11 +669,7 @@ export function needsCardReload(
   pendingApproval: PendingApproval | null,
   pendingQuestions: PendingQuestions | null,
 ): boolean {
-  return (
-    (status === "awaiting_approval" || status === "awaiting_answer") &&
-    !pendingApproval &&
-    !pendingQuestions
-  );
+  return isParkedStatus(status) && !pendingApproval && !pendingQuestions;
 }
 
 /**

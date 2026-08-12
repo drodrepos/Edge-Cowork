@@ -360,8 +360,11 @@ impl SessionStore {
     /// Write a meta wholesale, bumping `updated_at`. For metas this call
     /// site newly created (`create`, `branch`); mutating an *existing*
     /// session's meta must go through [`SessionStore::update_meta`], which
-    /// holds the lock across the read.
-    pub fn save_meta(&self, meta: &SessionMeta) -> Result<(), StorageError> {
+    /// holds the lock across the read AND preserves the on-disk stamp.
+    /// Private on purpose (eleventh round): a public load_meta→save_meta
+    /// pair outside this module would re-launder a newer build's stamp
+    /// through the clamped view, with only a doc comment standing guard.
+    fn save_meta(&self, meta: &SessionMeta) -> Result<(), StorageError> {
         let mut m = meta.clone();
         m.updated_at = now_ms();
         crate::storage::write_json_atomic(&self.meta_path(&meta.id), &m)
@@ -380,10 +383,19 @@ impl SessionStore {
         // A poisoned lock means another thread panicked mid-update; the
         // disk state is still coherent (writes are atomic), so recover.
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        // Load RAW: saving the clamped view back would launder a newer
-        // build's stamp into 0 on any unrelated touch (tenth round).
+        // Load RAW — saving the clamped view back would launder a newer
+        // build's stamp into 0 on any unrelated touch (tenth round) — but
+        // hand the CLOSURE the clamped view: it is a caller-side consumer
+        // like any other reader, and must never branch on a stamp value
+        // the rest of the program has agreed cannot be trusted (eleventh
+        // round). The raw stamp is restored before the save: it is not
+        // update_meta's to change — a future migration restamps
+        // deliberately through its own path.
         let mut meta = self.load_meta_raw(id)?;
+        let raw_stamp = meta.format_version;
+        Self::clamp_stamp(&mut meta);
         if f(&mut meta) {
+            meta.format_version = raw_stamp;
             self.save_meta(&meta)?;
             // Re-read so the caller sees the updated_at the save stamped.
             meta = self.load_meta_raw(id)?;
@@ -584,6 +596,14 @@ impl SessionStore {
         // the copied entries are the parent's format, and copying the
         // clamped view would launder a newer stamp (tenth round).
         let parent_meta = self.load_meta_raw(parent_id)?;
+        // The parsed entries drive the cut logic only; what gets COPIED
+        // is the raw line bytes. Re-serializing through this build's
+        // schema silently rewrote newer-format entries (dropping their
+        // unknown fields) while the inherited stamp kept vouching for
+        // the newer format (eleventh round). lines() here and in
+        // entries() walk the same file, so the indices agree.
+        let raw = fs::read_to_string(self.log_path(parent_id))?;
+        let raw_lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
         let entries = self.entries(parent_id)?;
 
         let cut = entries
@@ -591,13 +611,13 @@ impl SessionStore {
             .position(|e| e.id() == Some(entry_id))
             .ok_or_else(|| StorageError::EntryNotFound(entry_id.to_string()))?;
 
-        let mut copied: Vec<&SessionEntry> = entries[..=cut].iter().collect();
+        let mut copied: Vec<usize> = (0..=cut).collect();
 
         // Carry trailing bookkeeping tied to the branch-point entry's calls.
         if let SessionEntry::Assistant { tool_calls, .. } = &entries[cut] {
             let call_ids: Vec<&str> = tool_calls.iter().map(|c| c.id.as_str()).collect();
             if !call_ids.is_empty() {
-                for e in &entries[cut + 1..] {
+                for (offset, e) in entries[cut + 1..].iter().enumerate() {
                     let belongs = match e {
                         SessionEntry::Tool { call_id, .. } => call_ids.contains(&call_id.as_str()),
                         SessionEntry::ApprovalRequest { call_id, .. } => {
@@ -607,7 +627,7 @@ impl SessionStore {
                         _ => false,
                     };
                     if belongs {
-                        copied.push(e);
+                        copied.push(cut + 1 + offset);
                     } else {
                         break;
                     }
@@ -643,8 +663,8 @@ impl SessionStore {
         self.save_meta(&meta)?;
 
         let mut buf = Vec::new();
-        for e in copied {
-            buf.extend(serde_json::to_vec(e)?);
+        for i in copied {
+            buf.extend(raw_lines[i].as_bytes());
             buf.push(b'\n');
         }
         fs::write(self.log_path(&meta.id), buf)?;
@@ -666,6 +686,26 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let s = SessionStore::new(DataRoot::at(tmp.path().into()));
         (tmp, s)
+    }
+
+    /// Stamp a session's on-disk meta.json directly, bypassing every
+    /// store API — "a newer dev build wrote this". One definition: a
+    /// drifted hand copy that wrote to the wrong path would leave its
+    /// test silently non-discriminating (eleventh round).
+    fn stamp_on_disk(store: &SessionStore, id: &str, v: u32) {
+        let path = store.data_root().session_dir(id).join("meta.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["format_version"] = json!(v);
+        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    }
+
+    /// The raw on-disk stamp, read past every clamped view.
+    fn disk_stamp(store: &SessionStore, id: &str) -> serde_json::Value {
+        let path = store.data_root().session_dir(id).join("meta.json");
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        raw["format_version"].clone()
     }
 
     /// The release compatibility contract (2026-08-11): every new session
@@ -720,16 +760,52 @@ mod tests {
         // Hand the on-disk meta a stamp from a newer dev build; every
         // read goes through load_meta, so the clamp is what all callers
         // see.
-        let path = store.data_root().session_dir(&meta.id).join("meta.json");
-        let mut raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        raw["format_version"] = json!(SESSION_FORMAT_VERSION + 1);
-        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        stamp_on_disk(&store, &meta.id, SESSION_FORMAT_VERSION + 1);
 
         assert_eq!(
             store.load_meta(&meta.id).unwrap().format_version,
             0,
             "a stamp newer than this build's format is another dev build's"
+        );
+    }
+
+    /// Eleventh round: the child's stamp vouches for the child's BYTES,
+    /// so branch must copy the parent's log lines verbatim — the old
+    /// deserialize/re-serialize pass silently rewrote newer-format
+    /// entries into this build's shape (dropping unknown fields) while
+    /// the inherited raw stamp kept claiming the newer format.
+    #[test]
+    fn a_branch_keeps_newer_entry_bytes_verbatim() {
+        let (_tmp, store) = store();
+        let parent = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        // A newer build wrote this entry: it carries a field this build's
+        // schema does not know.
+        let log = store
+            .data_root()
+            .session_dir(&parent.id)
+            .join("session.jsonl");
+        std::fs::write(
+            &log,
+            concat!(
+                r#"{"t":"user","id":"u1","ts":1,"content":"hello","queued":false,"novel_field":"kept"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let child = store.branch(&parent.id, "u1", "b").unwrap();
+        let child_log = std::fs::read_to_string(
+            store
+                .data_root()
+                .session_dir(&child.id)
+                .join("session.jsonl"),
+        )
+        .unwrap();
+        assert!(
+            child_log.contains("novel_field"),
+            "the copied bytes are the parent's, unknown fields included: {child_log}"
         );
     }
 
@@ -743,25 +819,25 @@ mod tests {
         let meta = store
             .create("t", "p", PermissionMode::AskEveryTime, "m", None)
             .unwrap();
-        let path = store.data_root().session_dir(&meta.id).join("meta.json");
-        let mut raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        raw["format_version"] = json!(SESSION_FORMAT_VERSION + 1);
-        std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        stamp_on_disk(&store, &meta.id, SESSION_FORMAT_VERSION + 1);
 
-        // An unrelated meta touch (a rename) must not rewrite the stamp.
+        // An unrelated meta touch (a rename) must not rewrite the stamp —
+        // and the closure is a caller-side consumer, so it sees the same
+        // clamped view every other reader is promised (eleventh round).
         let seen = store
             .update_meta(&meta.id, |m| {
+                assert_eq!(
+                    m.format_version, 0,
+                    "the closure sees the read-side view, never the raw stamp"
+                );
                 m.title = "renamed".into();
                 true
             })
             .unwrap();
         assert_eq!(seen.format_version, 0, "callers still see the clamped view");
 
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(
-            raw["format_version"],
+            disk_stamp(&store, &meta.id),
             json!(SESSION_FORMAT_VERSION + 1),
             "the disk keeps the newer build's stamp"
         );
@@ -792,19 +868,12 @@ mod tests {
             )
             .unwrap();
         // The parent was written by a newer dev build.
-        let parent_path = store.data_root().session_dir(&parent.id).join("meta.json");
-        let mut raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&parent_path).unwrap()).unwrap();
-        raw["format_version"] = json!(SESSION_FORMAT_VERSION + 1);
-        std::fs::write(&parent_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        stamp_on_disk(&store, &parent.id, SESSION_FORMAT_VERSION + 1);
 
         let child = store.branch(&parent.id, "u1", "b").unwrap();
         assert_eq!(child.format_version, 0, "readers see the clamped view");
-        let child_path = store.data_root().session_dir(&child.id).join("meta.json");
-        let raw: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&child_path).unwrap()).unwrap();
         assert_eq!(
-            raw["format_version"],
+            disk_stamp(&store, &child.id),
             json!(SESSION_FORMAT_VERSION + 1),
             "the copied entries are the parent's format, so the disk stamp is too"
         );
