@@ -36,7 +36,8 @@ import { useTaskStore } from "./taskStore";
 
 const meta = (id: string, title: string): SessionMeta => ({
   id,
-  format_version: 1,
+  // Pre-release builds stamp 0 (pre-versioned); 1 arrives with v1.0.
+  format_version: 0,
   title,
   profile_id: "p1",
   project_id: null,

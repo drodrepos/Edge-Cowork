@@ -205,6 +205,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
    * Shared tail for every command that drives a run: re-read the log (it is
    * the truth), and settle the live buffers — but only if this session is
    * still the one being displayed.
+   *
+   * Returns false ONLY when this session is still current and the log
+   * could not be read — the one case where an optimistically-cleared card
+   * may need restoring. The stale-token exits also return true: not "the
+   * log was read" but "the result no longer matters to this session", so
+   * a caller must still re-check its own token before acting on false.
    */
   const settle = async (
     sessionId: string,
@@ -264,24 +270,30 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   };
 
   /**
-   * Run one driving command with consistent guards around it. Returns
-   * whether the post-run settle could read the log — when it could not,
-   * nothing was able to restore an optimistically-cleared card.
+   * Run one driving command with consistent guards around it. `ok` is
+   * whether the command itself completed (a rejected call consumed
+   * nothing, so its card may need restoring); `sawLog` is whether the
+   * post-run settle could read the log — when it could not, nothing was
+   * able to restore an optimistically-cleared card. Only the combination
+   * (!ok && !sawLog) leaves a card genuinely stranded: a successful call
+   * consumed its card, whatever the log read did afterwards.
    */
   const drive = async (
     sessionId: string,
     token: number,
     call: (onEvent: (e: AgentEvent) => void) => Promise<string>,
-  ): Promise<boolean> => {
+  ): Promise<{ ok: boolean; sawLog: boolean }> => {
     let status = "idle";
+    let ok = true;
     try {
       set({ status: "running" });
       status = await call((e) => handleEvent(sessionId, e));
     } catch (e) {
+      ok = false;
       if (token === openToken && isCurrent(sessionId))
         set({ error: String(e) });
     }
-    return settle(sessionId, token, status);
+    return { ok, sawLog: await settle(sessionId, token, status) };
   };
 
   return {
@@ -384,7 +396,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (pending.requestId !== requestId) return;
       const token = openToken;
       set({ pendingApproval: null });
-      const sawLog = await drive(sessionId, token, (onEvent) =>
+      const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
         api.resolveApproval(
           sessionId,
           requestId,
@@ -392,16 +404,21 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           onEvent,
         ),
       );
-      // The card was cleared optimistically. When the log could not be
-      // read afterwards, nothing was able to restore it — put the stashed
-      // card back rather than stranding a parked session cardless (the
-      // engine may still hold it; worst case an extra click gets the
-      // accurate "already answered" error).
+      // The card was cleared optimistically. Only when the respond ITSELF
+      // failed and the log could not be read afterwards is it stranded —
+      // put the stashed card back rather than leaving a parked session
+      // cardless (the engine still holds it; worst case an extra click
+      // gets the accurate "already answered" error). A respond that
+      // succeeded consumed the card: restoring it then would draw a ghost
+      // over whatever the run parked on next (eighth round), so the guard
+      // also stands down if any live card arrived meanwhile.
       if (
+        !ok &&
         !sawLog &&
         token === openToken &&
         isCurrent(sessionId) &&
-        !get().pendingApproval
+        !get().pendingApproval &&
+        !get().pendingQuestions
       ) {
         set({ pendingApproval: pending, status: "awaiting_approval" });
       }
@@ -409,12 +426,28 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 
     answer: async (answers) => {
       const sessionId = get().sessionId;
-      if (!sessionId || !get().pendingQuestions) return;
+      const pending = get().pendingQuestions;
+      if (!sessionId || !pending) return;
       const token = openToken;
       set({ pendingQuestions: null });
-      await drive(sessionId, token, (onEvent) =>
+      const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
         api.answerQuestion(sessionId, answers, onEvent),
       );
+      // The same double-failure protection the approval card gets: a
+      // rejected answer whose follow-up log read also failed must not
+      // leave the session idle and cardless while the engine still holds
+      // the unanswered question (eighth round). And the same stand-down:
+      // any live card that arrived meanwhile outranks the stash.
+      if (
+        !ok &&
+        !sawLog &&
+        token === openToken &&
+        isCurrent(sessionId) &&
+        !get().pendingQuestions &&
+        !get().pendingApproval
+      ) {
+        set({ pendingQuestions: pending, status: "awaiting_answer" });
+      }
     },
 
     stop: async () => {
@@ -545,6 +578,8 @@ const ERROR_LABELS: Record<string, string> = {
   outside_working_folders: "outside allowed folders",
   invalid_arguments: "the request was malformed",
   io_error: "couldn't read or write the file",
+  backup_bookkeeping_failed:
+    "nothing was changed — the backup record couldn't be written",
   failed: "failed",
 };
 

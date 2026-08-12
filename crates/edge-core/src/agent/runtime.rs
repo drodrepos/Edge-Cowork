@@ -894,11 +894,19 @@ impl SessionRuntime {
                 "This card was replaced. Answer the one now on screen.".into(),
             ));
         }
+        // A parked question (or nothing at all) is not this method's to
+        // consume — take() only once an approval is confirmed pending, so
+        // the error path below cannot destroy a question the user is
+        // still answering (eighth round).
+        let held = match &self.pending {
+            Some(Pending::Approval { .. }) => self.pending.take(),
+            _ => None,
+        };
         let Some(Pending::Approval {
             request_id,
             prior_decision,
             card,
-        }) = self.pending.take()
+        }) = held
         else {
             // Reached when a card is answered that the engine no longer
             // considers open — the user needs a next step, not an internal
@@ -907,16 +915,10 @@ impl SessionRuntime {
                 "This request was already answered. Send a message to carry on.".into(),
             ));
         };
-        let ApprovalCard {
-            call,
-            remaining,
-            paused_after,
-            backup_id,
-            backup_fresh,
-            backup_error,
-            backup_rearm,
-            escalation,
-        } = card;
+        // The one lookup this resolution needs: the degradation checks,
+        // the forfeit bookkeeping, and the execution all speak about the
+        // same call.
+        let tool = self.registry.get(&card.call.name);
 
         // The card the user answered must still be true when the approval
         // lands (the user's 2026-08-10 rule): an approval executes only with
@@ -926,9 +928,12 @@ impl SessionRuntime {
         // replacement, and a remember choice made on it is dropped with it
         // (the user's 2026-08-11 decision: the replacement never offers the
         // checkbox, so the intent can be re-expressed on a later card).
-        if approved && let Some(t) = self.registry.get(&call.name) {
-            if backup_error.is_none()
-                && backup_id
+        // The re-present sites mutate only the backup fields and park the
+        // card otherwise whole — every other field rides along unnamed.
+        if approved && let Some(t) = &tool {
+            if card.backup_error.is_none()
+                && card
+                    .backup_id
                     .as_ref()
                     .is_some_and(|id| !self.ctx.backup.contains(id))
             {
@@ -951,42 +956,34 @@ impl SessionRuntime {
                         ),
                     )
                 } else {
-                    self.compute_backups(t.as_ref(), &call.arguments, false, true)
+                    self.compute_backups(t.as_ref(), &card.call.arguments, false, true)
                 };
                 if let Some(error) = err {
-                    let rearm = !t.clones_grant_tree();
-                    return self.park_approval(ApprovalCard {
-                        call,
-                        remaining,
-                        paused_after,
-                        backup_id: id,
-                        backup_fresh: fresh,
-                        backup_error: Some(error),
-                        backup_rearm: rearm,
-                        escalation,
-                    });
+                    let mut card = card;
+                    card.backup_id = id;
+                    card.backup_fresh = fresh;
+                    card.backup_error = Some(error);
+                    card.backup_rearm = !t.clones_grant_tree();
+                    return self.park_approval(card);
                 }
                 // The recompute healed cleanly: the card's promise holds,
                 // and the approve path below never reads the ids again.
-            } else if backup_error.is_some() && backup_rearm && !t.clones_grant_tree() {
+            } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree()
+            {
                 // The override card promised a re-take of the file's
                 // current content; take it before anything runs. A failure
                 // must not fall through to the write — the card the user
                 // finally approves has to mean what it says, so this comes
                 // back as the "nothing restorable" card instead.
                 let (id, fresh, err) =
-                    self.compute_backups(t.as_ref(), &call.arguments, true, true);
+                    self.compute_backups(t.as_ref(), &card.call.arguments, true, true);
                 if let Some(error) = err {
-                    return self.park_approval(ApprovalCard {
-                        call,
-                        remaining,
-                        paused_after,
-                        backup_id: id,
-                        backup_fresh: fresh,
-                        backup_error: Some(error),
-                        backup_rearm: false,
-                        escalation,
-                    });
+                    let mut card = card;
+                    card.backup_id = id;
+                    card.backup_fresh = fresh;
+                    card.backup_error = Some(error);
+                    card.backup_rearm = false;
+                    return self.park_approval(card);
                 }
             }
             // Remaining override shapes — the bare single-file card and a
@@ -995,6 +992,16 @@ impl SessionRuntime {
             // forfeit bookkeeping happens below, after its decision is on
             // disk.
         }
+        let ApprovalCard {
+            call,
+            remaining,
+            paused_after,
+            backup_id,
+            backup_fresh,
+            backup_error,
+            backup_rearm,
+            escalation,
+        } = card;
 
         // Crash-window replays skip re-writing a decision that's already on
         // disk with the same outcome.
@@ -1019,6 +1026,15 @@ impl SessionRuntime {
             )?;
         }
 
+        // Approving the pause card means "keep approving automatically for
+        // the rest of this turn" — that is what the card asks, and the
+        // promise holds even when this call itself then dies on failed
+        // forfeit bookkeeping below (eighth round: the early return there
+        // skipped this and every later call carded individually).
+        if approved && paused_after.is_some() {
+            self.gate.resume_bulk();
+        }
+
         // The bare card's approval lands on the file's record BEFORE the
         // write runs — without it, the NEXT mutation would silently clone
         // agent-written content as a fresh "original" (sixth round).
@@ -1034,7 +1050,7 @@ impl SessionRuntime {
         if approved
             && backup_error.is_some()
             && !backup_rearm
-            && let Some(t) = self.registry.get(&call.name)
+            && let Some(t) = &tool
             && !t.clones_grant_tree()
         {
             for raw in t.mutation_targets(&call.arguments) {
@@ -1056,7 +1072,7 @@ impl SessionRuntime {
                         status: ToolResultStatus::Error,
                         summary: call.name.clone(),
                     });
-                    return match self.dispatch_calls(remaining.clone()).await? {
+                    return match self.dispatch_calls(remaining).await? {
                         DispatchOutcome::Parked(status) => Ok(status),
                         DispatchOutcome::AllDone => self.run_until_blocked().await,
                     };
@@ -1064,13 +1080,7 @@ impl SessionRuntime {
             }
         }
 
-        let tool = self.registry.get(&call.name);
         if approved {
-            // Approving the pause card means "keep approving automatically
-            // for the rest of this turn" — that is what the card asks.
-            if paused_after.is_some() {
-                self.gate.resume_bulk();
-            }
             if remember && let Some(t) = &tool {
                 // Scope the rule to the folder the user actually saw on the
                 // card; an unscoped rule would silently cover every granted
@@ -1117,7 +1127,7 @@ impl SessionRuntime {
             });
         }
 
-        match self.dispatch_calls(remaining.clone()).await? {
+        match self.dispatch_calls(remaining).await? {
             DispatchOutcome::Parked(status) => Ok(status),
             DispatchOutcome::AllDone => self.run_until_blocked().await,
         }

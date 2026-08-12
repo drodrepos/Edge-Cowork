@@ -2240,6 +2240,77 @@ async fn a_click_after_resolution_hears_already_answered() {
     h.assert_no_rejections().await;
 }
 
+/// Eighth round: a duplicated or delayed approval click that lands while
+/// an ask_user question is parked must hear "already answered" WITHOUT
+/// consuming the question — the error path's take() destroyed the parked
+/// Question and left the card on screen unanswerable.
+#[tokio::test]
+async fn a_stale_click_never_consumes_a_parked_question() {
+    let questions = json!({
+        "questions": [{
+            "question": "Which tone?",
+            "header": "Tone",
+            "options": [
+                {"label": "Formal", "description": "Business"},
+                {"label": "Casual", "description": "Friendly"}
+            ]
+        }]
+    });
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("a.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.md"), "old").unwrap();
+
+    h.rt.send_message("edit, then ask").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h
+        .drain_events()
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("the card");
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r1), true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+
+    // The duplicated click lands while the question is on screen.
+    let err = h
+        .rt
+        .resolve_approval(Some(&r1), true, None, false)
+        .await
+        .expect_err("no approval is pending");
+    assert!(
+        err.to_string().contains("already answered"),
+        "the stale click hears the accurate guidance: {err}"
+    );
+
+    // The question survives the stale click and is still answerable.
+    let answers = json!({"Which tone?": "Formal"});
+    assert_eq!(
+        h.rt.answer_question(Some(answers)).await.unwrap(),
+        SessionStatus::Idle,
+        "the stale click must not have consumed the parked question"
+    );
+    h.assert_no_rejections().await;
+}
+
 /// Seventh round: the bare card's forfeit record is the whole point of
 /// the bare path — a record that cannot be written must block the
 /// execution with an honest error, never be swallowed (the same IO
@@ -2291,6 +2362,168 @@ async fn an_unrecordable_forfeit_blocks_the_bare_write() {
             if result.to_string().contains("Nothing was changed")
     ));
     assert!(errored, "the model hears an honest bookkeeping error");
+    h.assert_no_rejections().await;
+}
+
+/// Eighth round: approving the pause card means "keep approving
+/// automatically for the rest of this run" — that promise must hold even
+/// when the approved call itself then dies on failed forfeit bookkeeping.
+/// The blocking early return skipped resume_bulk, so every later call in
+/// the turn carded individually, contradicting what the card displayed.
+#[tokio::test]
+async fn a_blocked_forfeit_still_honors_the_pause_cards_promise() {
+    fn append(h: &Harness, e: &SessionEntry) {
+        h.store.append(&h.session_id, e).unwrap();
+    }
+
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "c22",
+                "write_file",
+                &json!({"path": g.join("f22.md").to_string_lossy(), "content": "y"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+
+    // A remembered rule covered twenty writes, and the twenty-second call
+    // parked on the pause card — which ALSO carries a backup error (the
+    // bare shape), so approving it goes through forfeit bookkeeping.
+    let calls: Vec<ToolCall> = (0..22)
+        .map(|i| ToolCall {
+            id: format!("c{i}"),
+            name: "write_file".into(),
+            arguments: json!({"path": h.grant_path(&format!("f{i}.md")), "content": "x"}),
+        })
+        .collect();
+    append(
+        &h,
+        &SessionEntry::User {
+            id: "u1".into(),
+            ts: 1,
+            content: "write everything".into(),
+            queued: false,
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::Assistant {
+            id: "a1".into(),
+            ts: 2,
+            content: None,
+            tool_calls: calls,
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::ApprovalRequest {
+            id: "r0".into(),
+            ts: 3,
+            call_id: "c0".into(),
+            tool: "write_file".into(),
+            summary: "Write f0.md".into(),
+            risk: RiskTier::Write,
+            paused_after: None,
+            backup_id: None,
+            backup_fresh: false,
+            backup_error: None,
+            backup_rearm: false,
+            escalation: None,
+        },
+    );
+    append(
+        &h,
+        &SessionEntry::ApprovalDecision {
+            request_id: "r0".into(),
+            ts: 4,
+            decision: ApprovalOutcome::Approved,
+            message: None,
+            remember: true,
+        },
+    );
+    for i in 0..21 {
+        append(
+            &h,
+            &SessionEntry::Tool {
+                call_id: format!("c{i}"),
+                ts: 5,
+                name: "write_file".into(),
+                status: ToolResultStatus::Ok,
+                result: json!({}),
+            },
+        );
+    }
+    append(
+        &h,
+        &SessionEntry::ApprovalRequest {
+            id: "rp".into(),
+            ts: 6,
+            call_id: "c21".into(),
+            tool: "write_file".into(),
+            summary: "Write f21.md".into(),
+            risk: RiskTier::Write,
+            paused_after: Some(20),
+            backup_id: None,
+            backup_fresh: false,
+            backup_error: Some("the disk failed".into()),
+            backup_rearm: false,
+            escalation: None,
+        },
+    );
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert!(!h.rt.gate().is_bulk_resumed());
+
+    // The forfeit record write will fail: a directory sits at the index.
+    std::fs::write(h.grant.path().join("f21.md"), "original").unwrap();
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+    std::fs::create_dir_all(session_dir.join("backup-index.json")).unwrap();
+
+    // Approving the pause card: the call errors on bookkeeping. The run
+    // parks again — the broken index (needed above to fail the forfeit)
+    // also fails c22's own backup, so the honest-card rule re-presents —
+    // but "keep approving" must still be in force, and c22's card must be
+    // that backup card, never a SECOND pause card re-asking what the user
+    // just answered.
+    assert_eq!(
+        h.rt.resolve_approval(Some("rp"), true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert!(
+        h.rt.gate().is_bulk_resumed(),
+        "the pause card's promise covers the rest of the run"
+    );
+    let c22_card = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                call_id,
+                paused_after,
+                backup_error,
+                ..
+            } if call_id == "c22" => Some((*paused_after, backup_error.clone())),
+            _ => None,
+        })
+        .expect("c22 parked on a card");
+    assert_eq!(
+        c22_card.0, None,
+        "the budget question was answered; only the backup may card c22"
+    );
+    assert!(c22_card.1.is_some(), "c22's card is the honest backup card");
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("f21.md")).unwrap(),
+        "original",
+        "the blocked call still did not run"
+    );
     h.assert_no_rejections().await;
 }
 

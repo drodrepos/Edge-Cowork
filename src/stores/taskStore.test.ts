@@ -228,6 +228,23 @@ describe("toItems", () => {
     expect(actions[1].note).toBe("failed");
   });
 
+  it("tells the user a bookkeeping-blocked write changed nothing", () => {
+    // Eighth round: the engine blocks a bare write whose forfeit record
+    // cannot land, with error type backup_bookkeeping_failed — a bare
+    // "failed" hides that nothing was changed and the data disk is sick.
+    const items = toItems([
+      assistantWithCall("a1", "c1"),
+      toolResult("c1", "write_file", "error", {
+        error: { type: "backup_bookkeeping_failed" },
+      }),
+    ]);
+
+    const actions = items[0].actions ?? [];
+    expect(actions[0].note).toBe(
+      "nothing was changed — the backup record couldn't be written",
+    );
+  });
+
   it("omits an interrupted turn that produced nothing", () => {
     const items = toItems([
       { t: "user", id: "u1", ts: 1, content: "go", queued: false },
@@ -919,6 +936,86 @@ describe("running a turn", () => {
 
     expect(useTaskStore.getState().pendingApproval?.requestId).toBe("r1");
     expect(useTaskStore.getState().status).toBe("awaiting_approval");
+  });
+
+  it("does not resurrect an answered card when only the log read fails", async () => {
+    // Eighth round: the respond SUCCEEDED and the run parked on a
+    // question; a transient transcript failure afterwards must not
+    // restore the consumed approval card as a ghost over the live
+    // question, nor force the status back to awaiting_approval.
+    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    await useTaskStore.getState().open("A");
+    useTaskStore.setState({
+      pendingApproval: {
+        requestId: "r1",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write report.md",
+        args: null,
+        destructive: false,
+        canRemember: true,
+      },
+      status: "awaiting_approval",
+    });
+    const questions = {
+      questions: [
+        {
+          question: "Which tone?",
+          header: "Tone",
+          options: [{ label: "Formal", description: "Business" }],
+          multi_select: false,
+        },
+      ],
+    };
+    (api.resolveApproval as Mock).mockImplementation(
+      async (
+        _s: string,
+        _r: string,
+        _d: unknown,
+        onEvent: (e: AgentEvent) => void,
+      ) => {
+        onEvent({ type: "askUser", callId: "c1", questions });
+        return "awaiting_answer";
+      },
+    );
+    (api.getTranscript as Mock).mockRejectedValue("log unreadable");
+
+    await useTaskStore.getState().respondToApproval("r1", true, {});
+
+    expect(useTaskStore.getState().pendingApproval).toBeNull();
+    expect(useTaskStore.getState().pendingQuestions).toEqual(questions);
+    expect(useTaskStore.getState().status).toBe("awaiting_answer");
+  });
+
+  it("restores the questions when the answer and the log both fail", async () => {
+    // Eighth round: the double-failure protection the approval card got
+    // must cover the question card too — an IPC hiccup plus a failed log
+    // read otherwise leaves the session idle and cardless while the
+    // engine still holds the unanswered question.
+    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    await useTaskStore.getState().open("A");
+    const questions = {
+      questions: [
+        {
+          question: "Which tone?",
+          header: "Tone",
+          options: [{ label: "Formal", description: "Business" }],
+          multi_select: false,
+        },
+      ],
+    };
+    useTaskStore.setState({
+      pendingQuestions: questions,
+      status: "awaiting_answer",
+    });
+    (api.answerQuestion as Mock).mockRejectedValue("ipc failed");
+    (api.getTranscript as Mock).mockRejectedValue("log unreadable");
+
+    await useTaskStore.getState().answer({ "Which tone?": "Formal" });
+
+    expect(useTaskStore.getState().pendingQuestions).toEqual(questions);
+    expect(useTaskStore.getState().status).toBe("awaiting_answer");
   });
 
   it("drops a click aimed at a card that is no longer open", async () => {

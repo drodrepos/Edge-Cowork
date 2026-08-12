@@ -26,12 +26,22 @@ fn default_auto_titled() -> bool {
 
 /// The session format this build writes, stamped into every new session's
 /// meta. The release compatibility contract (2026-08-11): logs from
-/// unreleased dev builds carry no guarantee (they read as version 0 —
-/// pre-versioned — and every absent field takes its plain default, never
-/// an inferred meaning); from v1.0 on, any change to a field's meaning
-/// bumps this number and keys its migration on it, with a captured
-/// fixture test per released format.
-pub const SESSION_FORMAT_VERSION: u32 = 1;
+/// unreleased dev builds carry no guarantee — they are stamped (or, from
+/// builds older still, read as) version 0, pre-versioned, and every
+/// absent field takes its plain default, never an inferred meaning.
+/// Flipping this constant to 1 is the v1.0 release act: nothing before
+/// that flip may claim a released format. From then on, any change to a
+/// field's meaning bumps this number and keys its migration on it, with
+/// a captured fixture test per released format.
+///
+/// The stamp describes the WHOLE log — a session log is wholly in its
+/// stamped format. A build whose format is newer than a session's stamp
+/// must migrate the entire log and restamp it on first open, before
+/// appending anything; appending newer-format entries into an
+/// older-stamped log would make the stamp attribute entries it cannot
+/// vouch for. (No such machinery exists yet — building it is a
+/// precondition of ever bumping this number past 1.)
+pub const SESSION_FORMAT_VERSION: u32 = 0;
 
 /// Derive a sidebar title from a message: its first non-empty line, cut at
 /// a word boundary when it runs long. Interim until agent-authored titles;
@@ -624,6 +634,12 @@ mod tests {
             .create("t", "p", PermissionMode::AskEveryTime, "m", None)
             .unwrap();
         assert_eq!(meta.format_version, SESSION_FORMAT_VERSION);
+        assert_eq!(
+            SESSION_FORMAT_VERSION, 0,
+            "pre-release builds stamp 0 — flipping this to 1 is the v1.0 \
+             release act, and the flip must update this assertion (and bring \
+             the whole-log migration contract) deliberately"
+        );
 
         let old: SessionMeta = serde_json::from_value(json!({
             "id": "S1",

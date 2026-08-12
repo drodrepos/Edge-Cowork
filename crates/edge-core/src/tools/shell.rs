@@ -377,43 +377,34 @@ impl Tool for RunCommand {
                 )
             });
 
-        match (timed_out, waited) {
-            (false, Ok(status)) => {
-                let mut result = json!({
-                    "exit_code": status.code(),
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "truncated": truncated,
-                    "timed_out": false,
-                    "cwd": cwd.to_string_lossy(),
-                });
-                if !status.success()
-                    && let Some(h) = &hint
-                {
-                    result["note"] = json!(h);
-                }
-                Ok(result)
+        let status = match waited {
+            Ok(status) => status,
+            Err(e) => {
+                return Err(ToolError::Failed(format!(
+                    "could not wait for the command: {e}"
+                )));
             }
-            (_, Err(e)) => Err(ToolError::Failed(format!(
-                "could not wait for the command: {e}"
-            ))),
-            // Timed out — still return whatever the command managed to print.
-            (true, Ok(_)) => {
-                let mut result = json!({
-                    "exit_code": null,
-                    "stdout": stdout,
-                    "stderr": stderr,
-                    "truncated": truncated,
-                    "timed_out": true,
-                    "error": format!("killed after the {timeout_secs}s timeout"),
-                    "cwd": cwd.to_string_lossy(),
-                });
-                if let Some(h) = &hint {
-                    result["note"] = json!(h);
-                }
-                Ok(result)
-            }
+        };
+        // One result for both completed shapes; a timeout still returns
+        // whatever the command managed to print, with its exit fields
+        // overridden below.
+        let mut result = json!({
+            "exit_code": (!timed_out).then(|| status.code()).flatten(),
+            "stdout": stdout,
+            "stderr": stderr,
+            "truncated": truncated,
+            "timed_out": timed_out,
+            "cwd": cwd.to_string_lossy(),
+        });
+        if timed_out {
+            result["error"] = json!(format!("killed after the {timeout_secs}s timeout"));
         }
+        if (timed_out || !status.success())
+            && let Some(h) = hint
+        {
+            result["note"] = json!(h);
+        }
+        Ok(result)
     }
 }
 
