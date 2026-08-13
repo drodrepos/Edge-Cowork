@@ -986,7 +986,7 @@ impl SessionRuntime {
             // [`SessionRuntime::call_left_no_file`].
             return Ok(TargetCheck::default());
         };
-        let Some(resolved) = self.resolve_off_thread(raw.clone()).await? else {
+        let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
             return Ok(TargetCheck::default());
         };
         let hashed = self.digest_off_thread(&resolved).await?;
@@ -1065,34 +1065,32 @@ impl SessionRuntime {
         let Some(raw) = tool.mutation_targets(args).into_iter().next() else {
             return Ok(false);
         };
+        // One hop, resolve and stat together: the resolve is the part that
+        // blocks — the guard walks the path component by component and
+        // canonicalises it, so on a sleeping external volume it waits for
+        // the spin-up.
+        //
+        // Moving this off the executor was extended to `check_target` in
+        // the twenty-fifth round on the reasoning that it removed a stall
+        // there. It did not: the same path is already resolved inline
+        // fifteen lines earlier in `dispatch_calls`, and the approve path
+        // resolves it inline three more times and copies the whole file
+        // inline besides. That change is reverted (2026-08-13) rather than
+        // kept for a benefit it does not deliver. Resolving once and
+        // passing the result along is the fix, and it belongs with the
+        // dispatch path, which has converged.
+        //
         // An unresolvable path answers "cannot say": the sandbox will fail
         // the execute with its own, better error, and nothing here should
         // read a path it could not even resolve as evidence about what ran.
-        let Some(target) = self.resolve_off_thread(raw).await? else {
-            return Ok(false);
-        };
-        tokio::task::spawn_blocking(move || !target.exists())
-            .await
-            .map_err(|e| RuntimeError::InvalidState(format!("could not check the file: {e}")))
-    }
-
-    /// Resolve a raw path without blocking the executor.
-    ///
-    /// RESOLVING is the blocking part, not the stat that follows it: the
-    /// guard walks the path component by component and canonicalises it,
-    /// so on a sleeping external volume it blocks for the spin-up. Moving
-    /// the stat off-thread and leaving the walk on the executor fixed the
-    /// cheaper half of the problem (twenty-fifth round).
-    ///
-    /// `None` is "the guard would not have it" — an out-of-grant or
-    /// unresolvable path, which every caller treats as "no answer here"
-    /// and leaves to the sandbox to refuse properly. A pool failure is an
-    /// error, never an answer: read as one it could become permission.
-    async fn resolve_off_thread(&self, raw: String) -> Result<Option<PathBuf>, RuntimeError> {
+        // A pool failure is not an answer either — read as one it could
+        // become permission, which is the rule `digest_off_thread` states
+        // for the same reason.
         let guard = self.ctx.guard.clone();
-        tokio::task::spawn_blocking(move || guard.resolve(&raw).ok())
+        tokio::task::spawn_blocking(move || guard.resolve(&raw).map(|target| !target.exists()))
             .await
             .map_err(|e| RuntimeError::InvalidState(format!("could not check the file: {e}")))
+            .map(|resolved| resolved.unwrap_or(false))
     }
 
     /// The one path a card is about, resolved. Every mutating tool in this
@@ -1475,8 +1473,6 @@ impl SessionRuntime {
             // shared check it was a blocking stat on every dispatch of
             // every mutating call, thrown away every time (twenty-third
             // round).
-            // `crash_window_shape` already required a tool, so there is no
-            // (true, None, None) to answer.
             (true, None, Some(t)) => {
                 match self
                     .call_left_no_file(t.as_ref(), &card.call.arguments)
@@ -1496,7 +1492,13 @@ impl SessionRuntime {
                     }
                 }
             }
-            (true, None, _) => false,
+            // Unreachable today: `crash_window_shape` above already
+            // requires a tool. Spelled out rather than wildcarded on
+            // purpose — if that guard is ever relaxed this stops
+            // compiling, where a `_` would silently answer "no" and skip
+            // the pre-change copy (2026-08-13, reverting the twenty-fifth
+            // round's change, whose stated rationale was backwards).
+            (true, None, None) => false,
         };
 
         // What a re-take below changes, remembered so a FAILED resolution
