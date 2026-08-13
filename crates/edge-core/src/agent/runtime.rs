@@ -986,7 +986,7 @@ impl SessionRuntime {
             // [`SessionRuntime::call_left_no_file`].
             return Ok(TargetCheck::default());
         };
-        let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
+        let Some(resolved) = self.resolve_off_thread(raw.clone()).await? else {
             return Ok(TargetCheck::default());
         };
         let hashed = self.digest_off_thread(&resolved).await?;
@@ -1065,23 +1065,34 @@ impl SessionRuntime {
         let Some(raw) = tool.mutation_targets(args).into_iter().next() else {
             return Ok(false);
         };
-        // RESOLVING is the blocking part, not the stat: the guard walks the
-        // path component by component and canonicalises it, so on a
-        // sleeping external volume it blocks for the spin-up. Moving only
-        // the stat off the executor left the several syscalls before it on
-        // it (twenty-fourth round).
-        let guard = self.ctx.guard.clone();
-        tokio::task::spawn_blocking(move || guard.resolve(&raw).map(|target| !target.exists()))
+        // An unresolvable path answers "cannot say": the sandbox will fail
+        // the execute with its own, better error, and nothing here should
+        // read a path it could not even resolve as evidence about what ran.
+        let Some(target) = self.resolve_off_thread(raw).await? else {
+            return Ok(false);
+        };
+        tokio::task::spawn_blocking(move || !target.exists())
             .await
-            // A pool failure is not an answer. Reporting one as "cannot
-            // say" would let it become permission — the caller reads that
-            // conservatively and skips the pre-change copy — which is the
-            // rule `digest_off_thread` states for the same reason.
             .map_err(|e| RuntimeError::InvalidState(format!("could not check the file: {e}")))
-            // An unresolvable path IS an answer: nothing this call could
-            // have left is there to find, and the sandbox will fail the
-            // execute with its own, better error.
-            .map(|resolved| resolved.unwrap_or(false))
+    }
+
+    /// Resolve a raw path without blocking the executor.
+    ///
+    /// RESOLVING is the blocking part, not the stat that follows it: the
+    /// guard walks the path component by component and canonicalises it,
+    /// so on a sleeping external volume it blocks for the spin-up. Moving
+    /// the stat off-thread and leaving the walk on the executor fixed the
+    /// cheaper half of the problem (twenty-fifth round).
+    ///
+    /// `None` is "the guard would not have it" — an out-of-grant or
+    /// unresolvable path, which every caller treats as "no answer here"
+    /// and leaves to the sandbox to refuse properly. A pool failure is an
+    /// error, never an answer: read as one it could become permission.
+    async fn resolve_off_thread(&self, raw: String) -> Result<Option<PathBuf>, RuntimeError> {
+        let guard = self.ctx.guard.clone();
+        tokio::task::spawn_blocking(move || guard.resolve(&raw).ok())
+            .await
+            .map_err(|e| RuntimeError::InvalidState(format!("could not check the file: {e}")))
     }
 
     /// The one path a card is about, resolved. Every mutating tool in this
@@ -1464,6 +1475,8 @@ impl SessionRuntime {
             // shared check it was a blocking stat on every dispatch of
             // every mutating call, thrown away every time (twenty-third
             // round).
+            // `crash_window_shape` already required a tool, so there is no
+            // (true, None, None) to answer.
             (true, None, Some(t)) => {
                 match self
                     .call_left_no_file(t.as_ref(), &card.call.arguments)
@@ -1483,7 +1496,7 @@ impl SessionRuntime {
                     }
                 }
             }
-            (true, None, None) => false,
+            (true, None, _) => false,
         };
 
         // What a re-take below changes, remembered so a FAILED resolution

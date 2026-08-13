@@ -155,6 +155,56 @@ impl Tool for ReadFile {
     }
 }
 
+/// A view of `text` with one line-ending convention, borrowed when it
+/// already has it. Matching happens on this view so that the same text
+/// matches whichever way either side spells its line breaks.
+fn flatten(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Replace occurrences of `flat_old` in a file that mixes conventions,
+/// leaving every byte outside the replaced ranges exactly as it was.
+///
+/// Each occurrence is found in whichever spelling it is actually written,
+/// and the replacement takes that same spelling — so a CRLF paragraph
+/// stays CRLF and an LF one stays LF. A mixed file is the one shape where
+/// flatten-and-restore cannot be used, because there is no single
+/// convention to restore (twenty-fifth round).
+fn splice_mixed(text: &str, flat_old: &str, flat_new: &str, replace_all: bool) -> String {
+    let crlf_old = flat_old.replace('\n', "\r\n");
+    let crlf_new = flat_new.replace('\n', "\r\n");
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut replaced = 0usize;
+    loop {
+        if replaced > 0 && !replace_all {
+            break;
+        }
+        // Whichever spelling comes first; they cannot both start at the
+        // same offset unless they are the same string.
+        let found = match (rest.find(flat_old), rest.find(&crlf_old)) {
+            (Some(a), Some(b)) if a <= b => Some((a, flat_old.len(), flat_new)),
+            (Some(_), Some(b)) => Some((b, crlf_old.len(), crlf_new.as_str())),
+            (Some(a), None) => Some((a, flat_old.len(), flat_new)),
+            (None, Some(b)) => Some((b, crlf_old.len(), crlf_new.as_str())),
+            (None, None) => None,
+        };
+        let Some((at, len, replacement)) = found else {
+            break;
+        };
+        out.push_str(&rest[..at]);
+        out.push_str(replacement);
+        rest = &rest[at + len..];
+        replaced += 1;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// How a file's lines are terminated, for `read_file` to report.
 ///
 /// Counted over the WHOLE text, and "mixed" is a real answer: a file that
@@ -264,25 +314,21 @@ impl Tool for WriteFile {
         // information was destroyed at READ time, so that is where it is
         // restored — `read_file` now tells the model how the file is
         // punctuated, and the model decides (twenty-third round).
-        // Whether this rewrite changes how the file is punctuated. Said in
-        // the result rather than done silently: the tool writes what it was
-        // given, and if that re-punctuates the user's file the transcript
-        // has to hold the fact. (The approval card shows only the path —
-        // surfacing it there belongs with the card's own work.)
-        let repunctuated = existed
-            .then(|| std::fs::read_to_string(&path).ok())
-            .flatten()
-            .map(|before| (line_endings(&before), line_endings(content)))
-            .filter(|(before, after)| before != after && *before != "none" && *after != "none");
-
         std::fs::write(&path, content).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
         Ok(json!({
             "path": path.to_string_lossy(),
             "action": if existed { "overwrote" } else { "created" },
             "bytes": content.len(),
+            // What was actually put down, so a rewrite that re-punctuates
+            // the user's file leaves a trace. Reported rather than
+            // compared: computing "changed from what" meant reading the
+            // whole old file back on every overwrite, which for a large
+            // export is a needless second pass — `read_file` has already
+            // told the model what was there, and these two facts are what
+            // it said (twenty-fifth round). Both, because write_file's
+            // description asks the model to preserve both.
             "line_endings": line_endings(content),
-            "line_endings_changed": repunctuated
-                .map(|(before, after)| format!("{before} to {after}")),
+            "final_newline": content.is_empty() || content.ends_with('\n'),
             // A file the assistant wrote is one it has seen whole — this is
             // what stops the file the task CREATED being exempt from the
             // rule, and what stops its own writes tripping it.
@@ -354,45 +400,36 @@ impl Tool for EditFile {
         let text =
             std::fs::read_to_string(&path).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
 
-        // Matching is done on a view with one convention, and the result is
-        // written back in the file's own. The model composes old_text from
-        // what `read_file` showed it, and that rendering is line by line,
-        // so a multi-line old_text carries plain newlines even when the
-        // file on disk is CRLF. Matching raw bytes then failed on every
-        // Windows-authored document — and this tool is what a refused
-        // whole-file write TELLS the model to use instead, so the model was
-        // steered out of one dead end into another (twenty-third round).
+        // Matching is done on a view with ONE convention, and the result
+        // is written back in the file's own. The model composes old_text
+        // from what `read_file` showed it, and that rendering is line by
+        // line, so a multi-line old_text carries plain newlines even when
+        // the file on disk is CRLF. Matching raw bytes then failed on
+        // every Windows-authored document — and this tool is what a
+        // refused whole-file write TELLS the model to use instead, so the
+        // model was steered out of one dead end into another (twenty-third
+        // round).
         //
-        // A uniform file is normalised for the match and restored after:
-        // nothing is guessed, because every line ending in it is the same
-        // one. A MIXED file is matched raw and left alone — it has no
-        // convention to restore, and choosing one would rewrite every line
-        // that used the other, which is the whole-file conversion this is
-        // here to avoid. The error then says so, rather than leaving the
-        // model to retry a string that cannot match (twenty-fourth round).
-        let crlf_file = line_endings(&text) == "crlf";
-        let flat = |t: &str| t.replace("\r\n", "\n");
-        let (text_view, old_view, new_view) = if crlf_file {
-            (flat(&text), flat(old_text), flat(new_text))
-        } else {
-            (text.clone(), old_text.to_string(), new_text.to_string())
-        };
+        // Both sides are flattened, both directions. Flattening only the
+        // file's side left a new_text carrying CRLF to be written verbatim
+        // into an LF file, which silently made it mixed — and a mixed file
+        // then matches nothing the model composes, so the ordinary "change
+        // this paragraph" turn fails until the turn cap (twenty-fifth
+        // round).
+        let flat_text = flatten(&text);
+        let flat_old = flatten(old_text);
+        let flat_new = flatten(new_text);
 
-        // Counted once, on one view, so the uniqueness this tool promises
-        // is about the FILE and not about one spelling of the argument.
-        let count = text_view.matches(&old_view).count();
+        // Counted on the flattened view, so uniqueness is a promise about
+        // the FILE and not about one spelling of the argument. A block
+        // that appears once in each convention — a document two people
+        // edited on different platforms — used to count as unique and the
+        // replacement landed on whichever copy the chosen spelling found
+        // (twenty-fifth round).
+        let count = flat_text.matches(flat_old.as_ref()).count();
         if count == 0 {
-            let hint = match line_endings(&text) {
-                "mixed" => format!(
-                    " — {} mixes CRLF and LF line endings, so text spanning a line break must \
-                     match the endings it has there",
-                    display_name(raw)
-                ),
-                _ => String::new(),
-            };
             return Err(ToolError::Failed(format!(
-                "old_text not found in {} — re-read the file and match its current content \
-                 exactly{hint}",
+                "old_text not found in {} — re-read the file and match its current content exactly",
                 display_name(raw)
             )));
         }
@@ -402,18 +439,32 @@ impl Tool for EditFile {
                 display_name(raw)
             )));
         }
-        let updated = if replace_all {
-            text_view.replace(&old_view, &new_view)
-        } else {
-            text_view.replacen(&old_view, &new_view, 1)
-        };
-        // Back into the file's own punctuation. Only reached for a uniform
-        // file, so this restores what was normalised and does not impose a
-        // convention on anything.
-        let updated = if crlf_file {
-            updated.replace('\n', "\r\n")
-        } else {
-            updated
+
+        let updated = match line_endings(&text) {
+            // Uniform: flatten, replace, put the convention back. Nothing
+            // is guessed — every line ending in the file is the same one.
+            "crlf" => {
+                let edited = if replace_all {
+                    flat_text.replace(flat_old.as_ref(), &flat_new)
+                } else {
+                    flat_text.replacen(flat_old.as_ref(), &flat_new, 1)
+                };
+                edited.replace('\n', "\r\n")
+            }
+            // Mixed: the file has no convention to restore, so it is spliced
+            // in place. Each occurrence is replaced in whichever spelling it
+            // is written, and everything around it is left byte for byte —
+            // imposing one convention here would rewrite every line that
+            // used the other.
+            "mixed" => splice_mixed(&text, &flat_old, &flat_new, replace_all),
+            // No CRLF anywhere, so the flattened view IS the file.
+            _ => {
+                if replace_all {
+                    flat_text.replace(flat_old.as_ref(), &flat_new)
+                } else {
+                    flat_text.replacen(flat_old.as_ref(), &flat_new, 1)
+                }
+            }
         };
         // Same effective-deletion guard as write_file: an edit that empties a
         // substantial file is a deletion wearing a Write-tier costume.
@@ -1065,33 +1116,26 @@ mod tests {
         assert_eq!(out[DIGEST], json!(crate::digest::of_file(&file).unwrap()));
     }
 
-    /// A whole-file rewrite that re-punctuates the file says so. The tool
-    /// writes what it was given — the round before had it silently
-    /// re-punctuate instead, which made an explicit conversion a no-op —
-    /// but a change the user did not ask for must at least be on the
-    /// record (twenty-fourth round).
+    /// A rewrite says what it put down, so a change to the file's
+    /// punctuation leaves a trace in the transcript. The tool writes what
+    /// it was given — the round before that had it silently re-punctuate,
+    /// which made an explicit conversion a no-op — and the round after
+    /// that read the whole old file back to say what changed, which is a
+    /// second full pass over a file that `read_file` has already described
+    /// (twenty-fifth round).
     #[tokio::test]
-    async fn a_rewrite_that_changes_the_punctuation_says_so() {
+    async fn a_rewrite_says_what_it_put_down() {
         let f = fx();
         std::fs::write(f.grant.path().join("report.md"), "one\r\ntwo\r\n").unwrap();
         let out = run(
             &WriteFile,
             &f,
-            json!({"path": p(&f, "report.md"), "content": "one\ntwo revised\n"}),
+            json!({"path": p(&f, "report.md"), "content": "one\ntwo revised"}),
         )
         .await
         .unwrap();
-        assert_eq!(out["line_endings_changed"], json!("crlf to lf"));
-
-        // A rewrite that keeps them says nothing.
-        let out = run(
-            &WriteFile,
-            &f,
-            json!({"path": p(&f, "report.md"), "content": "one\nthree\n"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out["line_endings_changed"], json!(null));
+        assert_eq!(out["line_endings"], json!("lf"));
+        assert_eq!(out["final_newline"], json!(false));
     }
 
     /// A refused whole-file write tells the model to use edit_file
@@ -1175,49 +1219,93 @@ mod tests {
 
     /// Uniqueness is a promise about the FILE. Counting one spelling of
     /// old_text let a second occurrence in the other convention go
-    /// unreported, and the tool replaced whichever it happened to find.
+    /// unreported, and the tool replaced whichever it happened to find —
+    /// so the model, which saw both copies identically, believed it had
+    /// edited the first one (twenty-fifth round).
+    ///
+    /// The fixture is a MIXED file, deliberately: a uniformly-CRLF one
+    /// counts 2 under the old matcher too, so it proves nothing. That is
+    /// the mistake this test was written with the round before.
     #[tokio::test]
     async fn an_edit_counts_matches_once_for_the_whole_file() {
         let f = fx();
         let file = f.grant.path().join("report.md");
-        std::fs::write(&file, "a\r\nb\r\nmiddle\r\na\r\nb\r\n").unwrap();
+        std::fs::write(&file, "a\r\nb\r\nmiddle\r\na\nb\n").unwrap();
         let err = run(
             &EditFile,
             &f,
             json!({"path": p(&f, "report.md"), "old_text": "a\nb", "new_text": "x"}),
         )
         .await
-        .expect_err("two occurrences, one spelling");
+        .expect_err("one occurrence in each convention is two occurrences");
         assert!(
             err.to_string().contains("appears 2 times"),
-            "both occurrences are counted: {err}"
+            "both are counted, whichever way each is spelled: {err}"
         );
     }
 
-    /// A file that mixes both conventions is matched raw and left alone —
-    /// there is nothing to restore, and imposing one would rewrite every
-    /// line that used the other. When that means no match, the error says
-    /// why instead of leaving the model to retry the same string.
+    /// A file that mixes both conventions is spliced in place: the
+    /// occurrence is replaced in the spelling it is written in, and every
+    /// byte around it is left alone. Imposing one convention on such a
+    /// file would rewrite every line that used the other.
     #[tokio::test]
-    async fn a_mixed_file_is_not_given_a_convention() {
+    async fn a_mixed_file_keeps_its_mixture() {
         let f = fx();
         let file = f.grant.path().join("mixed.md");
-        std::fs::write(&file, "one\r\ntwo\nthree\r\n").unwrap();
-        let err = run(
+        std::fs::write(&file, "head\r\nold one\r\nold two\r\ntail\nend\n").unwrap();
+        // A multi-line old_text, spelled the way read_file showed it. The
+        // round before matched raw only in a mixed file, so this was
+        // refused outright and the model had nowhere to go.
+        run(
             &EditFile,
             &f,
-            json!({"path": p(&f, "mixed.md"), "old_text": "one\ntwo", "new_text": "x"}),
+            json!({
+                "path": p(&f, "mixed.md"),
+                "old_text": "old one\nold two",
+                "new_text": "new one\nnew two",
+            }),
         )
         .await
-        .expect_err("the plain form is not in the file");
-        assert!(
-            err.to_string().contains("mixes CRLF and LF"),
-            "the model is told what it is up against: {err}"
-        );
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "one\r\ntwo\nthree\r\n",
-            "and nothing was touched"
+            "head\r\nnew one\r\nnew two\r\ntail\nend\n",
+            "the replaced lines keep the spelling they had, and the LF tail is untouched"
+        );
+    }
+
+    /// The flattening runs both directions. Only flattening the file's
+    /// side left a new_text carrying CRLF to be written verbatim into an
+    /// LF file, which made it mixed — and a mixed file then matches
+    /// nothing the model composes from read_file's rendering, so the next
+    /// ordinary edit fails until the turn cap (twenty-fifth round).
+    #[tokio::test]
+    async fn an_edit_does_not_make_an_lf_file_mixed() {
+        let f = fx();
+        let file = f.grant.path().join("notes.md");
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        run(
+            &EditFile,
+            &f,
+            json!({
+                "path": p(&f, "notes.md"),
+                "old_text": "two",
+                "new_text": "two\r\ntwo-and-a-half",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one\ntwo\ntwo-and-a-half\nthree\n"
+        );
+        let out = run(&ReadFile, &f, json!({"path": p(&f, "notes.md")}))
+            .await
+            .unwrap();
+        assert_eq!(
+            out["line_endings"],
+            json!("lf"),
+            "the file is still uniform"
         );
     }
 

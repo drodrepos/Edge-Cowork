@@ -42,8 +42,12 @@ jobs:
       # points at a renamed item goes unnoticed — and these docs carry the
       # reasoning for decisions taken over two dozen review rounds
       # (twenty-fourth round).
+      # --document-private-items is load-bearing: without it rustdoc does
+      # not look at private items at all, so none of the docs this gate was
+      # added for — the runtime's private structs, fields and methods, where
+      # the reasoning lives — are checked (twenty-fifth round).
       - name: Docs
-        run: cargo doc -p edge-core --no-deps
+        run: cargo doc -p edge-core --no-deps --document-private-items
         env:
           RUSTDOCFLAGS: -D warnings
 
