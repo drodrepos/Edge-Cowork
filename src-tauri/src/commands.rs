@@ -6,18 +6,17 @@ use std::sync::Arc;
 
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{AnsweredQuestions, RuntimeConfig, SessionRuntime};
-use edge_core::tools::interaction::AskUserArgs;
 use edge_core::keychain::model_account;
 use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
-use edge_core::sandbox::seen::SeenFiles;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::profiles::Profile;
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
+use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use serde::Serialize;
 use tauri::ipc::Channel;
@@ -364,10 +363,6 @@ fn build_runtime(
         guard,
         trasher: Arc::new(SystemTrasher),
         backup,
-        // Beside the backup index, and read fresh on every command: the
-        // runtime is rebuilt between them, so what the assistant has seen
-        // of a file cannot be remembered in memory.
-        seen: Arc::new(SeenFiles::new(state.root.session_dir(session_id))),
         tmp_dir,
     };
 

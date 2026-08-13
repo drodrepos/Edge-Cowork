@@ -503,7 +503,6 @@ async fn collect_stream(
 
 #[cfg(test)]
 mod tests {
-    use crate::sandbox::seen::SeenFiles;
     use super::*;
     use crate::sandbox::PathGuard;
     use crate::sandbox::backup::BackupStore;
@@ -531,7 +530,6 @@ mod tests {
                 session.path().to_path_buf(),
                 vec![grant.path().to_path_buf()],
             )),
-            seen: Arc::new(SeenFiles::new(tmp.path().to_path_buf())),
             tmp_dir: tmp.path().to_path_buf(),
         };
         Fx {
@@ -645,7 +643,10 @@ mod tests {
         .unwrap();
         assert_ne!(out["exit_code"], 0, "the sandbox denies the network");
         assert!(
-            out["note"].as_str().unwrap_or("").contains("network client"),
+            out["note"]
+                .as_str()
+                .unwrap_or("")
+                .contains("network client"),
             "the failure carries the teaching note: {out}"
         );
     }
@@ -729,7 +730,6 @@ mod tests {
             guard: PathGuard::new([]).unwrap(),
             trasher: Arc::new(MockTrasher::new(grantless.path().join("g"))),
             backup: Arc::new(BackupStore::new(session.path().to_path_buf(), vec![])),
-            seen: Arc::new(SeenFiles::new(grantless.path().to_path_buf())),
             tmp_dir: grantless.path().to_path_buf(),
         };
         let err = RunCommand
@@ -1183,7 +1183,10 @@ mod tests {
             "the agent's section survives byte-identical"
         );
         let (_, name) = git_in(home.path(), home.path(), &["config", "--get", "user.name"]);
-        assert_eq!(name, "Agent", "the agent's deliberate identity outranks the seed");
+        assert_eq!(
+            name, "Agent",
+            "the agent's deliberate identity outranks the seed"
+        );
     }
 
     /// Sixth round: a .gitconfig the seeder cannot READ (chmod 200, a

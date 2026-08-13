@@ -10,7 +10,6 @@
 
 pub mod backup;
 pub mod seatbelt;
-pub mod seen;
 
 use std::ffi::OsString;
 use std::fs;

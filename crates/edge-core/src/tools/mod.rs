@@ -30,13 +30,6 @@ pub enum ToolError {
     Io(String),
     #[error("{0}")]
     Failed(String),
-    /// The file changed since the assistant last read it, so a whole-file
-    /// write would discard someone else's edits. Its own type because the
-    /// transcript renders failed actions by type, and "failed" with no
-    /// reason is worse than either saying nothing or saying what happened
-    /// — the same reason the backup-bookkeeping failure has one.
-    #[error("{0}")]
-    Stale(String),
 }
 
 impl ToolError {
@@ -47,7 +40,6 @@ impl ToolError {
             ToolError::Sandbox(_) => "outside_working_folders",
             ToolError::Io(_) => "io_error",
             ToolError::Failed(_) => "failed",
-            ToolError::Stale(_) => "stale_read",
         };
         serde_json::json!({"error": {"type": kind, "message": self.to_string()}})
     }
@@ -61,10 +53,6 @@ pub struct ToolCtx {
     /// takes the backup before a mutating call runs or is asked about;
     /// tools never write to it themselves.
     pub backup: Arc<BackupStore>,
-    /// What the assistant has seen of each file, so a whole-file write
-    /// cannot silently replace someone else's edits with content composed
-    /// against a version that no longer exists.
-    pub seen: Arc<crate::sandbox::seen::SeenFiles>,
     /// App-owned scratch space; shell commands get it as TMPDIR so their
     /// temp files stay inside the sandbox's writable set.
     pub tmp_dir: std::path::PathBuf,
@@ -105,6 +93,19 @@ pub trait Tool: Send + Sync {
     /// which is already the recovery copy.)
     fn mutation_targets(&self, _args: &Value) -> Vec<String> {
         Vec::new()
+    }
+    /// The raw path whose ENTIRE contents this call would replace with
+    /// content the model composed, rather than a change derived from the
+    /// file as it is now. `None` for everything else, including targeted
+    /// edits: those match against the live text and fail loudly when it
+    /// has moved on, so they need no help.
+    ///
+    /// The runtime refuses such a call when the file already exists and
+    /// the assistant has not read it since the user's last message — the
+    /// content would then be composed from a picture that predates the
+    /// user's own edits, and writing it would discard them.
+    fn overwrites_whole_file(&self, _args: &Value) -> Option<String> {
+        None
     }
     /// True when the runtime must clone the granted folder subtrees before
     /// this call runs — shell children bypass PathGuard, and the tree clone

@@ -811,7 +811,8 @@ const ERROR_LABELS: Record<string, string> = {
   io_error: "couldn't read or write the file",
   backup_bookkeeping_failed:
     "nothing was changed — the backup record couldn't be written",
-  stale_read: "nothing was changed — the file had changed since it was read",
+  unread_overwrite:
+    "nothing was changed — the file has to be read again before it's replaced",
   failed: "failed",
 };
 

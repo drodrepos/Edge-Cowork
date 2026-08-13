@@ -147,6 +147,17 @@ struct PriorDecision {
     ever_approved: bool,
 }
 
+/// What the log says about the assistant reading one file.
+struct ReadHistory {
+    /// It has read this file at some point in this session, so it holds a
+    /// picture of the contents that a wholesale write would be composed
+    /// from.
+    ever: bool,
+    /// It has read this file since the user's last message, so that
+    /// picture postdates anything the user did before speaking.
+    since_last_message: bool,
+}
+
 /// The backup half of an ApprovalCard, named so a re-present site cannot
 /// silently transpose two adjacent bools (tenth round).
 struct BackupDegrade {
@@ -709,6 +720,26 @@ impl SessionRuntime {
                 })
                 .collect();
 
+            // A whole-file overwrite is composed from the assistant's
+            // picture of the file, which is only as fresh as its last
+            // read. Refuse it when that picture may predate the user's own
+            // edits, BEFORE the card: there is nothing to approve, since
+            // the write will not run.
+            if let Some(message) = self.unread_overwrite(tool.as_ref(), &call) {
+                self.record_tool_result(
+                    &call.id,
+                    &call.name,
+                    ToolResultStatus::Error,
+                    json!({"error": {"type": "unread_overwrite", "message": message}}),
+                )?;
+                self.emit(AgentEvent::ToolFinished {
+                    call_id: call.id.clone(),
+                    status: ToolResultStatus::Error,
+                    summary: tool.summarize(&call.arguments),
+                });
+                continue;
+            }
+
             // Per-call tier: some tools are riskier with certain arguments.
             let tier = tool.tier_for(&call.arguments);
 
@@ -826,6 +857,87 @@ impl SessionRuntime {
             },
         )?;
         Ok(())
+    }
+
+    /// Why a whole-file overwrite must not run yet, if it must not.
+    ///
+    /// The content of such a call comes from the model, composed against
+    /// whatever it last read. If the user has edited the file since — the
+    /// ordinary case of steering the output between turns — writing that
+    /// content discards their edits, and the backup does not hold them
+    /// either: it is deliberately the version from before ANY edits (the
+    /// user's 2026-08-13 decision). So the call is refused until the
+    /// assistant has read the file again.
+    ///
+    /// Asked of the LOG, not of tracked state. The reads are already
+    /// recorded there, so there is nothing to keep in sync, nothing to
+    /// corrupt, and nothing another tool's write can quietly disarm — the
+    /// seventeenth round found six ways a tracked version of this went
+    /// wrong, three of them silent.
+    ///
+    /// Only overwrites of a file that already exists: creating one
+    /// discards nothing.
+    fn unread_overwrite(&self, tool: &dyn Tool, call: &ToolCall) -> Option<String> {
+        let raw = tool.overwrites_whole_file(&call.arguments)?;
+        let resolved = self.ctx.guard.resolve(&raw).ok()?;
+        if !resolved.exists() {
+            return None;
+        }
+        let seen = self.reads_of(&resolved);
+        // Only when the assistant HAS a picture of this file and it is
+        // old. A file it never read is one it holds no stale view of —
+        // writing that blind is a different thing, and the card plus the
+        // pre-change copy are what cover it.
+        if !seen.ever || seen.since_last_message {
+            return None;
+        }
+        Some(format!(
+            "{} already exists and you have not read it since the user's last message, so \
+             replacing it wholesale could discard edits they have made. Read it, then either \
+             write a replacement based on what is there now, or use edit_file to change only \
+             the part you mean.",
+            crate::tools::display_name(&raw)
+        ))
+    }
+
+    /// What the log says about the assistant reading `path`: whether it
+    /// ever has in this session, and whether it has since the user last
+    /// spoke. A new message resets the second — that is the moment the
+    /// user may just have finished editing.
+    ///
+    /// A log it cannot read reports "read at some point, not recently",
+    /// which refuses: the cost is one re-read, where guessing the other
+    /// way costs the user's work.
+    fn reads_of(&self, path: &Path) -> ReadHistory {
+        let Ok(entries) = self.store.entries(&self.meta.id) else {
+            return ReadHistory {
+                ever: true,
+                since_last_message: false,
+            };
+        };
+        let target = path.to_string_lossy();
+        let mut history = ReadHistory {
+            ever: false,
+            since_last_message: false,
+        };
+        for entry in &entries {
+            match entry {
+                SessionEntry::User { .. } => history.since_last_message = false,
+                SessionEntry::Tool {
+                    name,
+                    status: ToolResultStatus::Ok,
+                    result,
+                    ..
+                } if name == crate::tools::fs::READ_FILE
+                    && result.get("path").and_then(Value::as_str) == Some(target.as_ref()) =>
+                {
+                    history.ever = true;
+                    history.since_last_message = true;
+                }
+                _ => {}
+            }
+        }
+        history
     }
 
     /// Compute (or, when `heal`, re-arm) the pre-mutation backups for a
@@ -1141,6 +1253,12 @@ impl SessionRuntime {
             } else if card.backup_id.is_none()
                 && card.backup_error.is_none()
                 && !t.clones_grant_tree()
+                // Not in the crash window: a decision already on disk means
+                // the tool MAY have run, so a file at this path now can be
+                // the agent's own output. Copying it would record that
+                // draft as the version from before this task's changes
+                // (seventeenth round).
+                && !prior_decision.is_some_and(|p| p.ever_approved)
             {
                 // The card carries no copy because the path held no file
                 // when it was made. If one has appeared there since — the
@@ -1154,10 +1272,26 @@ impl SessionRuntime {
                 // Lenient about an unresolvable target, like card time: an
                 // out-of-grant path fails in execute with the sandbox's
                 // own, better error rather than becoming a backup card.
+                //
+                // KNOWN LIMIT (seventeenth round, not fixed): a copy taken
+                // here is not named by the card, which was logged before
+                // it. If the process DIES between this copy and the
+                // decision append, nothing records it, and a denial on the
+                // re-presented card discards nothing — a copy of a file
+                // the user refused sits until the 30-day sweep. Closing it
+                // means re-presenting the card so the log names the copy,
+                // which costs the user a second click on a card whose text
+                // has not changed. Left as it is deliberately; the sweep
+                // bounds it and no data is lost.
                 let c = self.compute_backups(t.as_ref(), &card.call.arguments, false, false);
-                Some(c.into_degrade(false))
-            } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree()
-            {
+                // rearm: if this copy cannot be taken, the re-presented
+                // card still offers to take one on the second approval —
+                // the same offer every other single-file failure carries.
+                // Without it the override ran bare and the file that had
+                // appeared was overwritten with no copy at all
+                // (seventeenth round).
+                Some(c.into_degrade(true))
+            } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree() {
                 // The override card promised a re-take of the file's
                 // current content; take it before anything runs. A failure
                 // must not fall through to the write — the card the user
@@ -1182,7 +1316,9 @@ impl SessionRuntime {
                 // hanging the record restore off the clone left that write
                 // standing when the append failed (thirteenth round).
                 retake_prior = prior_record;
-                if degrade.fresh && let Some(id) = degrade.id {
+                if degrade.fresh
+                    && let Some(id) = degrade.id
+                {
                     retake_clone = Some(id);
                 }
             }
@@ -1407,7 +1543,10 @@ impl SessionRuntime {
     /// a path with no file, so a refused or failed creation leaves nothing
     /// behind to clean up.
     fn undo_card_backup(&self, fresh: bool, id: Option<&String>, never_ran: bool) {
-        if never_ran && fresh && let Some(id) = id {
+        if never_ran
+            && fresh
+            && let Some(id) = id
+        {
             self.ctx.backup.discard(id);
         }
     }
@@ -1508,8 +1647,7 @@ impl SessionRuntime {
         // The question is consumed only once its answer is on disk: a
         // failed append otherwise destroyed the parked question in this
         // runtime instance while recording nothing (ninth round).
-        if let Err(e) =
-            self.record_tool_result(&call.id, &call.name, ToolResultStatus::Ok, result)
+        if let Err(e) = self.record_tool_result(&call.id, &call.name, ToolResultStatus::Ok, result)
         {
             self.pending = Some(Pending::Question { call, remaining });
             return Err(e);

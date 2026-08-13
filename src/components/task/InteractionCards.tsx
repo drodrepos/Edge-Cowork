@@ -100,16 +100,16 @@ export function ApprovalCard({
             // it is right now, so the loss is bounded to this one card. If
             // that retake fails, the card comes back as the branch below.
             <>
-              This file couldn’t be backed up first. Allowing takes a new backup
-              of its current version and proceeds; the original can’t be
-              restored.
+              This file couldn’t be backed up first. Allowing saves a copy of it
+              as it is right now and proceeds; the version from before this
+              task’s changes can’t be brought back.
             </>
           ) : (
             // The retake itself failed: this card promises nothing it
             // cannot do, and approving it runs exactly this bare.
             <>
-              A backup couldn’t be taken at all — allowing changes this file
-              with nothing restorable.
+              No copy of this file could be saved — allowing changes it with
+              nothing to go back to.
             </>
           )}
         </p>

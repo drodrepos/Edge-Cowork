@@ -8,17 +8,16 @@ use std::time::Duration;
 
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{AnsweredQuestions, RuntimeConfig, SessionRuntime};
-use edge_core::tools::interaction::AskUserArgs;
 use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
 use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
-use edge_core::sandbox::seen::SeenFiles;
 use edge_core::sandbox::{PathGuard, Trasher};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, ToolResultStatus,
 };
+use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use edge_mockoai::{MockServer, MockTurn};
 use serde_json::json;
@@ -79,8 +78,7 @@ impl Harness {
                     store.data_root().session_dir(&meta.id),
                     vec![grant.path().to_path_buf()],
                 )),
-                seen: Arc::new(SeenFiles::new(store.data_root().session_dir(&meta.id))),
-            tmp_dir: store.data_root().tmp_dir(),
+                tmp_dir: store.data_root().tmp_dir(),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -137,9 +135,6 @@ impl Harness {
                 backup: Arc::new(BackupStore::new(
                     self.store.data_root().session_dir(&self.session_id),
                     vec![self.grant.path().to_path_buf()],
-                )),
-                seen: Arc::new(SeenFiles::new(
-                    self.store.data_root().session_dir(&self.session_id),
                 )),
                 tmp_dir: self.store.data_root().tmp_dir(),
             },
@@ -390,7 +385,10 @@ async fn write_parks_for_approval_then_executes_in_decision_order() {
     assert!(can_remember);
     assert!(summary.contains("report.md"));
 
-    let status = h.rt.resolve_approval(None, true, None, false).await.unwrap();
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
     assert_eq!(status, SessionStatus::Idle);
     assert_eq!(
         std::fs::read_to_string(h.grant.path().join(target_rel)).unwrap(),
@@ -436,7 +434,10 @@ async fn receipt_counts_work_done_on_the_resume_path() {
 
     // Fresh runtime for the decision, exactly as the app resolves it.
     h.reload(PermissionMode::AskToMakeChanges);
-    let status = h.rt.resolve_approval(None, true, None, false).await.unwrap();
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
     assert_eq!(status, SessionStatus::Idle);
 
     let events = h.drain_events();
@@ -473,9 +474,14 @@ async fn denial_with_message_reaches_the_model() {
     );
 
     let status =
-        h.rt.resolve_approval(None, false, Some("Put it in notes.md instead".into()), false)
-            .await
-            .unwrap();
+        h.rt.resolve_approval(
+            None,
+            false,
+            Some("Put it in notes.md instead".into()),
+            false,
+        )
+        .await
+        .unwrap();
     assert_eq!(status, SessionStatus::Idle);
     assert!(!h.grant.path().join("draft.md").exists());
 
@@ -527,11 +533,10 @@ async fn ask_user_parks_and_answers_flow_back() {
     );
 
     let answers = json!({"How long should the summary be?": "One page (Recommended)"});
-    let status = h
-        .rt
-        .answer_question(None, Some(answers.clone()))
-        .await
-        .unwrap();
+    let status =
+        h.rt.answer_question(None, Some(answers.clone()))
+            .await
+            .unwrap();
     assert_eq!(status, SessionStatus::Idle);
 
     // The answer landed as the ask_user call's tool result…
@@ -582,7 +587,9 @@ async fn message_sent_while_parked_is_queued_and_joins_next_turn() {
     )));
 
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
 
@@ -687,7 +694,10 @@ async fn park_survives_restart_and_resumes_to_completion() {
         .count();
     assert_eq!(requests_after, 1);
 
-    let status = h.rt.resolve_approval(None, true, None, false).await.unwrap();
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
     assert_eq!(status, SessionStatus::Idle);
     assert_eq!(
         std::fs::read_to_string(h.grant.path().join("kept.md")).unwrap(),
@@ -888,7 +898,10 @@ async fn crash_window_write_reasks_the_user() {
     assert!(!h.grant.path().join("w.md").exists());
 
     // User confirms; the file lands and the run completes.
-    let status = h.rt.resolve_approval(None, true, None, false).await.unwrap();
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
     assert_eq!(status, SessionStatus::Idle);
     assert!(h.grant.path().join("w.md").exists());
 }
@@ -1285,7 +1298,6 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
                 store.data_root().session_dir(&meta.id),
                 vec![grant.path().to_path_buf()],
             )),
-            seen: Arc::new(SeenFiles::new(store.data_root().session_dir(&meta.id))),
             tmp_dir: store.data_root().tmp_dir(),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
@@ -1434,111 +1446,97 @@ async fn blast_radius_state_survives_reload_while_parked() {
 
     // The user approves the card, and the run later parks on a question:
     // "keep approving" must still be in force in the next drive's gate.
-    h.append(
-        &SessionEntry::ApprovalDecision {
-            request_id: "rp".into(),
-            ts: 7,
-            decision: ApprovalOutcome::Approved,
-            message: None,
-            remember: false,
-        },
-    );
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: "rp".into(),
+        ts: 7,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
     write_result(&h, "c21");
-    h.append(
-        &SessionEntry::Assistant {
-            id: "a2".into(),
-            ts: 9,
-            content: None,
-            tool_calls: vec![ToolCall {
-                id: "q1".into(),
-                name: "ask_user".into(),
-                arguments: json!({"questions": []}),
-            }],
-            model: "m".into(),
-            usage: None,
-            stop: None,
-            interrupted: false,
-        },
-    );
+    h.append(&SessionEntry::Assistant {
+        id: "a2".into(),
+        ts: 9,
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "q1".into(),
+            name: "ask_user".into(),
+            arguments: json!({"questions": []}),
+        }],
+        model: "m".into(),
+        usage: None,
+        stop: None,
+        interrupted: false,
+    });
     h.reload(PermissionMode::AskToMakeChanges);
     assert!(h.rt.gate().is_bulk_resumed());
 
     // The run completes: the next run starts fresh, exactly as run_ended()
     // leaves a live gate.
-    h.append(
-        &SessionEntry::Tool {
-            call_id: "q1".into(),
-            ts: 10,
-            name: "ask_user".into(),
-            status: ToolResultStatus::Ok,
-            result: json!({"skipped": true}),
-        },
-    );
-    h.append(
-        &SessionEntry::Assistant {
-            id: "a3".into(),
-            ts: 11,
-            content: Some("done".into()),
-            tool_calls: vec![],
-            model: "m".into(),
-            usage: None,
-            stop: None,
-            interrupted: false,
-        },
-    );
+    h.append(&SessionEntry::Tool {
+        call_id: "q1".into(),
+        ts: 10,
+        name: "ask_user".into(),
+        status: ToolResultStatus::Ok,
+        result: json!({"skipped": true}),
+    });
+    h.append(&SessionEntry::Assistant {
+        id: "a3".into(),
+        ts: 11,
+        content: Some("done".into()),
+        tool_calls: vec![],
+        model: "m".into(),
+        usage: None,
+        stop: None,
+        interrupted: false,
+    });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 0);
     assert!(!h.rt.gate().is_bulk_resumed());
 
     // A later run in the same session counts only its own writes.
-    h.append(
-        &SessionEntry::User {
-            id: "u2".into(),
-            ts: 12,
-            content: "more".into(),
-            queued: false,
-        },
-    );
-    h.append(
-        &SessionEntry::Assistant {
-            id: "a4".into(),
-            ts: 13,
-            content: None,
-            tool_calls: vec![
-                ToolCall {
-                    id: "c30".into(),
-                    name: "write_file".into(),
-                    arguments: json!({"path": h.grant_path("g.md"), "content": "y"}),
-                },
-                ToolCall {
-                    id: "c31".into(),
-                    name: "write_file".into(),
-                    arguments: json!({"path": h.grant_path("h.md"), "content": "z"}),
-                },
-            ],
-            model: "m".into(),
-            usage: None,
-            stop: None,
-            interrupted: false,
-        },
-    );
+    h.append(&SessionEntry::User {
+        id: "u2".into(),
+        ts: 12,
+        content: "more".into(),
+        queued: false,
+    });
+    h.append(&SessionEntry::Assistant {
+        id: "a4".into(),
+        ts: 13,
+        content: None,
+        tool_calls: vec![
+            ToolCall {
+                id: "c30".into(),
+                name: "write_file".into(),
+                arguments: json!({"path": h.grant_path("g.md"), "content": "y"}),
+            },
+            ToolCall {
+                id: "c31".into(),
+                name: "write_file".into(),
+                arguments: json!({"path": h.grant_path("h.md"), "content": "z"}),
+            },
+        ],
+        model: "m".into(),
+        usage: None,
+        stop: None,
+        interrupted: false,
+    });
     write_result(&h, "c30");
-    h.append(
-        &SessionEntry::ApprovalRequest {
-            id: "r31".into(),
-            ts: 14,
-            call_id: "c31".into(),
-            tool: "write_file".into(),
-            summary: "Write h.md".into(),
-            risk: RiskTier::Write,
-            paused_after: None,
-            backup_id: None,
-            backup_fresh: false,
-            backup_error: None,
-            backup_rearm: false,
-            escalation: None,
-        },
-    );
+    h.append(&SessionEntry::ApprovalRequest {
+        id: "r31".into(),
+        ts: 14,
+        call_id: "c31".into(),
+        tool: "write_file".into(),
+        summary: "Write h.md".into(),
+        risk: RiskTier::Write,
+        paused_after: None,
+        backup_id: None,
+        backup_fresh: false,
+        backup_error: None,
+        backup_rearm: false,
+        escalation: None,
+    });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 1);
 }
@@ -1651,7 +1649,9 @@ async fn approved_write_backs_up_the_original_first() {
         SessionStatus::AwaitingApproval
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
 
@@ -1712,7 +1712,9 @@ async fn override_approval_rearms_the_baseline_instead_of_looping() {
         SessionStatus::AwaitingApproval
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     h.drain_events();
@@ -1736,7 +1738,9 @@ async fn override_approval_rearms_the_baseline_instead_of_looping() {
         "the card explains what was lost"
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -1774,7 +1778,9 @@ async fn override_approval_rearms_the_baseline_instead_of_looping() {
         "the re-armed baseline is the content the override card saw"
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     h.assert_no_rejections().await;
@@ -1811,7 +1817,9 @@ async fn a_baseline_lost_while_parked_forfeits_and_rearms_on_the_second_card() {
 
     // The Allow lands on a card whose protection is gone: nothing may run.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "the degraded approval re-presents instead of executing"
     );
@@ -1837,7 +1845,9 @@ async fn a_baseline_lost_while_parked_forfeits_and_rearms_on_the_second_card() {
 
     // Approving the honest card re-arms from the current content and runs.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -1890,7 +1900,9 @@ async fn a_swept_shell_tree_clone_represents_the_card_instead_of_running() {
     std::fs::remove_dir_all(&backups).unwrap();
 
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "the degraded approval re-presents instead of executing"
     );
@@ -1915,7 +1927,9 @@ async fn a_swept_shell_tree_clone_represents_the_card_instead_of_running() {
 
     // Approving the honest card runs bare, exactly as it says.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -1979,7 +1993,9 @@ async fn a_failed_rearm_represents_the_card_and_the_second_approval_runs_bare() 
     // Approving re-runs the identical clone, which fails identically: the
     // write must not run on the strength of a promise that just broke.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "a failed re-take re-presents instead of executing"
     );
@@ -2007,7 +2023,9 @@ async fn a_failed_rearm_represents_the_card_and_the_second_approval_runs_bare() 
     // runs bare — no backup is quietly taken behind copy saying otherwise.
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
@@ -2046,7 +2064,9 @@ async fn a_failed_rearm_represents_the_card_and_the_second_approval_runs_bare() 
     assert!(err.contains("approved to run without a backup"), "{err}");
     assert!(rearm, "protection can re-arm behind the override card");
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "newer");
@@ -2152,7 +2172,9 @@ async fn an_unverifiable_target_represents_instead_of_executing() {
     std::os::unix::fs::symlink(std::env::temp_dir(), h.grant.path().join("sub")).unwrap();
 
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "an unverifiable target re-presents instead of executing"
     );
@@ -2220,7 +2242,9 @@ async fn a_remember_on_a_superseded_card_is_dropped_with_it() {
         SessionStatus::AwaitingApproval
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -2229,10 +2253,9 @@ async fn a_remember_on_a_superseded_card_is_dropped_with_it() {
     );
     // The honest card's decision is truthful: no remember it never offered.
     assert!(
-        !h.entries().iter().any(|e| matches!(
-            e,
-            SessionEntry::ApprovalDecision { remember: true, .. }
-        )),
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::ApprovalDecision { remember: true, .. })),
         "no decision may carry a remember the final card never offered"
     );
     h.drain_events();
@@ -2246,7 +2269,9 @@ async fn a_remember_on_a_superseded_card_is_dropped_with_it() {
         "the dropped checkbox armed nothing"
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -2288,11 +2313,10 @@ async fn a_click_after_resolution_hears_already_answered() {
     );
 
     // A duplicated or delayed click lands after everything resolved.
-    let err = h
-        .rt
-        .resolve_approval(Some(&r1), true, None, false)
-        .await
-        .expect_err("nothing is pending");
+    let err =
+        h.rt.resolve_approval(Some(&r1), true, None, false)
+            .await
+            .expect_err("nothing is pending");
     assert!(
         err.to_string().contains("already answered"),
         "the guidance must not point at a card that does not exist: {err}"
@@ -2347,14 +2371,15 @@ async fn a_stale_click_never_consumes_a_parked_question() {
     // guidance must point at the question — "send a message" while parked
     // only queues, so it would steer the user away from the one action
     // that actually carries on (ninth round).
-    let err = h
-        .rt
-        .resolve_approval(Some(&r1), true, None, false)
-        .await
-        .expect_err("no approval is pending");
+    let err =
+        h.rt.resolve_approval(Some(&r1), true, None, false)
+            .await
+            .expect_err("no approval is pending");
     assert!(
         err.to_string().contains("already answered")
-            && err.to_string().contains("Answer the question now on screen"),
+            && err
+                .to_string()
+                .contains("Answer the question now on screen"),
         "the stale click hears the accurate next step: {err}"
     );
     assert!(
@@ -2487,9 +2512,8 @@ async fn a_stale_answer_never_consumes_a_parked_approval() {
     let r1 = h.parked_request_id();
 
     // The duplicated submit lands while the approval card is on screen.
-    let err = h
-        .rt
-        .answer_question(
+    let err =
+        h.rt.answer_question(
             Some(AnsweredQuestions {
                 call_id: "q1",
                 questions: &qs,
@@ -2572,9 +2596,8 @@ async fn a_stale_answer_cannot_answer_a_newer_question() {
 
     // A's delayed retry lands while B is on screen: rejected, and B's
     // answer slot stays empty.
-    let err = h
-        .rt
-        .answer_question(
+    let err =
+        h.rt.answer_question(
             Some(AnsweredQuestions {
                 call_id: "qa",
                 questions: &qa,
@@ -2758,13 +2781,17 @@ async fn a_forfeit_survives_a_failed_approve_and_its_denial() {
         SessionStatus::AwaitingApproval
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "the failed re-take re-presents the bare card"
     );
     std::fs::remove_dir(session_dir.join("backup-index.json")).unwrap();
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle,
         "the bare approval records the forfeit and runs"
     );
@@ -3098,7 +3125,9 @@ async fn an_always_allow_choice_survives_a_crash_window_reask() {
     // On the re-ask the user approves again and ticks "always allow".
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(
-        h.rt.resolve_approval(Some(&r1), true, None, true).await.unwrap(),
+        h.rt.resolve_approval(Some(&r1), true, None, true)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
 
@@ -3116,57 +3145,175 @@ async fn an_always_allow_choice_survives_a_crash_window_reask() {
     h.assert_no_rejections().await;
 }
 
-/// The user's 2026-08-13 decision: a whole-file write composes its
-/// content from the assistant's picture of that file, and if the USER has
-/// edited it since — refining the output to steer it — writing now
-/// discards their work. The backup does not save them either: that copy
-/// is deliberately from before any edits, so their refinements are not in
-/// it. So the write is refused and the assistant is told to read again.
-/// Targeted edits already work on the live text, so the guard is only
-/// needed for the wholesale path.
+/// Reviewer reproduction (2026-08-13, seventeenth round): when the
+/// approve-time recheck for a parked create card cannot take its copy, it
+/// must still OFFER to take one on the second approval — the offer every
+/// other single-file backup failure carries. Built without it, the
+/// override card ran bare and the file that had appeared was overwritten
+/// with no copy at all.
 #[tokio::test]
-async fn a_whole_file_write_will_not_discard_the_users_own_edits() {
+async fn a_create_card_that_cannot_copy_still_offers_to_retake() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
-        let path = g.join("report.md").to_string_lossy().into_owned();
         vec![
-            // It reads the file...
-            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
-            // ...then tries to rewrite it wholesale from what it read.
             MockTurn::tool_call(
-                "w1",
+                "n1",
                 "write_file",
-                &json!({"path": path, "content": "the assistant's rewrite"}),
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent draft"}),
             ),
-            MockTurn::text("Refused; reading again."),
+            MockTurn::text("Done."),
         ]
     })
     .await;
-    let file = h.grant.path().canonicalize().unwrap().join("report.md");
-    std::fs::write(&file, "the original").unwrap();
+    let file = h.grant.path().canonicalize().unwrap().join("notes.md");
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+    assert!(!file.exists(), "the path starts empty");
 
-    // The read runs unattended; the write parks on a card.
-    h.rt.send_message("tidy up the report").unwrap();
+    h.rt.send_message("write it").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
     let r1 = h.parked_request_id();
 
-    // While the card waits, the user refines the file themselves.
-    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+    // A file appears at the path, and the backup index breaks, so the
+    // approve-time copy cannot be taken.
+    std::fs::write(&file, "the user's own notes").unwrap();
+    std::fs::create_dir_all(session_dir.join("backup-index.json")).unwrap();
 
-    // Approving must NOT overwrite their work.
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the failed copy re-presents the card instead of running bare"
+    );
+    let (_, backup_error) = card_backup(&h, "n1");
+    assert!(backup_error.is_some(), "the card says the copy failed");
+    let rearm = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                call_id,
+                backup_rearm,
+                ..
+            } if call_id == "n1" => Some(*backup_rearm),
+            _ => None,
+        })
+        .expect("the re-presented card was logged");
+    assert!(
+        rearm,
+        "the re-presented card must offer to take a copy on the second \
+         approval; without it the override runs bare and the file that \
+         appeared is overwritten with nothing saved"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, seventeenth round): the same
+/// approve-time recheck must not run in the crash window. A decision
+/// already on disk means the tool MAY have run, so a file at the path can
+/// be the agent's OWN output — copying it would record that draft as the
+/// version from before this task's changes, and a restore would hand it
+/// back as the user's original.
+#[tokio::test]
+async fn a_crash_window_reapprove_does_not_baseline_the_agents_own_draft() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "n1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent draft"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("notes.md");
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved; the tool creates the file; the app dies before the result.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    std::fs::write(&file, "agent draft").unwrap();
+
+    // The card is re-asked and approved again.
     assert_eq!(
         h.user_resolves(Some(&r1), true).await.unwrap(),
         SessionStatus::Idle
     );
+
+    let copies = walkdir_files(&backups);
+    assert!(
+        copies.is_empty(),
+        "the agent's own draft must not be copied as this path's pre-change \
+         version: {copies:?}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The user's 2026-08-13 decision, rebuilt after the seventeenth round
+/// found six ways the tracked version of it went wrong. A whole-file
+/// write is composed from whatever the assistant last read. If the user
+/// has edited the file since — the ordinary case of steering the output
+/// between turns — writing that content discards their edits, and the
+/// copy the backup holds is from before ANY edits, so it does not contain
+/// them either. The call is refused until the assistant reads again.
+///
+/// Asked of the log, not of tracked state: nothing to keep in sync and
+/// nothing another tool can quietly disarm.
+#[tokio::test]
+async fn a_wholesale_write_is_refused_until_the_file_is_read_again() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::text("Read it."),
+            // A new user message later, it rewrites from that old picture.
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("have a look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    // The user refines it themselves, then asks for more.
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+    h.rt.send_message("now tidy it up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::Idle,
+        "the write is refused before any card: there is nothing to approve"
+    );
+
     assert_eq!(
         std::fs::read_to_string(&file).unwrap(),
         "the original, with the user's careful edits",
-        "the user's edits survive a write composed against the version before them"
+        "the user's edits survive"
     );
-
-    // And the assistant is told why, in terms it can act on.
     let refusal = h
         .entries()
         .iter()
@@ -3179,65 +3326,75 @@ async fn a_whole_file_write_will_not_discard_the_users_own_edits() {
         })
         .expect("the write recorded a result");
     assert!(
-        refusal.contains("changed since you last read it"),
-        "the refusal must tell it to read again: {refusal}"
-    );
-    // Its own error type: the transcript renders failed actions by type,
-    // and a bare "failed" for a guard working correctly is worse than
-    // either saying nothing or saying what happened.
-    assert!(
-        refusal.contains("stale_read"),
-        "the refusal needs a type the transcript can name: {refusal}"
+        refusal.contains("unread_overwrite") && refusal.contains("have not read it"),
+        "the refusal must name itself and say what to do: {refusal}"
     );
     h.assert_no_rejections().await;
 }
 
-/// The other half of the same rule: the guard asks whether anything OTHER
-/// than the assistant touched the file. Its own writes are what it knows,
-/// so a second write in the same task must go through untouched — a guard
-/// that blocked it would break ordinary work.
+/// The other side of it: having read the file since the user last spoke,
+/// the assistant writes it without interference. A guard that made the
+/// ordinary path awkward would not be worth having — the previous
+/// attempt refused the assistant's own follow-up work and blamed the user
+/// for it.
 #[tokio::test]
-async fn the_assistants_own_second_write_is_not_blocked() {
+async fn a_wholesale_write_runs_when_the_file_was_read_this_time() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         let path = g.join("report.md").to_string_lossy().into_owned();
         vec![
             MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
-            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "first"})),
-            MockTurn::text("Wrote it."),
-            MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "second"})),
-            MockTurn::text("Wrote it again."),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Done."),
         ]
     })
     .await;
     let file = h.grant.path().canonicalize().unwrap().join("report.md");
     std::fs::write(&file, "the original").unwrap();
 
-    h.rt.send_message("write it").unwrap();
+    h.rt.send_message("tidy it up").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
-        SessionStatus::AwaitingApproval
+        SessionStatus::AwaitingApproval,
+        "read then write in one exchange: the write reaches its card"
     );
     let r1 = h.parked_request_id();
     assert_eq!(
         h.user_resolves(Some(&r1), true).await.unwrap(),
         SessionStatus::Idle
     );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the assistant's rewrite"
+    );
+    h.assert_no_rejections().await;
+}
 
-    h.rt.send_message("now change it again").unwrap();
+/// A file the assistant has never read is not one it holds a stale
+/// picture of, so the rule stays out of the way — writing it blind is a
+/// different thing, covered by the card and the pre-change copy.
+#[tokio::test]
+async fn a_file_never_read_is_written_without_a_refusal() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "fresh"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "whatever was here").unwrap();
+
+    h.rt.send_message("replace it").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
-    );
-    let r2 = h.parked_request_id();
-    assert_eq!(
-        h.user_resolves(Some(&r2), true).await.unwrap(),
-        SessionStatus::Idle
-    );
-    assert_eq!(
-        std::fs::read_to_string(&file).unwrap(),
-        "second",
-        "the assistant's own earlier write must not read as someone else's edit"
     );
     h.assert_no_rejections().await;
 }
@@ -3777,11 +3934,13 @@ async fn a_failed_answer_append_keeps_the_question_open() {
     let recorded = h
         .entries()
         .iter()
-        .filter(|e| matches!(
-            e,
-            SessionEntry::Tool { call_id, result, .. }
-                if call_id == "q1" && result["answers"] == answers
-        ))
+        .filter(|e| {
+            matches!(
+                e,
+                SessionEntry::Tool { call_id, result, .. }
+                    if call_id == "q1" && result["answers"] == answers
+            )
+        })
         .count();
     assert_eq!(recorded, 1, "the answer landed exactly once");
     h.assert_no_rejections().await;
@@ -3819,11 +3978,15 @@ async fn an_unrecordable_forfeit_blocks_the_bare_write() {
     // Card 1 (re-take promised) → re-present; card 2 (bare) → the forfeit
     // record fails, so nothing may run.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle,
         "the failed bookkeeping errors the call and the run moves on"
     );
@@ -3832,11 +3995,13 @@ async fn an_unrecordable_forfeit_blocks_the_bare_write() {
         "original",
         "nothing may run without the forfeit on record"
     );
-    let errored = h.entries().iter().any(|e| matches!(
-        e,
-        SessionEntry::Tool { status: ToolResultStatus::Error, result, .. }
-            if result.to_string().contains("Nothing was changed")
-    ));
+    let errored = h.entries().iter().any(|e| {
+        matches!(
+            e,
+            SessionEntry::Tool { status: ToolResultStatus::Error, result, .. }
+                if result.to_string().contains("Nothing was changed")
+        )
+    });
     assert!(errored, "the model hears an honest bookkeeping error");
     h.assert_no_rejections().await;
 }
@@ -3950,7 +4115,9 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
         })
         .expect("turn 1 took a baseline");
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     h.drain_events();
@@ -4033,7 +4200,9 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
 
     // The re-asked, ordinary-looking card must not silently re-arm.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "the swept baseline re-presents the forfeit card"
     );
@@ -4055,7 +4224,9 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
     // Only now — with "the original can't be restored" acknowledged — does
     // the current (post-crash-window) content become the new baseline.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     let held: Vec<String> = walkdir_files(&session_dir.join("backups"))
@@ -4117,7 +4288,9 @@ async fn failed_backup_blocks_the_write_behind_an_override_card() {
     // fails identically — the write must not run yet. The card comes back
     // promising nothing ("nothing restorable").
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "a failed re-take re-presents instead of executing"
     );
@@ -4151,12 +4324,16 @@ async fn failed_backup_blocks_the_write_behind_an_override_card() {
 
     // b.md walks the same two-card path: promise, honest retry, then run.
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::AwaitingApproval,
         "b.md's re-take fails the same way"
     );
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -4190,7 +4367,9 @@ async fn denied_mutation_leaves_no_backup_copy() {
         SessionStatus::AwaitingApproval
     );
     assert_eq!(
-        h.rt.resolve_approval(None, false, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, false, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
 
@@ -4341,7 +4520,9 @@ async fn shell_command_cards_with_a_tree_clone_and_runs_confined() {
     );
 
     assert_eq!(
-        h.rt.resolve_approval(None, true, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert_eq!(
@@ -4380,7 +4561,9 @@ async fn denied_shell_command_discards_the_tree_clone() {
     );
 
     assert_eq!(
-        h.rt.resolve_approval(None, false, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, false, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert!(
@@ -4428,7 +4611,6 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
                 store.data_root().session_dir(&meta.id),
                 vec![grant.clone()],
             )),
-            seen: Arc::new(SeenFiles::new(store.data_root().session_dir(&meta.id))),
             tmp_dir: store.data_root().tmp_dir(),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
@@ -4511,7 +4693,9 @@ async fn deny_after_restart_discards_the_shell_tree_clone() {
 
     // Deny the restored card — the clone the refused command caused must go.
     assert_eq!(
-        h.rt.resolve_approval(None, false, None, false).await.unwrap(),
+        h.rt.resolve_approval(None, false, None, false)
+            .await
+            .unwrap(),
         SessionStatus::Idle
     );
     assert!(
@@ -4590,7 +4774,10 @@ async fn crash_window_denial_keeps_the_baseline_of_an_executed_write() {
     // not the one resume() just adjusted in memory. Answering on this
     // instance is what made the guard look like it worked for twelve
     // rounds (fourteenth round).
-    assert_eq!(h.user_resolves(None, false).await.unwrap(), SessionStatus::Idle);
+    assert_eq!(
+        h.user_resolves(None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
 
     // The mutation already happened, so its baseline is the only copy of
     // the user's original — declining must not destroy it.

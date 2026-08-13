@@ -1387,43 +1387,6 @@ describe("running a turn", () => {
     await sending;
   });
 
-  it("says why a write was refused for having gone stale", () => {
-    // The refusal is a mechanism between the app and the model, not a
-    // decision for the user — but it lands in the activity trail as a
-    // failed action, and "failed" with no reason for a guard working
-    // correctly is worse than saying what happened.
-    const items = toItems([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 1,
-        content: null,
-        tool_calls: [
-          { id: "w1", name: "write_file", arguments: { path: "/g/report.md" } },
-        ],
-      },
-      {
-        t: "tool",
-        call_id: "w1",
-        ts: 2,
-        name: "write_file",
-        status: "error",
-        result: {
-          error: {
-            type: "stale_read",
-            message: "report.md has changed since you last read it",
-          },
-        },
-      },
-    ] as unknown as SessionEntry[]);
-
-    const action = items.at(-1)?.actions?.[0];
-    expect(action?.status).toBe("error");
-    expect(action?.note).toBe(
-      "nothing was changed — the file had changed since it was read",
-    );
-  });
-
   it("treats a status it does not recognize as not parked", () => {
     // Fourteenth round: the exhaustive switch added for the compile-time
     // check returned `unhandled` at runtime — the status STRING, which is

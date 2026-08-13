@@ -25,12 +25,16 @@ pub(crate) fn schema(props: Value, required: &[&str]) -> Value {
 
 // ---------------------------------------------------------------- read_file
 
+/// The tool whose successful result marks a file as read — named so the
+/// runtime's read-before-overwrite check does not hardcode the string.
+pub const READ_FILE: &str = "read_file";
+
 pub struct ReadFile;
 
 #[async_trait]
 impl Tool for ReadFile {
     fn name(&self) -> &'static str {
-        "read_file"
+        READ_FILE
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Read
@@ -73,9 +77,6 @@ impl Tool for ReadFile {
             std::fs::read_to_string(&path).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
         let offset = opt_u64(&args, "offset").unwrap_or(1).max(1) as usize;
         let limit = opt_u64(&args, "limit").unwrap_or(DEFAULT_READ_LIMIT) as usize;
-        // What the assistant now knows this file to be. Its own writes
-        // update this too, so only someone ELSE's edit makes it stale.
-        ctx.seen.record(&path, &text);
         let total = text.lines().count();
         let body: String = text
             .lines()
@@ -129,6 +130,9 @@ impl Tool for WriteFile {
         // whether the file pre-exists is the backup store's question.
         self.arg_paths(args)
     }
+    fn overwrites_whole_file(&self, args: &Value) -> Option<String> {
+        opt_str(args, "path").map(str::to_string)
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "Write {}",
@@ -157,28 +161,10 @@ impl Tool for WriteFile {
             )));
         }
 
-        // A whole-file write replaces everything with content composed
-        // from the assistant's picture of this file. If someone else has
-        // edited it since that picture was taken — the user, refining the
-        // output — writing now discards their work, and the backup does
-        // not hold it either: that copy is deliberately from before ANY
-        // edits. Targeted edits are already safe (they match against the
-        // live text and fail loudly), so the guard belongs here.
-        if existed && ctx.seen.changed_since_seen(&path) {
-            return Err(ToolError::Stale(format!(
-                "{} has changed since you last read it — someone else has edited it, and \
-                 writing the whole file now would discard their work. Read it again, then \
-                 either write a full replacement based on what is there now, or use \
-                 edit_file to change only the part you mean.",
-                display_name(raw)
-            )));
-        }
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ToolError::Io(e.to_string()))?;
         }
         std::fs::write(&path, content).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
-        ctx.seen.record(&path, content);
         Ok(json!({
             "path": path.to_string_lossy(),
             "action": if existed { "overwrote" } else { "created" },
@@ -276,7 +262,6 @@ impl Tool for EditFile {
             )));
         }
         std::fs::write(&path, &updated).map_err(|e| ToolError::Io(e.to_string()))?;
-        ctx.seen.record(&path, &updated);
         Ok(json!({
             "path": path.to_string_lossy(),
             "replacements": if replace_all { count } else { 1 },
@@ -789,7 +774,6 @@ impl Tool for DeletePath {
 
 #[cfg(test)]
 mod tests {
-    use crate::sandbox::seen::SeenFiles;
     use super::*;
     use crate::sandbox::testutil::MockTrasher;
     use crate::sandbox::{PathGuard, SandboxError};
@@ -814,7 +798,6 @@ mod tests {
                 backups.path().to_path_buf(),
                 vec![grant.path().to_path_buf()],
             )),
-            seen: Arc::new(SeenFiles::new(backups.path().to_path_buf())),
             tmp_dir: backups.path().join("tmp"),
         };
         Fx {

@@ -84,8 +84,13 @@ enum FileRecord {
     /// and every later card degrades to "proceed without backup"
     /// (sixteenth round — the same shape of bug the fifteenth round fixed
     /// for the session log and missed here).
-    #[serde(other)]
-    Unknown,
+    ///
+    /// It keeps the original JSON and writes it back unchanged. Flattening
+    /// it to a literal "unknown" kind on the next save destroyed the other
+    /// build's record and made the file unreadable to THAT build — the
+    /// same bug in the opposite direction (seventeenth round).
+    #[serde(untagged)]
+    Unknown(serde_json::Value),
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -375,7 +380,7 @@ impl BackupStore {
             }
             // A record kind from another build, and no record at all,
             // are treated the same: take a copy before anything changes.
-            Some(FileRecord::Unknown) | None => {}
+            Some(FileRecord::Unknown(_)) | None => {}
         }
 
         let root = self
@@ -1039,11 +1044,7 @@ mod tests {
         // The re-take replaces the Forfeit with a fresh baseline...
         let snapshot = s.snapshot_record(&file);
         std::fs::write(&file, "agent content").unwrap();
-        let taken = s
-            .rearm_backup(&file)
-            .unwrap()
-            
-            .expect("re-armed");
+        let taken = s.rearm_backup(&file).unwrap().expect("re-armed");
         assert!(s.ensure_backup(&file).is_ok(), "the baseline is live");
 
         // ...and undoing it must leave the index as it was found.
@@ -1074,19 +1075,11 @@ mod tests {
 
         s.ensure_backup(&other).unwrap();
         let snapshot = s.snapshot_record(&file); // no record for `file` yet
-        let taken = s
-            .ensure_backup(&file)
-            .unwrap()
-            
-            .expect("baseline taken");
+        let taken = s.ensure_backup(&file).unwrap().expect("baseline taken");
 
         s.restore_record(snapshot).unwrap();
         // `file` is unrecorded again: its next backup is a fresh baseline.
-        let after = s
-            .ensure_backup(&file)
-            .unwrap()
-            
-            .expect("baseline retaken");
+        let after = s.ensure_backup(&file).unwrap().expect("baseline retaken");
         assert!(after.fresh, "the record really was removed");
         assert_ne!(after.id, taken.id);
         // Another path's record is untouched.
@@ -1231,7 +1224,10 @@ mod tests {
         s.ensure_backup(&ours).unwrap().unwrap();
         clear(data.path());
 
-        for (path, what) in [(&theirs, "the user's own file"), (&ours, "a file the task made")] {
+        for (path, what) in [
+            (&theirs, "the user's own file"),
+            (&ours, "a file the task made"),
+        ] {
             let err = s.ensure_backup(path).unwrap_err().to_string();
             assert!(
                 err.contains("the copy taken earlier in this task"),
@@ -1290,6 +1286,22 @@ mod tests {
             .expect("the baseline from before the upgrade is still usable");
         assert_eq!(again.id, taken.id);
         assert!(!again.fresh, "it is the same copy, not a re-clone");
+
+        // And the unknown record is written back as it was found, once
+        // something makes this build SAVE the index. Rewriting it as a kind
+        // of this build's invention destroys the other build's record and
+        // makes the file unreadable to it in turn (seventeenth round).
+        let other = grant.path().canonicalize().unwrap().join("other.md");
+        std::fs::write(&other, "another file").unwrap();
+        s.ensure_backup(&other).unwrap().expect("saves the index");
+
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            after["files"]["/gone/notes.md"],
+            serde_json::json!({"kind": "created_by_session"}),
+            "a record from another build must survive this build touching the index"
+        );
     }
 
     /// The whole reason the exemption was deleted: a record kind this

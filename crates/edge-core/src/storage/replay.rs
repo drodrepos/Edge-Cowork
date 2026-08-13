@@ -841,10 +841,7 @@ mod tests {
         match replay(&entries).pending {
             Some(PendingInteraction::Approval(a)) => {
                 assert_eq!(a.request_id, "r2", "the re-presented card wins");
-                assert!(
-                    a.backup_error.is_some(),
-                    "its warning survives the restart"
-                );
+                assert!(a.backup_error.is_some(), "its warning survives the restart");
                 assert!(a.backup_rearm);
                 assert!(a.decided.is_none());
             }
