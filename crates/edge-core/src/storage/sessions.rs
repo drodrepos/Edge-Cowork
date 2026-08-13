@@ -235,15 +235,22 @@ pub enum SessionEntry {
         /// a refused shell command's full-folder copy from lingering.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         backup_fresh: bool,
-        /// True when THIS request's backup computation recorded the target
-        /// as created by the session (it did not exist yet). Persisted for
-        /// the same reason as `backup_fresh`: a deny after a restart has to
+        /// The resolved path THIS request's backup computation recorded as
+        /// created by the session (it did not exist yet). Persisted for the
+        /// same reason as `backup_fresh`: a cleanup after a restart has to
         /// take that record back, or the path stays exempt from every later
         /// backup and a file the user creates there is overwritten
-        /// unprotected. Absent reads as false — the conservative side,
-        /// since removing a record another request wrote would be worse.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        backup_created: bool,
+        /// unprotected. Absent reads as "recorded nothing" — the
+        /// conservative side, since removing a record another request wrote
+        /// would be worse.
+        ///
+        /// The path rather than a flag: re-deriving the target at cleanup
+        /// time went back through the guard, which fails once a grant is
+        /// revoked or a folder moves, and the cleanup was silently skipped
+        /// with it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        backup_created: Option<String>,
         /// Set when the backup could not be taken. Approving a card that
         /// carries this is the explicit "proceed without backup" override —
         /// the write is otherwise blocked, never silently unprotected.
@@ -523,40 +530,42 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Read the full log: the raw lines kept, paired with the entries
-    /// parsed from those SAME lines. A torn FINAL line (crash mid-append)
-    /// is dropped; corruption anywhere else is an error — that log needs
-    /// attention, not silent repair; blank lines are skipped.
+    /// Read the log file. Only an absent log means "no such session":
+    /// reporting EACCES or EIO as NotFound tells the user a session that
+    /// is right there in the sidebar does not exist, and the natural next
+    /// move — delete it and start over — destroys a log that was never
+    /// lost (thirteenth round).
+    fn read_log_raw(&self, id: &str) -> Result<String, StorageError> {
+        fs::read_to_string(self.log_path(id)).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => StorageError::NotFound(id.to_string()),
+            _ => StorageError::Io(e),
+        })
+    }
+
+    /// The ONE definition of what a log line means: blank lines skipped, a
+    /// torn FINAL line (crash mid-append) dropped, corruption anywhere else
+    /// an error — that log needs attention, not silent repair.
     ///
-    /// ONE definition on purpose. `branch()` needs both halves (it copies
-    /// bytes verbatim but cuts by parsed entry) and used to carry a hand
-    /// copy of this loop; two readers of the same log drifting apart is
-    /// the bug class the eleventh and twelfth rounds were spent on
-    /// (thirteenth round).
-    fn read_log(&self, id: &str) -> Result<(Vec<String>, Vec<SessionEntry>), StorageError> {
-        let raw = fs::read_to_string(self.log_path(id)).map_err(|e| {
-            // Only an absent log means "no such session". Reporting EACCES
-            // or EIO as NotFound tells the user a session that is right
-            // there in the sidebar does not exist, and the natural next
-            // move — delete it and start over — destroys a log that was
-            // never lost (thirteenth round).
-            match e.kind() {
-                std::io::ErrorKind::NotFound => StorageError::NotFound(id.to_string()),
-                _ => StorageError::Io(e),
-            }
-        })?;
+    /// Hands each kept line and its parsed entry to `keep`, rather than
+    /// returning both, so callers pay only for what they use: `entries()`
+    /// runs on every runtime rebuild and every transcript read and wants
+    /// the entries alone, while `branch()` needs the bytes too (it copies
+    /// them verbatim but cuts by parsed entry). Returning both allocated a
+    /// second full copy of the log on the hot path (fourteenth round);
+    /// hand-copying the loop instead let the two readers drift, which is
+    /// the bug class the eleventh and twelfth rounds were spent on.
+    fn parse_log<'a>(
+        id: &str,
+        raw: &'a str,
+        mut keep: impl FnMut(&'a str, SessionEntry),
+    ) -> Result<(), StorageError> {
         let lines: Vec<&str> = raw.lines().collect();
-        let mut kept = Vec::with_capacity(lines.len());
-        let mut entries = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<SessionEntry>(line) {
-                Ok(e) => {
-                    kept.push((*line).to_string());
-                    entries.push(e);
-                }
+                Ok(e) => keep(line, e),
                 Err(_) if i == lines.len() - 1 => {
                     tracing::warn!(session = id, "dropping torn final log line");
                     break;
@@ -569,12 +578,15 @@ impl SessionStore {
                 }
             }
         }
-        Ok((kept, entries))
+        Ok(())
     }
 
-    /// The parsed half of [`SessionStore::read_log`].
+    /// Read the full log.
     pub fn entries(&self, id: &str) -> Result<Vec<SessionEntry>, StorageError> {
-        Ok(self.read_log(id)?.1)
+        let raw = self.read_log_raw(id)?;
+        let mut out = Vec::new();
+        Self::parse_log(id, &raw, |_, e| out.push(e))?;
+        Ok(out)
     }
 
     /// Rename a session. A title the user typed is theirs to keep, so this
@@ -645,11 +657,19 @@ impl SessionStore {
         // spaces cannot desynchronize under a concurrent append (twelfth
         // round: a second read could see more lines than the first and
         // index out of bounds, or copy a torn fragment into the child).
-        // read_log() is the single definition of what a log line means —
+        // parse_log() is the single definition of what a log line means —
         // missing log, torn final line, blank lines, corruption — so a
         // branch can never read the parent by a different rule than the
-        // transcript does.
-        let (raw_lines, entries) = self.read_log(parent_id)?;
+        // transcript does. Both halves come from ONE read, so the raw and
+        // parsed index spaces cannot desynchronize under a concurrent
+        // append (twelfth round).
+        let raw = self.read_log_raw(parent_id)?;
+        let mut raw_lines: Vec<&str> = Vec::new();
+        let mut entries: Vec<SessionEntry> = Vec::new();
+        Self::parse_log(parent_id, &raw, |line, e| {
+            raw_lines.push(line);
+            entries.push(e);
+        })?;
 
         let cut = entries
             .iter()
@@ -1054,7 +1074,7 @@ mod tests {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: false,
+                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,

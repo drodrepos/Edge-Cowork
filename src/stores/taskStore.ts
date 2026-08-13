@@ -717,8 +717,15 @@ export function isParkedStatus(status: SessionStatus): boolean {
       // clean and silently degraded to "idle", rendering a session that
       // is blocked on the user as finished, with no card and no reload
       // affordance (thirteenth round).
+      // The compile-time check is the point; the runtime value is a
+      // string the bundle does not know, and the honest answer for it is
+      // "not parked". Returning `unhandled` returned that string, which is
+      // truthy — so an unknown status rendered as permanently parked, with
+      // a reload affordance that could never produce a card (fourteenth
+      // round: the fix for a silent-idle bug shipped a silent-parked one).
       const unhandled: never = status;
-      return unhandled;
+      void unhandled;
+      return false;
     }
   }
 }

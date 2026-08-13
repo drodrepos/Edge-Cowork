@@ -114,7 +114,9 @@ pub enum Backed {
 impl Backed {
     /// The clone protecting the path, if there is one. `None` means the
     /// path carries the created-by-session record instead — there was no
-    /// original to protect.
+    /// original to protect. Test-only: production matches on the variants,
+    /// because which one it is decides what a denial must undo.
+    #[cfg(test)]
     pub fn clone_taken(self) -> Option<BackupOutcome> {
         match self {
             Backed::Clone(outcome) => Some(outcome),
@@ -208,8 +210,10 @@ impl BackupStore {
     }
 
     /// Back up `file` ahead of a mutation, according to what the index
-    /// knows. Returns `None` when there is nothing to protect (the file
-    /// does not pre-exist, or the session itself created it) and an error
+    /// knows. Returns [`Backed::Created`] when there is nothing to protect
+    /// (the file does not pre-exist, or the session itself created it) —
+    /// its `fresh` says whether THIS call wrote that record, which is what
+    /// a denial needs to take it back — and an error
     /// when a baseline was taken but is gone (cleared or expired): the
     /// mutation must then go through the "proceed without backup" card —
     /// running silently unprotected and re-cloning mutated content as the
@@ -435,7 +439,15 @@ impl BackupStore {
         index
             .files
             .insert(key, FileRecord::BackedUp { id: id.clone() });
-        self.save_index(&index)?;
+        if let Err(e) = self.save_index(&index) {
+            // The clone exists but nothing will ever name it: the card
+            // this error produces carries no backup_id, so no denial can
+            // discard it and it would sit out the 30-day retention — a
+            // copy of a file the user may be about to refuse (fourteenth
+            // round). Same rule as the failed-attempt cleanup above.
+            let _ = std::fs::remove_dir_all(self.dir.join(&unit));
+            return Err(e);
+        }
         Ok(Backed::Clone(BackupOutcome { id, fresh: true }))
     }
 
@@ -501,11 +513,29 @@ impl BackupStore {
             }
             parent = p.parent();
         }
-        if let Ok(mut index) = self.load_index() {
-            index
-                .files
-                .retain(|_, r| !matches!(r, FileRecord::BackedUp { id: rid } if rid == id));
-            let _ = self.save_index(&index);
+        // Best-effort, but never silent: if the record cannot be updated
+        // the clone is gone while the index still points at it, and the
+        // path's next mutation meets the "cleared or expired" card with
+        // nothing saying why (fourteenth round — the sibling cleanup two
+        // lines up in the caller already logged this same fault).
+        match self.load_index() {
+            Ok(mut index) => {
+                index
+                    .files
+                    .retain(|_, r| !matches!(r, FileRecord::BackedUp { id: rid } if rid == id));
+                if let Err(e) = self.save_index(&index) {
+                    tracing::warn!(
+                        backup = id,
+                        error = %e,
+                        "discarded a clone but could not update the backup index"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(
+                backup = id,
+                error = %e,
+                "discarded a clone but could not read the backup index to forget it"
+            ),
         }
     }
 }
@@ -954,6 +984,48 @@ mod tests {
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, content).unwrap();
         (grant, file)
+    }
+
+    /// Reviewer reproduction (2026-08-13, fourteenth round): the freshly
+    /// minted unit was removed when the CLONE failed, but not when the
+    /// index write failed after it. The call then returns an error, the
+    /// card it produces carries no backup id, and no denial can ever
+    /// discard the copy — a full copy of a file the user may be about to
+    /// refuse, sitting out the retention window.
+    #[test]
+    fn a_clone_whose_index_write_fails_leaves_nothing_behind() {
+        let data = TempDir::new().unwrap();
+        let (grant, file) = grant_with_file("private.md", "the user's file");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+        let session_dir = data.path().join("S1");
+        std::fs::create_dir_all(session_dir.join("backups")).unwrap();
+
+        // The index is readable, the backups folder is writable, but the
+        // session folder cannot take the atomic write's temp file.
+        let set_mode = |mode: u32| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut p = std::fs::metadata(&session_dir).unwrap().permissions();
+                p.set_mode(mode);
+                std::fs::set_permissions(&session_dir, p).unwrap();
+            }
+        };
+        set_mode(0o555);
+        let failed = s.ensure_backup(&file).is_err();
+        set_mode(0o755);
+
+        assert!(failed, "the index write really did fail (not as root)");
+        let leftovers: Vec<_> = walkdir::WalkDir::new(session_dir.join("backups"))
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.path().to_path_buf())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a clone nothing can ever name must not survive its own failure: {leftovers:?}"
+        );
     }
 
     /// Thirteenth round: snapshot/restore were the only public methods with

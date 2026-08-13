@@ -36,6 +36,7 @@ impl Trasher for GraveyardTrasher {
 }
 
 struct Harness {
+    mode: PermissionMode,
     grant: TempDir,
     _data: TempDir,
     _graveyard: TempDir,
@@ -89,6 +90,7 @@ impl Harness {
         );
 
         Self {
+            mode,
             grant,
             _data: data,
             _graveyard: graveyard,
@@ -138,6 +140,26 @@ impl Harness {
         .unwrap();
         self._graveyard = graveyard;
         self.events = rx;
+    }
+
+    /// Answer a card the way production does. Every user action is its
+    /// own Tauri command, and every command calls `build_runtime`, so the
+    /// runtime that resolves a card is NEVER the one that presented it.
+    /// Calling two actions on a single runtime instance tests a sequence
+    /// the app cannot perform: that is how a crash-window guard living in
+    /// resume()'s in-memory card passed for twelve rounds while production
+    /// deleted the user's only pre-mutation copy (fourteenth round).
+    /// Reach for this rather than a bare `rt.resolve_approval` whenever a
+    /// test spans more than one user action.
+    async fn user_resolves(
+        &mut self,
+        request_id: Option<&str>,
+        approved: bool,
+    ) -> Result<SessionStatus, edge_core::agent::runtime::RuntimeError> {
+        self.reload(self.mode);
+        self.rt
+            .resolve_approval(request_id, approved, None, false)
+            .await
     }
 
     fn grant_path(&self, rel: &str) -> String {
@@ -712,7 +734,7 @@ async fn crash_window_read_reruns_silently() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: false,
+                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -814,7 +836,7 @@ async fn crash_window_write_reasks_the_user() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: false,
+                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -910,7 +932,7 @@ async fn crash_window_denied_completes_the_record() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: false,
+                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -1331,7 +1353,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         paused_after: None,
         backup_id: None,
         backup_fresh: false,
-        backup_created: false,
+        backup_created: None,
         backup_error: None,
         backup_rearm: false,
         escalation: None,
@@ -1364,7 +1386,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         paused_after: Some(20),
         backup_id: None,
         backup_fresh: false,
-        backup_created: false,
+        backup_created: None,
         backup_error,
         backup_rearm: false,
         escalation: None,
@@ -1498,7 +1520,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
             paused_after: None,
             backup_id: None,
             backup_fresh: false,
-            backup_created: false,
+            backup_created: None,
             backup_error: None,
             backup_rearm: false,
             escalation: None,
@@ -1563,7 +1585,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: false,
+                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -2812,6 +2834,226 @@ async fn a_forfeit_survives_a_failed_approve_and_its_denial() {
     h.assert_no_rejections().await;
 }
 
+/// Reviewer reproduction (2026-08-13, fourteenth xhigh round): an
+/// approve-time re-take can write a created-by-session record, and the
+/// log never learns the path — the card was logged before the re-take
+/// ran. If the process then dies before the tool result, the re-asked
+/// card carries no trace of that record and no denial could take it
+/// back, so the path stayed exempt from backups forever. The cleanup is
+/// therefore derived from the call and the filesystem, not from what the
+/// card remembers: a record for a path with no file is a lie whoever
+/// wrote it.
+#[tokio::test]
+async fn a_denial_clears_a_created_record_the_card_never_knew_about() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("ghost.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call(
+                "g1",
+                "write_file",
+                &json!({"path": path, "content": "agent draft"}),
+            ),
+            MockTurn::text("Declined."),
+            MockTurn::tool_call(
+                "g2",
+                "write_file",
+                &json!({"path": path, "content": "agent revision"}),
+            ),
+            MockTurn::text("Asked again."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("ghost.md");
+
+    // Card time with an unreadable index: the computation records nothing,
+    // so the card's log entry carries no created path at all — the shape
+    // an approve-time re-take's record is invisible in.
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
+    std::fs::create_dir_all(session_dir.join("backup-index.json")).unwrap();
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    std::fs::remove_dir(session_dir.join("backup-index.json")).unwrap();
+
+    // Now the record appears — as a re-take would write it — with nothing
+    // in the log naming it.
+    let side = BackupStore::new(session_dir.clone(), vec![h.grant.path().to_path_buf()]);
+    side.ensure_backup(&file).unwrap();
+    assert!(!file.exists(), "nothing was created");
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), false).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The user creates the file themselves; the agent's next write to it
+    // must be backed up.
+    std::fs::write(&file, "the user's own ghost").unwrap();
+    h.rt.send_message("now revise it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let (backup_id, backup_error) = card_backup(&h, "g2");
+    assert_eq!(backup_error, None, "nothing should have gone wrong");
+    let backup_id = backup_id.expect(
+        "a created-by-session record for a path with no file is a lie and \
+         must not survive the denial, whoever wrote it",
+    );
+    assert_clone_holds(&h, &backup_id, "the user's own ghost");
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, fourteenth xhigh round): the mirror
+/// of the crash-window clone rule, for the created-by-session record. A
+/// deny in the crash window used to call forget_created for a file the
+/// agent HAD created, so the agent's own first draft was cloned as "the
+/// user's original" on the next edit and a later restore would hand the
+/// user agent-written text as their own content.
+#[tokio::test]
+async fn a_crash_window_denial_keeps_the_record_of_a_real_creation() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("draft.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call(
+                "k1",
+                "write_file",
+                &json!({"path": path, "content": "agent draft"}),
+            ),
+            MockTurn::text("Done."),
+            MockTurn::tool_call(
+                "k2",
+                "write_file",
+                &json!({"path": path, "content": "agent revision"}),
+            ),
+            MockTurn::text("Again."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().join("draft.md");
+
+    h.rt.send_message("make a draft").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // The approval lands and the creation RUNS, but the app dies before
+    // the tool result is appended: the crash window.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    std::fs::write(&file, "agent draft").unwrap();
+
+    // On relaunch the card is re-asked and the user, unsure, declines.
+    assert_eq!(
+        h.user_resolves(Some(&r1), false).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The record must have SURVIVED: the session really did create this
+    // file, so its later revisions are agent drafts, never originals.
+    h.rt.send_message("revise it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let (backup_id, backup_error) = card_backup(&h, "k2");
+    assert_eq!(backup_error, None);
+    assert_eq!(
+        backup_id, None,
+        "the agent's own draft must never be cloned as the user's original; \
+         a backup here means the crash-window denial erased a truthful record"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, fourteenth xhigh round): the
+/// created-by-session record is written BEFORE the mutation runs, so a
+/// mutation that fails leaves a record claiming a creation that never
+/// happened — and that record exempts the path from every later backup.
+/// The thirteenth round applied the take-back on denial only, so nothing
+/// covered a failed execution.
+#[tokio::test]
+async fn a_failed_creation_takes_back_its_own_record() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("locked/report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call(
+                "f1",
+                "write_file",
+                &json!({"path": path, "content": "agent draft"}),
+            ),
+            MockTurn::text("Could not write."),
+            MockTurn::tool_call(
+                "f2",
+                "write_file",
+                &json!({"path": path, "content": "agent revision"}),
+            ),
+            MockTurn::text("Asked again."),
+        ]
+    })
+    .await;
+    // A directory the write cannot create into: the card's backup
+    // computation records the creation, then the write itself fails.
+    let dir = h.grant.path().join("locked");
+    std::fs::create_dir(&dir).unwrap();
+    let set_mode = |mode: u32| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&dir).unwrap().permissions();
+            perms.set_mode(mode);
+            std::fs::set_permissions(&dir, perms).unwrap();
+        }
+    };
+    set_mode(0o555);
+
+    h.rt.send_message("write the report").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    // Approved — and the write fails, so nothing is created.
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        !dir.join("report.md").exists(),
+        "the write really did fail (this test cannot run as root)"
+    );
+
+    // The user fixes the folder and writes the file themselves.
+    set_mode(0o755);
+    std::fs::write(dir.join("report.md"), "the user's own report").unwrap();
+
+    // The agent's next write must be backed up: a leftover record from the
+    // creation that never happened would exempt the path silently.
+    h.rt.send_message("now revise it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let (backup_id, backup_error) = card_backup(&h, "f2");
+    assert_eq!(backup_error, None, "nothing should have gone wrong");
+    let backup_id = backup_id.expect(
+        "the user's own file must be cloned before the agent overwrites it; \
+         no backup means the failed creation left its record behind",
+    );
+    assert_clone_holds(&h, &backup_id, "the user's own report");
+    h.assert_no_rejections().await;
+}
+
 /// Reviewer reproduction (2026-08-12, thirteenth xhigh round): the undo
 /// for a failed decision append was hung off "a clone was taken", but an
 /// approve-time re-take of a path whose file is GONE takes no clone — it
@@ -2878,31 +3120,13 @@ async fn a_failed_approve_undoes_a_retake_that_took_no_clone() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let (backup_id, backup_error) = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::ApprovalRequest {
-                call_id,
-                backup_id,
-                backup_error,
-                ..
-            } if call_id == "n2" => Some((backup_id.clone(), backup_error.clone())),
-            _ => None,
-        })
-        .expect("the second write parked on a card");
+    let (backup_id, backup_error) = card_backup(&h, "n2");
     assert_eq!(backup_error, None, "nothing should have gone wrong");
     let backup_id = backup_id.expect(
         "the re-take's created-by-session record must have been undone with \
          the failed approval; left behind, it exempts the path from backups",
     );
-    let clone = session_dir.join("backups").join(&backup_id);
-    assert_eq!(
-        std::fs::read_to_string(&clone).unwrap(),
-        "the user's own draft",
-        "the restorable copy is the USER's content"
-    );
+    assert_clone_holds(&h, &backup_id, "the user's own draft");
     h.assert_no_rejections().await;
 }
 
@@ -2963,36 +3187,13 @@ async fn a_denied_creation_still_protects_the_users_own_file() {
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    let (backup_id, backup_error) = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::ApprovalRequest {
-                call_id,
-                backup_id,
-                backup_error,
-                ..
-            } if call_id == "c2" => Some((backup_id.clone(), backup_error.clone())),
-            _ => None,
-        })
-        .expect("the second write parked on a card");
+    let (backup_id, backup_error) = card_backup(&h, "c2");
     assert_eq!(backup_error, None, "nothing should have gone wrong");
     let backup_id = backup_id.expect(
         "the user's own file must be backed up before the agent changes it; \
          no backup here means the denied creation left the path exempt",
     );
-    let clone = h
-        .store
-        .data_root()
-        .session_dir(&h.session_id)
-        .join("backups")
-        .join(&backup_id);
-    assert_eq!(
-        std::fs::read_to_string(&clone).unwrap(),
-        "the user's own notes",
-        "the restorable copy is the USER's content"
-    );
+    assert_clone_holds(&h, &backup_id, "the user's own notes");
     h.assert_no_rejections().await;
 }
 
@@ -3415,7 +3616,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 paused_after: None,
                 backup_id: Some(baseline_id),
                 backup_fresh: false,
-                backup_created: false,
+                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -3628,6 +3829,42 @@ async fn denied_mutation_leaves_no_backup_copy() {
     // And a later APPROVED mutation still gets a correct fresh baseline.
     h.rt.send_message("try again").unwrap();
     h.assert_no_rejections().await;
+}
+
+/// The newest card for `call_id`, as its log entry recorded it: the clone
+/// it took and the error it carried. One definition — two tests had
+/// hand-copied the same rev()/find_map and the same assertions, and hand
+/// copies drift on their comments first and their assertions next
+/// (fourteenth round).
+fn card_backup(h: &Harness, call_id: &str) -> (Option<String>, Option<String>) {
+    h.entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                call_id: id,
+                backup_id,
+                backup_error,
+                ..
+            } if id == call_id => Some((backup_id.clone(), backup_error.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no card was logged for {call_id}"))
+}
+
+/// Assert the clone `backup_id` names holds exactly `content`.
+fn assert_clone_holds(h: &Harness, backup_id: &str, content: &str) {
+    let clone = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups")
+        .join(backup_id);
+    assert_eq!(
+        std::fs::read_to_string(&clone).unwrap(),
+        content,
+        "the restorable copy holds the wrong content"
+    );
 }
 
 fn walkdir_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -3956,17 +4193,18 @@ async fn crash_window_denial_keeps_the_baseline_of_an_executed_write() {
         .join("backups");
     assert!(!walkdir_files(&backups).is_empty(), "baseline was captured");
 
-    // Relaunch: resume re-asks because a write's outcome is unknown. The
-    // user, unsure whether it ran, declines.
+    // Relaunch: resume re-asks because a write's outcome is unknown.
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(
         h.rt.resume().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
-    assert_eq!(
-        h.rt.resolve_approval(None, false, None, false).await.unwrap(),
-        SessionStatus::Idle
-    );
+    // The user, unsure whether it ran, declines — and that click is its
+    // OWN Tauri command, so it lands in a runtime rebuilt from the log,
+    // not the one resume() just adjusted in memory. Answering on this
+    // instance is what made the guard look like it worked for twelve
+    // rounds (fourteenth round).
+    assert_eq!(h.user_resolves(None, false).await.unwrap(), SessionStatus::Idle);
 
     // The mutation already happened, so its baseline is the only copy of
     // the user's original — declining must not destroy it.

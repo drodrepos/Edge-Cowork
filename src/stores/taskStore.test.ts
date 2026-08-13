@@ -7,7 +7,12 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
-import type { AgentEvent, AskUserArgs, SessionEntry } from "@/ipc/types";
+import type {
+  AgentEvent,
+  AskUserArgs,
+  SessionEntry,
+  SessionStatus,
+} from "@/ipc/types";
 
 vi.mock("@/ipc/commands", () => ({
   getTranscript: vi.fn(),
@@ -20,6 +25,7 @@ vi.mock("@/ipc/commands", () => ({
 
 import * as api from "@/ipc/commands";
 import {
+  isParkedStatus,
   mergeLiveActions,
   needsCardReload,
   toItems,
@@ -1281,6 +1287,18 @@ describe("running a turn", () => {
     expect(
       (api.answerQuestion as Mock).mock.calls[0][2].questions[0].multi_select,
     ).toBe(false);
+  });
+
+  it("treats a status it does not recognize as not parked", () => {
+    // Fourteenth round: the exhaustive switch added for the compile-time
+    // check returned `unhandled` at runtime — the status STRING, which is
+    // truthy. An engine newer than the bundle (a dev run against a rebuilt
+    // core) then rendered as permanently parked, with a reload affordance
+    // that could never produce a card. The compile check is the point; the
+    // runtime answer for an unknown status is "not parked".
+    const unknown = "awaiting_grant" as unknown as SessionStatus;
+    expect(isParkedStatus(unknown)).toBe(false);
+    expect(needsCardReload(unknown, null, null)).toBe(false);
   });
 
   it("drops a click aimed at a card that is no longer open", async () => {
