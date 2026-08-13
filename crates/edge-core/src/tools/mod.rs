@@ -30,6 +30,13 @@ pub enum ToolError {
     Io(String),
     #[error("{0}")]
     Failed(String),
+    /// The file changed since the assistant last read it, so a whole-file
+    /// write would discard someone else's edits. Its own type because the
+    /// transcript renders failed actions by type, and "failed" with no
+    /// reason is worse than either saying nothing or saying what happened
+    /// — the same reason the backup-bookkeeping failure has one.
+    #[error("{0}")]
+    Stale(String),
 }
 
 impl ToolError {
@@ -40,6 +47,7 @@ impl ToolError {
             ToolError::Sandbox(_) => "outside_working_folders",
             ToolError::Io(_) => "io_error",
             ToolError::Failed(_) => "failed",
+            ToolError::Stale(_) => "stale_read",
         };
         serde_json::json!({"error": {"type": kind, "message": self.to_string()}})
     }

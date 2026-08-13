@@ -165,7 +165,7 @@ impl Tool for WriteFile {
         // edits. Targeted edits are already safe (they match against the
         // live text and fail loudly), so the guard belongs here.
         if existed && ctx.seen.changed_since_seen(&path) {
-            return Err(ToolError::Failed(format!(
+            return Err(ToolError::Stale(format!(
                 "{} has changed since you last read it — someone else has edited it, and \
                  writing the whole file now would discard their work. Read it again, then \
                  either write a full replacement based on what is there now, or use \

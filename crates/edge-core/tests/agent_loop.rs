@@ -3182,6 +3182,13 @@ async fn a_whole_file_write_will_not_discard_the_users_own_edits() {
         refusal.contains("changed since you last read it"),
         "the refusal must tell it to read again: {refusal}"
     );
+    // Its own error type: the transcript renders failed actions by type,
+    // and a bare "failed" for a guard working correctly is worse than
+    // either saying nothing or saying what happened.
+    assert!(
+        refusal.contains("stale_read"),
+        "the refusal needs a type the transcript can name: {refusal}"
+    );
     h.assert_no_rejections().await;
 }
 
