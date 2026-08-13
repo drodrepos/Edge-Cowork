@@ -31,9 +31,18 @@ pub const WRITE_FILE: &str = "write_file";
 /// The result field carrying the digest of a whole file the tool has just
 /// shown to, or written for, the model. The runtime reads it back off the
 /// log to answer "is this file still the one the assistant saw" — see
-/// [`crate::digest`]. Present ONLY when the tool knows the file entire: a
-/// truncated or offset read shows part of a file, and a part is not
-/// something a whole-file write may be composed from.
+/// [`crate::digest`]. Present ONLY when the tool has seen the file
+/// entire: a truncated or offset read shows part of a file, and a part is
+/// not something a whole-file write may be composed from.
+///
+/// It is the digest of the file's RAW BYTES, so it answers exactly one
+/// question: has anything changed this file since. It does not say the
+/// model was shown those bytes — `read_file` renders line-numbered text,
+/// which drops carriage returns and any missing final newline — so a
+/// model that writes back what it was shown can still change a CRLF file
+/// to LF with this check satisfied. That is a faithfulness question for
+/// write_file, not a staleness one, and it is recorded as open rather
+/// than papered over here (twenty-first round).
 pub const DIGEST: &str = "digest";
 
 /// The tools whose results the read-before-overwrite rule reads.

@@ -3671,6 +3671,24 @@ async fn a_blind_write_is_refused_when_the_file_changed_under_the_card() {
         "the original, with the user's careful edits",
         "a blind write must not overwrite an edit made while its card waited"
     );
+    // And for the right reason: unchanged bytes alone would also hold if
+    // the write simply failed (twenty-first round).
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        refusal.contains("stale_overwrite")
+            && refusal.contains("has changed since this was proposed"),
+        "the guard fired and said why: {refusal}"
+    );
     h.assert_no_rejections().await;
 }
 
@@ -3871,6 +3889,58 @@ async fn an_edit_leaves_the_read_speaking_for_what_was_seen() {
     h.assert_no_rejections().await;
 }
 
+/// Reviewer reproduction (2026-08-13, twenty-first round): the
+/// crash-window question read the call's CONTENT before it read the file,
+/// so a malformed write_file answered "cannot tell" where it should have
+/// answered a flat no — and the caller's conservative reading of "cannot
+/// tell" recorded a forfeit against a path the write never touched, which
+/// forces every later change there onto the "nothing restorable" card.
+#[tokio::test]
+async fn a_malformed_write_earns_no_forfeit_in_the_crash_window() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            // `content` as a number: the call is rejected on execution.
+            MockTurn::tool_call(
+                "n1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": 12345}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("notes.md");
+    assert!(!file.exists(), "the path starts empty");
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved, then the app dies before the tool runs. Nothing appears at
+    // the path, because the call could never have written anything.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        index_kind(&h, &file),
+        None,
+        "a call that wrote nothing must not forfeit the path's future backups"
+    );
+    h.assert_no_rejections().await;
+}
+
 /// Reviewer reproduction (2026-08-13, twentieth round): the partial branch
 /// refused a file it could not read, while the documented rule — and the
 /// other branch — let one through. The model would read (same I/O error),
@@ -3901,12 +3971,25 @@ async fn an_unreadable_file_is_left_to_the_write_to_report() {
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
 
     // Then the file becomes unreadable, so the check cannot see it at all.
+    // Mode 000 does not stop root reading, so under root this would assert
+    // the right outcome for the wrong reason (twenty-first round).
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    // Restored by Drop, so a failing assertion cannot leave the fixture
+    // unreadable and break the TempDir cleanup that reports it.
+    struct Unreadable(std::path::PathBuf);
+    impl Drop for Unreadable {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+        }
+    }
     std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let _restore = Unreadable(file.clone());
+
     h.rt.send_message("rewrite it").unwrap();
-    let status = h.rt.run_until_blocked().await.unwrap();
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(
-        status,
+        h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval,
         "an unreadable file is the write's error to report, not a refusal to loop on"
     );

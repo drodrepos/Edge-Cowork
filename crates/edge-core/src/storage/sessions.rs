@@ -595,34 +595,44 @@ impl SessionStore {
     /// one entry; parsing the entire session for it, twice per carded
     /// write, was megabytes of work per click (twentieth round).
     ///
-    /// Same torn-final-line rule as [`SessionStore::parse_log`] — a crash
+    /// Same torn-final-line rule as [`SessionStore::parse_log`]: a crash
     /// mid-append leaves a partial last line, which is dropped rather than
-    /// reported as corruption — and the same treatment of corruption
-    /// anywhere else. It differs in ONE way, deliberately: a corrupt line
-    /// OLDER than the match is never reached, so a question this can
-    /// answer is answered even when the far past of the log is damaged.
+    /// reported as corruption, and corruption anywhere else is an error.
+    /// "Last" is decided over RAW lines, as `parse_log` decides it — over
+    /// blank-filtered lines the two readers disagreed about a torn line
+    /// followed by a blank one (twenty-first round).
+    ///
+    /// Unlike `parse_log` it stops at the first match, so a corrupt line
+    /// older than the match is not reached. That is a consequence of
+    /// scanning backwards, not a robustness guarantee: in this build every
+    /// caller has already read the whole log through `entries`, which
+    /// fails closed on that same line.
     pub fn last_entry_matching(
         &self,
         id: &str,
         want: impl Fn(&SessionEntry) -> bool,
     ) -> Result<Option<SessionEntry>, StorageError> {
         let raw = self.read_log_raw(id)?;
-        let lines: Vec<(usize, &str)> = raw
-            .lines()
-            .enumerate()
-            .filter(|(_, l)| !l.trim().is_empty())
-            .collect();
-        let last = lines.len().saturating_sub(1);
-        for (nth, (i, line)) in lines.iter().enumerate().rev() {
+        // No vector: `Lines` reverses on its own, and knowing whether a
+        // line is the last one does not need an entry per line on a log
+        // that holds the full text of every file the session has read
+        // (the same reasoning as `parse_log`'s peek).
+        let total = raw.lines().count();
+        let mut nth = total;
+        for line in raw.lines().rev() {
+            nth -= 1;
+            if line.trim().is_empty() {
+                continue;
+            }
             match serde_json::from_str::<SessionEntry>(line) {
                 Ok(e) if want(&e) => return Ok(Some(e)),
                 Ok(_) => {}
-                Err(_) if nth == last => {
+                Err(_) if nth + 1 == total => {
                     tracing::warn!(session = id, "dropping torn final log line");
                 }
                 Err(source) => {
                     return Err(StorageError::Corrupt {
-                        line: i + 1,
+                        line: nth + 1,
                         source,
                     });
                 }
@@ -1236,6 +1246,51 @@ mod tests {
             s.last_entry_matching(&meta.id, |e| matches!(e, SessionEntry::Assistant { .. }))
                 .unwrap(),
             None
+        );
+    }
+
+    /// A torn line that is NOT the last one is corruption to both readers.
+    /// The narrow reader used to decide "last" over blank-filtered lines
+    /// while the full one decides it over raw lines, so a torn line
+    /// followed by a blank one was corruption to one and a droppable tail
+    /// to the other — the drift the pair of them exists to avoid
+    /// (twenty-first round).
+    #[test]
+    fn a_torn_line_before_a_blank_one_is_corrupt_to_both_readers() {
+        let (_g, s) = store();
+        let meta = s
+            .create(
+                "t",
+                "profile-1",
+                PermissionMode::AskEveryTime,
+                "mock-model",
+                None,
+            )
+            .unwrap();
+        s.append(
+            &meta.id,
+            &SessionEntry::User {
+                id: "u1".into(),
+                ts: 1,
+                content: "first".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+        let log = s.log_path(&meta.id);
+        let mut raw = std::fs::read_to_string(&log).unwrap();
+        raw.push_str("{\"t\":\"user\",\"id\":\"torn\"\n\n");
+        std::fs::write(&log, raw).unwrap();
+
+        let full = s.entries(&meta.id);
+        let narrow = s.last_entry_matching(&meta.id, |e| matches!(e, SessionEntry::User { .. }));
+        assert!(
+            matches!(full, Err(StorageError::Corrupt { .. })),
+            "the full reader calls it corruption"
+        );
+        assert!(
+            matches!(narrow, Err(StorageError::Corrupt { .. })),
+            "and so must the narrow one"
         );
     }
 

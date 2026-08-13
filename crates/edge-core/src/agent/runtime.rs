@@ -159,6 +159,21 @@ struct PriorDecision {
 /// degraded every refusal to the generic "failed" (eighteenth round).
 const STALE_OVERWRITE: &str = "stale_overwrite";
 
+/// What one reading of a whole-file write's target says about it.
+#[derive(Default)]
+struct TargetCheck {
+    /// Why the write must not run, if it must not.
+    refusal: Option<String>,
+    /// The file's digest now, or [`crate::digest::ABSENT`] when the path
+    /// holds no file. `None` when it could not be read at all — which is
+    /// not a verdict, just an absence of one.
+    digest: Option<String>,
+    /// Whether the file already holds exactly what this call would write.
+    /// `None` when it cannot be told: a shell command's output is not a
+    /// known byte string, and neither is a targeted edit's.
+    holds_output: Option<bool>,
+}
+
 /// What the log says the assistant last saw of one file. `Whole` carries
 /// the digest of the content it saw, which is the one fact the
 /// read-before-overwrite rule turns on — see [`crate::digest`].
@@ -736,10 +751,8 @@ impl SessionRuntime {
             // read. Refuse it when that picture may predate the user's own
             // edits, BEFORE the card: there is nothing to approve, since
             // the write will not run.
-            if let Some(message) = self
-                .stale_whole_file_write(tool.as_ref(), &call, None)
-                .await?
-            {
+            let target = self.check_target(tool.as_ref(), &call, None).await?;
+            if let Some(message) = target.refusal {
                 self.refuse_call(&call, tool.summarize(&call.arguments), message)?;
                 continue;
             }
@@ -794,13 +807,17 @@ impl SessionRuntime {
                     // A single-file override card promises a re-take on
                     // approval; a tree clone's card never does.
                     let backup_rearm = backup_error.is_some() && !tool.clones_grant_tree();
-                    // What the file this call would replace looks like NOW.
-                    // Answering the card compares it again, which is the
-                    // only cover for a write to a file the assistant never
-                    // read: the log has nothing to say about such a file,
-                    // and the card can sit parked across restarts while the
-                    // user edits it (twentieth round).
-                    let target_digest = self.target_digest(tool.as_ref(), &call.arguments).await;
+                    // What the file this call would replace looked like
+                    // when the check above read it. Answering the card
+                    // compares it again, which is the only cover for a
+                    // write to a file the assistant never read: the log has
+                    // nothing to say about such a file, and the card can
+                    // sit parked across restarts while the user edits it
+                    // (twentieth round). Reused rather than re-read — a
+                    // second hash here was both a wasted pass over the file
+                    // and a gap in which the card could record something
+                    // the check never saw (twenty-first round).
+                    let target_digest = target.digest;
                     // A fresh park has no prior card to restore; the
                     // returned card (if any) is dropped with the error.
                     let status = self
@@ -904,111 +921,113 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Why a whole-file overwrite must not run, if it must not.
+    /// Everything one whole-file write needs to know about its target,
+    /// answered from ONE reading of the file.
     ///
-    /// The content of such a call is composed against whatever the
-    /// assistant last saw. If the file has changed since, writing that
-    /// content discards the change — and the backup does not hold it
-    /// either: the copy is deliberately the version from before ANY edits
-    /// (the user's 2026-08-13 decision). So the call is refused until the
-    /// assistant has read the file again.
-    ///
-    /// The question is "is this still the file you saw", not "when did you
-    /// look" and not "who changed it". Three rounds were spent on the
-    /// other two. Asking about TIME needs a freshness window, and every
-    /// pause the window failed to notice was a hole: a parked question, a
-    /// parked card, a second card for the same file, a card that outlived
-    /// a restart. Asking WHO needs provenance the harness does not have,
-    /// and guessing it told the user that they had edited a file their
-    /// assistant's own shell command had touched. A digest answers the
-    /// question that actually decides the outcome (nineteenth round).
-    ///
-    /// TWO things can be compared against, and the caller supplies
-    /// whichever it has:
-    /// * the LOG — `read_file` and `write_file` record the digest of a
-    ///   file they saw ENTIRE, so a truncated or offset read licenses
-    ///   nothing and a file the task created is seen like any other;
-    /// * the CARD — `expected` is the digest taken when the card was made.
-    ///   The log is silent about a file the assistant never read, and that
-    ///   blind write still must not land on top of an edit made while its
-    ///   card waited (twentieth round).
-    ///
-    /// What passes without a refusal:
-    /// * the path holds no file — creating one discards nothing;
-    /// * the file cannot be read at all — the write is about to meet that
-    ///   same error and will report it far better;
-    /// * the file already holds exactly what this call would write — the
-    ///   write changes nothing, so there is nothing to discard. That is
-    ///   also the crash window, where the write ran but its result never
-    ///   landed; refusing there told the user "nothing was changed" about
-    ///   a file that had in fact been rewritten (nineteenth round);
-    /// * nothing is known about the file at all — no digest in the log and
-    ///   none on the card. A blind write is covered by the card and the
-    ///   pre-change copy instead.
-    ///
-    /// The file is hashed ONCE, before any branch, so every answer is
-    /// consistent about what it saw. Splitting it left the partial branch
-    /// refusing an unreadable file that the other branch let through, and
-    /// the model in a loop it could not leave (twentieth round).
-    async fn stale_whole_file_write(
+    /// Three questions used to be asked separately, each re-resolving the
+    /// path and re-hashing the file: may this run, what does the card
+    /// record, and is the file already this call's own output. Asking them
+    /// apart meant up to four hashes of the same file per approval, and a
+    /// gap between two of them in which the answers could disagree
+    /// (twenty-first round).
+    async fn check_target(
         &self,
         tool: &dyn Tool,
         call: &ToolCall,
         expected: Option<&str>,
-    ) -> Result<Option<String>, RuntimeError> {
+    ) -> Result<TargetCheck, RuntimeError> {
         let Some(raw) = tool.overwrites_whole_file(&call.arguments) else {
-            return Ok(None);
+            return Ok(TargetCheck::default());
         };
         let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
-            return Ok(None);
+            return Ok(TargetCheck::default());
         };
-        if !resolved.exists() {
-            return Ok(None);
-        }
-        let Ok(now) = self.digest_off_thread(&resolved).await else {
-            return Ok(None);
+        let hashed = self.digest_off_thread(&resolved).await?;
+        let wanted = tool
+            .whole_file_content(&call.arguments)
+            .map(|c| crate::digest::of_bytes(c.as_bytes()));
+
+        // What the file has to say about itself. ABSENT is a state, not a
+        // digest: it is how "no file here" is told apart from "could not
+        // be read", which the caller's questions answer differently.
+        let now = match &hashed {
+            Ok(now) => Some(now.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Some(crate::digest::ABSENT.to_string())
+            }
+            // Unreadable for any other reason: no verdict at all. The
+            // write is about to meet the same error and will report it far
+            // better than a refusal telling the model to read a file it
+            // cannot read (twentieth round).
+            Err(_) => None,
         };
-        if Some(&now) == self.digest_of_content(tool, &call.arguments).as_ref() {
-            return Ok(None);
+        let holds_output = match (&now, &wanted) {
+            (Some(now), Some(wanted)) => Some(now == wanted),
+            // The file is definitely not this call's output when the path
+            // holds nothing, whatever the call's content turns out to be:
+            // a create that ran leaves a file behind. Deciding this on the
+            // CONTENT first meant a malformed call answered "cannot tell",
+            // and the caller's conservative reading of that recorded a
+            // forfeit against a path the write never touched (twenty-first
+            // round).
+            (Some(marker), None) if marker == crate::digest::ABSENT => Some(false),
+            _ => None,
+        };
+        let mut check = TargetCheck {
+            // Only a real digest rides the card. A path that held no file
+            // records nothing, deliberately: if one appears while the card
+            // waits, approving COPIES it before the write and the user can
+            // get it back (sixteenth round). Refusing instead would be
+            // tidier and no safer, and it would cost the create flow a
+            // second card in the ordinary case where the file appearing is
+            // the task's own earlier work (2026-08-13, the user's call:
+            // this scenario is not how people work with the app, and no
+            // data is at risk in it).
+            digest: hashed.as_ref().ok().cloned(),
+            holds_output,
+            refusal: None,
+        };
+        let (Some(now), Ok(_)) = (now, &hashed) else {
+            // Nothing readable to compare: no digest for the card, and
+            // nothing to refuse on. (An absent file is `Err(NotFound)`
+            // here, and creating a file discards nothing.)
+            return Ok(check);
+        };
+        if holds_output == Some(true) {
+            // The write changes nothing, so there is nothing to discard.
+            // That is also the crash window, where the write ran but its
+            // result never landed; refusing there told the user "nothing
+            // was changed" about a file that had in fact been rewritten
+            // (nineteenth round).
+            return Ok(check);
         }
         let name = crate::tools::display_name(&raw);
-        // The card's digest is checked first and on its own terms: it
-        // speaks for files the log knows nothing about, and when both
-        // speak they agree.
-        if let Some(expected) = expected
-            && expected != now
-        {
-            return Ok(Some(format!(
+        // The card's digest speaks first: it covers files the log knows
+        // nothing about, and when both speak they agree.
+        check.refusal = match expected {
+            Some(expected) if expected != now => Some(format!(
                 "{name} has changed since this was proposed. Replacing it wholesale would \
                  discard that change. Read it, then either write a replacement based on what is \
                  there now, or use edit_file to change only the part you mean."
-            )));
-        }
-        match self.last_look(&resolved)? {
-            LastLook::Never => Ok(None),
-            LastLook::Part => Ok(Some(format!(
-                "You have not read all of {name}, and a whole-file write replaces everything — \
-                 the part you have not read would be deleted. Read it in one call (read_file \
-                 takes a limit; total_lines in its result says how many lines to ask for), or \
-                 use edit_file to change only the part you mean."
-            ))),
-            LastLook::Whole(seen) if seen == now => Ok(None),
-            LastLook::Whole(_) => Ok(Some(format!(
-                "{name} is not what you last read — it has changed since. Replacing it wholesale \
-                 would discard that change. Read it again, then either write a replacement based \
-                 on what is there now, or use edit_file to change only the part you mean."
-            ))),
-        }
-    }
-
-    /// The digest of the file a call would replace, as it is now — what
-    /// rides the card so answering it can tell whether the file moved on.
-    /// `None` when there is nothing to compare later: not a whole-file
-    /// write, an unresolvable path, or a path holding no readable file.
-    async fn target_digest(&self, tool: &dyn Tool, args: &Value) -> Option<String> {
-        let raw = tool.overwrites_whole_file(args)?;
-        let resolved = self.ctx.guard.resolve(&raw).ok()?;
-        self.digest_off_thread(&resolved).await.ok()
+            )),
+            _ => match self.last_look(&resolved)? {
+                LastLook::Never => None,
+                LastLook::Part => Some(format!(
+                    "You have not read all of {name}, and a whole-file write replaces \
+                     everything — the part you have not read would be deleted. Read it in one \
+                     call (read_file takes a limit; total_lines in its result says how many \
+                     lines to ask for), or use edit_file to change only the part you mean."
+                )),
+                LastLook::Whole(seen) if seen == now => None,
+                LastLook::Whole(_) => Some(format!(
+                    "{name} is not what you last read — it has changed since. Replacing it \
+                     wholesale would discard that change. Read it again, then either write a \
+                     replacement based on what is there now, or use edit_file to change only the \
+                     part you mean."
+                )),
+            },
+        };
+        Ok(check)
     }
 
     /// Hash a file without blocking the executor. Hashing streams, so the
@@ -1016,23 +1035,21 @@ impl SessionRuntime {
     /// volume would otherwise stall every session sharing this runtime,
     /// which is why the tree clone was moved off the executor too
     /// (twentieth round).
-    async fn digest_off_thread(&self, path: &Path) -> std::io::Result<String> {
+    ///
+    /// Two failures, kept apart. The INNER result is what the file has to
+    /// say (absent, unreadable), which callers turn into a verdict. An
+    /// outer error is the blocking pool failing to run the work at all —
+    /// nothing to do with the file — and it propagates, because every
+    /// caller reads "cannot hash" as "let the write through", and a pool
+    /// failure must not quietly become permission (twenty-first round).
+    async fn digest_off_thread(
+        &self,
+        path: &Path,
+    ) -> Result<std::io::Result<String>, RuntimeError> {
         let owned = path.to_path_buf();
-        match tokio::task::spawn_blocking(move || crate::digest::of_file(&owned)).await {
-            Ok(result) => result,
-            Err(e) => Err(std::io::Error::other(e)),
-        }
-    }
-
-    /// The digest of the exact bytes this call would write, when the call
-    /// says what they are. `None` for a tool that does not replace whole
-    /// files, and for a `write_file` whose `content` is missing or is not
-    /// a string — that call is malformed and will be rejected on
-    /// execution, but it is still a call at this path, so it stays inside
-    /// every check on its way there (nineteenth round).
-    fn digest_of_content(&self, tool: &dyn Tool, args: &Value) -> Option<String> {
-        tool.whole_file_content(args)
-            .map(|c| crate::digest::of_bytes(c.as_bytes()))
+        tokio::task::spawn_blocking(move || crate::digest::of_file(&owned))
+            .await
+            .map_err(|e| RuntimeError::InvalidState(format!("could not check the file: {e}")))
     }
 
     /// What the assistant's last look at `path` was, according to the log.
@@ -1072,31 +1089,6 @@ impl SessionRuntime {
             // Unreachable: the predicate above matches only Tool entries.
             Some(_) => LastLook::Never,
         })
-    }
-
-    /// Does the file at this call's target already hold this call's own
-    /// output? `None` when it cannot be told — a shell command's output is
-    /// not a known byte string, and neither is a targeted edit's — leaving
-    /// the caller to say what unknown means for it.
-    ///
-    /// Asked in the crash window, where a decision is on disk and the
-    /// call's result is not, so the tool may or may not have run: a file
-    /// holding exactly these bytes is the agent's draft, and copying it
-    /// would file that draft as the version from before this task.
-    ///
-    /// A path with NO file answers a definite "no" — a create that ran
-    /// leaves a file behind. Treating that as unknown recorded a forfeit
-    /// against a path holding nothing, which forced every later change to
-    /// it onto the override card (nineteenth round).
-    async fn holds_this_calls_output(&self, tool: &dyn Tool, args: &Value) -> Option<bool> {
-        let raw = tool.overwrites_whole_file(args)?;
-        let resolved = self.ctx.guard.resolve(&raw).ok()?;
-        let content = self.digest_of_content(tool, args)?;
-        match self.digest_off_thread(&resolved).await {
-            Ok(now) => Some(now == content),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-            Err(_) => None,
-        }
     }
 
     /// Compute (or, when `heal`, re-arm) the pre-mutation backups for a
@@ -1340,12 +1332,20 @@ impl SessionRuntime {
         // the file has been read, and a log that cannot be read is not an
         // answer. Bailing out with `?` instead consumed the card and left
         // the user clicking at a ghost (the ninth round's rule).
+        // Carried out of the one check below, so the crash-window question
+        // is answered about the same reading of the file the refusal
+        // decision was made from. Asking it again separately let the two
+        // decide about different file states (twenty-first round).
+        let mut holds_output: Option<bool> = None;
         let refusal = match (&tool, approved) {
             (Some(t), true) => match self
-                .stale_whole_file_write(t.as_ref(), &card.call, card.target_digest.as_deref())
+                .check_target(t.as_ref(), &card.call, card.target_digest.as_deref())
                 .await
             {
-                Ok(refusal) => refusal,
+                Ok(check) => {
+                    holds_output = check.holds_output;
+                    check.refusal
+                }
                 Err(e) => {
                     self.pending = Some(Pending::Approval {
                         request_id,
@@ -1377,10 +1377,7 @@ impl SessionRuntime {
             && card.backup_id.is_none()
             && card.backup_error.is_none()
             && match &tool {
-                Some(t) if !t.clones_grant_tree() => self
-                    .holds_this_calls_output(t.as_ref(), &card.call.arguments)
-                    .await
-                    .unwrap_or(true),
+                Some(t) if !t.clones_grant_tree() => holds_output.unwrap_or(true),
                 _ => false,
             };
 

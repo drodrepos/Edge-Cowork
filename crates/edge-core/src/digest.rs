@@ -20,6 +20,12 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 
+/// Recorded in place of a digest for a path that holds NO file, so a card
+/// can say "there was nothing here" as distinct from "nothing was
+/// checked". Not a possible digest value: every real one is 64 hex
+/// characters.
+pub const ABSENT: &str = "absent";
+
 /// The digest of bytes already in memory.
 pub fn of_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();

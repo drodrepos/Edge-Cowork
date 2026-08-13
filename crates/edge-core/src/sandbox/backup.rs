@@ -1389,18 +1389,18 @@ mod tests {
     /// Every kind this build writes must come back as itself, and the
     /// name list the deserializer trusts must hold exactly those kinds.
     ///
-    /// What enforces it, precisely — the last version of this test
-    /// overclaimed (twentieth round). Rust cannot enumerate an enum's
-    /// variants, so the samples are written by hand. Three things make a
-    /// new variant impossible to add quietly:
-    /// * `kind_of` is an exhaustive `match`, so a new variant stops this
-    ///   test compiling until someone handles it;
-    /// * the count assertion fails unless a sample is added beside it;
-    /// * the round-trip assertion fails unless that kind is also in
-    ///   `KnownRecord::KINDS`, because without it the record comes back
-    ///   as `Unknown` — which `backup_inner` treats as "no record", takes
-    ///   a fresh copy of already-changed content, and files it as the
-    ///   version from before.
+    /// What this does NOT do, stated plainly after two rounds of claiming
+    /// otherwise: it does not prove a NEW variant is covered. Rust cannot
+    /// enumerate an enum's variants, so `samples` is written by hand, and
+    /// a variant added to `kind_of` but to neither `KINDS` nor `samples`
+    /// leaves this green. What it does do is make a new variant impossible
+    /// to add WITHOUT reading this test — `kind_of` is exhaustive, so the
+    /// test stops compiling — and it catches every inconsistency between
+    /// `samples` and `KINDS` once someone is here. The cost of getting it
+    /// wrong is real: a kind missing from `KINDS` deserializes to
+    /// `Unknown`, which `backup_inner` treats as "no record", so it takes
+    /// a fresh copy of already-changed content and files it as the version
+    /// from before.
     #[test]
     fn every_known_record_kind_round_trips() {
         fn kind_of(record: &FileRecord) -> &'static str {
