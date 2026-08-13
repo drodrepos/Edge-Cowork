@@ -144,6 +144,59 @@ impl Tool for ReadFile {
     }
 }
 
+/// How an existing text file is punctuated, so a whole-file rewrite can
+/// put it back the way it was.
+///
+/// `read_file` hands the model line-by-line text: the carriage returns of
+/// a CRLF file are gone, and so is the fact that a file ends without a
+/// newline. A model writing back what it was shown would therefore
+/// reformat every line of a Windows-authored document, and the staleness
+/// check would be perfectly satisfied — the model DID read the whole file
+/// (twenty-second round). Detected from the file being replaced rather
+/// than announced to the model, because it is not the model's decision.
+struct TextStyle {
+    crlf: bool,
+    final_newline: bool,
+}
+
+impl TextStyle {
+    /// Read enough of `path` to tell. A prefix decides the line endings —
+    /// a file mixing both has no convention to preserve — and the last
+    /// byte decides the trailing newline, so this stays cheap on a large
+    /// file.
+    fn of(path: &std::path::Path) -> Option<Self> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = std::fs::File::open(path).ok()?;
+        let mut head = vec![0u8; 64 * 1024];
+        let read = file.read(&mut head).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let crlf = head[..read].windows(2).any(|w| w == b"\r\n");
+        file.seek(SeekFrom::End(-1)).ok()?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last).ok()?;
+        Some(Self {
+            crlf,
+            final_newline: last[0] == b'\n',
+        })
+    }
+
+    /// Punctuate `content` the way the file was punctuated.
+    fn apply(&self, content: &str) -> String {
+        // Normalise first, so content that already carries CRLF (a model
+        // echoing bytes from elsewhere) is not doubled.
+        let mut out = content.replace("\r\n", "\n");
+        if !self.final_newline && out.ends_with('\n') {
+            out.pop();
+        }
+        if self.crlf {
+            out = out.replace('\n', "\r\n");
+        }
+        out
+    }
+}
+
 // --------------------------------------------------------------- write_file
 
 pub struct WriteFile;
@@ -188,6 +241,9 @@ impl Tool for WriteFile {
     fn overwrites_whole_file(&self, args: &Value) -> Option<String> {
         opt_str(args, "path").map(str::to_string)
     }
+    fn run_leaves_a_file(&self) -> bool {
+        true
+    }
     fn whole_file_content<'a>(&self, args: &'a Value) -> Option<&'a str> {
         args.get("content")?.as_str()
     }
@@ -212,6 +268,7 @@ impl Tool for WriteFile {
 
         let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let existed = existing_len > 0 || path.exists();
+        let existing = TextStyle::of(&path);
         if existing_len >= TRUNCATE_GUARD_MIN_EXISTING && content.len() <= TRUNCATE_GUARD_MAX_NEW {
             return Err(ToolError::Failed(format!(
                 "Refusing to overwrite {} ({existing_len} bytes) with near-empty content — that is an effective deletion. If the user wants it removed, use delete_path; otherwise write the full replacement content.",
@@ -222,15 +279,26 @@ impl Tool for WriteFile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ToolError::Io(e.to_string()))?;
         }
-        std::fs::write(&path, content).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
+        // Write the file back in its OWN line-ending convention. The model
+        // composes a replacement from what read_file showed it, and that
+        // rendering is line-by-line: a carriage return never reaches the
+        // model, nor does the fact that a file ends without a newline. So
+        // an ordinary "fix this heading" on a Windows-authored document
+        // rewrote every line in it — a change the user never asked for, on
+        // a card that said only "Write report.md" (twenty-second round).
+        let body = existing.map_or_else(|| content.to_string(), |style| style.apply(content));
+        std::fs::write(&path, &body).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
         Ok(json!({
             "path": path.to_string_lossy(),
             "action": if existed { "overwrote" } else { "created" },
-            "bytes": content.len(),
+            "bytes": body.len(),
             // A file the assistant wrote is one it has seen whole — this is
             // what stops the file the task CREATED being exempt from the
-            // rule, and what stops its own writes tripping it.
-            DIGEST: crate::digest::of_bytes(content.as_bytes()),
+            // rule, and what stops its own writes tripping it. Of the bytes
+            // actually written, not of what was asked for: a digest of
+            // anything else would not match the file it names, and the very
+            // next write would be refused as stale.
+            DIGEST: crate::digest::of_bytes(body.as_bytes()),
         }))
     }
 }
@@ -270,6 +338,9 @@ impl Tool for EditFile {
     }
     fn mutation_targets(&self, args: &Value) -> Vec<String> {
         self.arg_paths(args)
+    }
+    fn run_leaves_a_file(&self) -> bool {
+        true
     }
     fn summarize(&self, args: &Value) -> String {
         format!(
@@ -634,6 +705,9 @@ impl Tool for MovePath {
             Vec::new()
         }
     }
+    fn run_leaves_a_file(&self) -> bool {
+        true
+    }
     fn summarize(&self, args: &Value) -> String {
         let verb = if opt_bool(args, "copy", false) {
             "Copy"
@@ -899,6 +973,82 @@ mod tests {
         // A read from an offset never vouches for the whole file, however
         // much of it the limit would have allowed.
         assert!(out.get(DIGEST).is_none());
+    }
+
+    /// Reviewer reproduction (2026-08-13, twenty-second round): the
+    /// ordinary flow on a Windows-authored document. read_file shows the
+    /// model line-by-line text, so a whole-file rewrite composed from what
+    /// it saw would have converted every line ending in the file — a
+    /// change the user never asked for, on a card that says only "Write
+    /// report.md", with the staleness check fully satisfied.
+    #[tokio::test]
+    async fn a_rewrite_keeps_the_files_own_line_endings() {
+        let f = fx();
+        let file = f.grant.path().join("report.md");
+        std::fs::write(&file, "one\r\ntwo\r\n").unwrap();
+
+        // What the model saw had no carriage returns in it.
+        let seen = run(&ReadFile, &f, json!({"path": p(&f, "report.md")}))
+            .await
+            .unwrap();
+        assert!(!seen["content"].as_str().unwrap().contains('\r'));
+
+        let out = run(
+            &WriteFile,
+            &f,
+            json!({"path": p(&f, "report.md"), "content": "one\ntwo revised\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "one\r\ntwo revised\r\n",
+            "the file keeps the punctuation it had"
+        );
+        // And the digest names the bytes on disk, or the next write to
+        // this file would be refused as stale.
+        assert_eq!(
+            out[DIGEST],
+            json!(crate::digest::of_file(&file).unwrap()),
+            "the digest is of what was written"
+        );
+    }
+
+    /// The same for a file that ends without a newline: the model is never
+    /// shown that it does, so writing one back is the tool's mistake, not
+    /// the model's.
+    #[tokio::test]
+    async fn a_rewrite_does_not_add_a_final_newline() {
+        let f = fx();
+        let file = f.grant.path().join("note.txt");
+        std::fs::write(&file, "no trailing newline").unwrap();
+        run(
+            &WriteFile,
+            &f,
+            json!({"path": p(&f, "note.txt"), "content": "still none\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "still none");
+    }
+
+    /// A NEW file takes the content exactly as composed — there is no
+    /// convention to preserve, and inventing one would be its own
+    /// surprise.
+    #[tokio::test]
+    async fn a_new_file_is_written_exactly_as_composed() {
+        let f = fx();
+        run(
+            &WriteFile,
+            &f,
+            json!({"path": p(&f, "fresh.md"), "content": "one\ntwo\n"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(f.grant.path().join("fresh.md")).unwrap(),
+            "one\ntwo\n"
+        );
     }
 
     /// A complete read carries the digest; a partial one does not. This is

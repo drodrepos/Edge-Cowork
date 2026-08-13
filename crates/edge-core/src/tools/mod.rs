@@ -121,6 +121,24 @@ pub trait Tool: Send + Sync {
     fn whole_file_content<'a>(&self, _args: &'a Value) -> Option<&'a str> {
         None
     }
+    /// True when a successful run of this call always leaves a file at its
+    /// mutation target.
+    ///
+    /// Asked in ONE place: the crash window, where a decision is on disk
+    /// and the call's result is not, so the tool may or may not have run.
+    /// A target that holds no file is then proof this call did not run —
+    /// but only for a tool that would have left one. `false` is the
+    /// "cannot say" answer: a shell command may do anything, including
+    /// nothing.
+    ///
+    /// It lives on the trait because the question is about the TOOL, not
+    /// about the shape of its arguments. Answering it inside a
+    /// whole-file-write-only check left every other mutating tool
+    /// recording a permanent "no backup was taken here" against a path it
+    /// had never touched (twenty-second round).
+    fn run_leaves_a_file(&self) -> bool {
+        false
+    }
     /// True when the runtime must clone the granted folder subtrees before
     /// this call runs — shell children bypass PathGuard, and the tree clone
     /// is what closes that gap.

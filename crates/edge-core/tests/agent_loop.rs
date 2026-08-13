@@ -183,6 +183,24 @@ impl Harness {
         self.store.entries(&self.session_id).unwrap()
     }
 
+    /// The newest recorded result for a call, as JSON text. Thirteen hand
+    /// copies of this walk had accumulated before it was named, and each
+    /// new refusal test added another (twenty-second round).
+    fn tool_result(&self, call_id: &str) -> String {
+        self.entries()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                SessionEntry::Tool {
+                    call_id: id,
+                    result,
+                    ..
+                } if id == call_id => Some(result.to_string()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no tool result was recorded for {call_id}"))
+    }
+
     fn drain_events(&mut self) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         while let Ok(e) = self.events.try_recv() {
@@ -3416,17 +3434,7 @@ async fn a_wholesale_write_is_refused_until_the_file_is_read_again() {
         "the original, with the user's careful edits",
         "the user's edits survive"
     );
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("stale_overwrite") && refusal.contains("not what you last read"),
         "the refusal must name itself and say what to do: {refusal}"
@@ -3606,17 +3614,7 @@ async fn a_parked_write_is_refused_when_the_file_changed_under_the_card() {
         "the original, with the user's careful edits",
         "approving a card whose file has moved on must not run the stale write"
     );
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("has changed since this was proposed"),
         "the model is told what actually happened: {refusal}"
@@ -3673,17 +3671,7 @@ async fn a_blind_write_is_refused_when_the_file_changed_under_the_card() {
     );
     // And for the right reason: unchanged bytes alone would also hold if
     // the write simply failed (twenty-first round).
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("stale_overwrite")
             && refusal.contains("has changed since this was proposed"),
@@ -3730,16 +3718,7 @@ async fn a_partial_read_is_cleared_by_reading_the_whole_file() {
         SessionStatus::AwaitingApproval,
         "the second write, after a complete read, reaches its card"
     );
-    let refusal = h
-        .entries()
-        .iter()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the first write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("read_file takes a limit"),
         "the refusal names a step that actually clears it: {refusal}"
@@ -3871,20 +3850,65 @@ async fn an_edit_leaves_the_read_speaking_for_what_was_seen() {
 
     h.rt.send_message("now restructure it").unwrap();
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("not what you last read"),
         "the reason must be the true one, not that the read fell short: {refusal}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, twenty-second round): the same
+/// question, asked for a tool that is not a whole-file write. The fix a
+/// round earlier was made inside a write-only check, so edit_file on a
+/// path holding no file still recorded a permanent "no backup was taken
+/// here" against it — and once a file appeared there, every later change
+/// was routed onto the "nothing restorable" card.
+#[tokio::test]
+async fn an_edit_of_a_missing_file_earns_no_forfeit() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "e1",
+                "edit_file",
+                &json!({
+                    "path": g.join("gone.md").to_string_lossy(),
+                    "old_text": "a",
+                    "new_text": "b",
+                }),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("gone.md");
+    assert!(!file.exists(), "the path holds no file");
+
+    h.rt.send_message("fix it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved, then the app dies before the tool runs. An edit that ran
+    // would have left a file behind, so the empty path is proof it did not.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        index_kind(&h, &file),
+        None,
+        "a call that left no file behind did not run, so nothing is forfeit"
     );
     h.assert_no_rejections().await;
 }
@@ -3974,6 +3998,13 @@ async fn an_unreadable_file_is_left_to_the_write_to_report() {
     // Mode 000 does not stop root reading, so under root this would assert
     // the right outcome for the wrong reason (twenty-first round).
     if unsafe { libc::geteuid() } == 0 {
+        // Mode 000 does not stop root reading, so this would assert the
+        // right outcome for the wrong reason. Say so: a green run under
+        // root must not read as coverage of this branch.
+        eprintln!(
+            "SKIPPED an_unreadable_file_is_left_to_the_write_to_report: running as root, \
+             where mode 000 does not make a file unreadable"
+        );
         return;
     }
     // Restored by Drop, so a failing assertion cannot leave the fixture
@@ -4177,17 +4208,7 @@ async fn a_file_edited_while_a_card_waits_is_not_overwritten_by_the_queue() {
         std::fs::read_to_string(root.join("a.md")).unwrap(),
         "rewritten a"
     );
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "wb" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the queued write recorded a result");
+    let refusal = h.tool_result("wb");
     assert!(
         refusal.contains("stale_overwrite"),
         "the queued write is refused, not carded and not run: {refusal}"
@@ -4244,17 +4265,7 @@ async fn a_write_that_already_ran_is_not_refused_as_stale() {
         h.user_resolves(Some(&r1), true).await.unwrap(),
         SessionStatus::Idle
     );
-    let result = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let result = h.tool_result("w1");
     assert!(
         !result.contains("stale_overwrite"),
         "a write whose output is already on disk must not be reported as changing nothing: \
@@ -4340,17 +4351,7 @@ async fn a_malformed_write_is_still_inside_the_rule() {
     h.rt.send_message("now tidy it up").unwrap();
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
 
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("stale_overwrite"),
         "a malformed call is still a call at this path: {refusal}"
@@ -4501,17 +4502,7 @@ async fn a_partial_read_does_not_license_a_whole_file_write() {
         whole,
         "the lines the assistant never read are still there"
     );
-    let refusal = h
-        .entries()
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            SessionEntry::Tool {
-                call_id, result, ..
-            } if call_id == "w1" => Some(result.to_string()),
-            _ => None,
-        })
-        .expect("the write recorded a result");
+    let refusal = h.tool_result("w1");
     assert!(
         refusal.contains("not read all of"),
         "the model is told which way the picture is short: {refusal}"

@@ -613,26 +613,31 @@ impl SessionStore {
         want: impl Fn(&SessionEntry) -> bool,
     ) -> Result<Option<SessionEntry>, StorageError> {
         let raw = self.read_log_raw(id)?;
-        // No vector: `Lines` reverses on its own, and knowing whether a
-        // line is the last one does not need an entry per line on a log
-        // that holds the full text of every file the session has read
-        // (the same reasoning as `parse_log`'s peek).
-        let total = raw.lines().count();
-        let mut nth = total;
+        // One pass, no vector. The FIRST line `.rev()` yields is the last
+        // raw line, which is the only thing the torn-tail rule needs to
+        // know; the 1-based line number is needed only to report
+        // corruption, so it is counted there rather than tracked
+        // throughout. (`parse_log` peeks for the same reason: a log
+        // holding the full text of every file the session has read must
+        // not be walked twice, or indexed per line, on a path that runs on
+        // every whole-file write.)
+        let mut from_end = 0usize;
         for line in raw.lines().rev() {
-            nth -= 1;
+            from_end += 1;
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<SessionEntry>(line) {
                 Ok(e) if want(&e) => return Ok(Some(e)),
                 Ok(_) => {}
-                Err(_) if nth + 1 == total => {
+                Err(_) if from_end == 1 => {
                     tracing::warn!(session = id, "dropping torn final log line");
                 }
                 Err(source) => {
+                    // Only here does the position matter, so only here is
+                    // the log walked a second time to find it.
                     return Err(StorageError::Corrupt {
-                        line: nth + 1,
+                        line: raw.lines().count() - from_end + 1,
                         source,
                     });
                 }
