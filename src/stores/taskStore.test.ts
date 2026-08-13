@@ -84,7 +84,10 @@ const toolResult = (
  * hand copies of this shape had already begun to diverge (twelfth
  * round); `text` keys the answers map.
  */
-const ask = (text: string): AskUserArgs => ({
+const ask = (
+  text: string,
+  overrides: Partial<AskUserArgs["questions"][number]> = {},
+): AskUserArgs => ({
   questions: [
     {
       question: text,
@@ -94,6 +97,7 @@ const ask = (text: string): AskUserArgs => ({
         { label: "Second", description: "two" },
       ],
       multi_select: false,
+      ...overrides,
     },
   ],
 });
@@ -1189,6 +1193,94 @@ describe("running a turn", () => {
     expect(
       useTaskStore.getState().pendingQuestions?.questions.questions[0].question,
     ).toBe("Delete which folder?");
+  });
+
+  it.each([
+    ["header", { header: "Target" }],
+    [
+      "options",
+      {
+        options: [
+          { label: "Third", description: "three" },
+          { label: "Fourth", description: "four" },
+        ],
+      },
+    ],
+    ["multi_select", { multi_select: true }],
+  ])(
+    "drops a raced submit when the swapped-in card differs only in %s",
+    async (_field, overrides) => {
+      // Twelfth round consolidated four fixtures into one, which left
+      // every card in this file agreeing on header, options and
+      // multi_select — so three of the four fields sameQuestionCard reads
+      // had no coverage at all and could be deleted with the suite green.
+      // That gap is how the multi_select defect below survived a round
+      // (thirteenth).
+      (api.getTranscript as Mock).mockResolvedValue([]);
+      await useTaskStore.getState().open("A");
+      const sawCard = { callId: "q1", questions: ask("Which tone?") };
+      useTaskStore.setState({
+        pendingQuestions: {
+          callId: "q1",
+          questions: ask("Which tone?", overrides),
+        },
+        status: "awaiting_answer",
+      });
+
+      await useTaskStore.getState().answer(sawCard, { "Which tone?": "First" });
+
+      expect(api.answerQuestion).not.toHaveBeenCalled();
+    },
+  );
+
+  it("accepts a submit for a card the log rebuilt without the optional flag", async () => {
+    // Reviewer reproduction (2026-08-12, thirteenth round): `multi_select`
+    // is optional in the ask_user schema, so a model that omits it leaves
+    // the LOG-derived card holding undefined where the live event holds
+    // false. Comparing them strictly made the frontend stricter than the
+    // engine's own rule (serde defaults the field), so the submit was
+    // dropped in silence — the card stayed on screen, nothing was sent,
+    // and the run stayed parked with a dead Submit button.
+    const asked = {
+      t: "assistant" as const,
+      id: "a1",
+      ts: 1,
+      content: null,
+      tool_calls: [
+        {
+          id: "q1",
+          name: "ask_user",
+          // Exactly what a model writes when it omits the optional flag.
+          arguments: {
+            questions: [
+              {
+                question: "Which tone?",
+                header: "Choice",
+                options: [
+                  { label: "First", description: "one" },
+                  { label: "Second", description: "two" },
+                ],
+              },
+            ],
+          },
+        },
+      ],
+    };
+    (api.getTranscript as Mock).mockResolvedValue([asked]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().status).toBe("awaiting_answer");
+    (api.answerQuestion as Mock).mockResolvedValue("idle");
+
+    // The user submits the card as rendered from the store.
+    const rendered = useTaskStore.getState().pendingQuestions!;
+    await useTaskStore.getState().answer(rendered, { "Which tone?": "First" });
+
+    expect(api.answerQuestion).toHaveBeenCalled();
+    // And what is attested to the engine carries the resolved default, so
+    // the engine's own equality check accepts it too.
+    expect(
+      (api.answerQuestion as Mock).mock.calls[0][2].questions[0].multi_select,
+    ).toBe(false);
   });
 
   it("drops a click aimed at a card that is no longer open", async () => {

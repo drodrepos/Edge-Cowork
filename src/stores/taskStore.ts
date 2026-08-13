@@ -52,7 +52,21 @@ function validQuestions(args: unknown): AskUserArgs | null {
           typeof o?.label === "string" && typeof o?.description === "string",
       ),
   );
-  return ok ? { questions } : null;
+  if (!ok) return null;
+  // `multi_select` is optional in the ask_user schema and defaults to false
+  // in the engine, so a model that omits it produces a LOG-derived card
+  // holding `undefined` where the live event (serialized from the parsed
+  // Rust struct) holds `false`. Left un-normalized, the two renderings of
+  // one question set compare unequal and answer() silently drops the
+  // user's submit — a dead Submit click (thirteenth round). Normalizing
+  // here, in the one funnel every log-derived card passes through, keeps
+  // the comparison honest without making it looser.
+  return {
+    questions: questions.map((q) => ({
+      ...q,
+      multi_select: Boolean(q.multi_select),
+    })),
+  };
 }
 
 /**
@@ -340,9 +354,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     call: (onEvent: (e: AgentEvent) => void) => Promise<SessionStatus>,
   ): Promise<{ ok: boolean; sawLog: boolean }> => {
     // Typed end to end (twelfth round): the wrapped IPC calls already
-    // return SessionStatus, and the casts the plain string forced would
-    // hide an added or renamed parked status from the compiler — the
-    // fallback below would silently render it as idle, cardless.
+    // return SessionStatus, so a RENAMED status is a compile error here
+    // rather than a silent "idle". Catching an ADDED parked status is
+    // isParkedStatus's job, not this type's — the distinction cost a
+    // round to notice (thirteenth).
     let status: SessionStatus = "idle";
     let ok = true;
     try {
@@ -687,7 +702,25 @@ function pendingFromLog(entries: SessionEntry[]): {
  * status added to one would miss the others).
  */
 export function isParkedStatus(status: SessionStatus): boolean {
-  return status === "awaiting_approval" || status === "awaiting_answer";
+  switch (status) {
+    case "awaiting_approval":
+    case "awaiting_answer":
+      return true;
+    case "idle":
+    case "running":
+    case "interrupted":
+      return false;
+    default: {
+      // A parked status ADDED to the engine lands here and fails to
+      // compile until this function decides what it is. The `===` chain
+      // this replaced only caught a RENAMED status: a new one compiled
+      // clean and silently degraded to "idle", rendering a session that
+      // is blocked on the user as finished, with no card and no reload
+      // affordance (thirteenth round).
+      const unhandled: never = status;
+      return unhandled;
+    }
+  }
 }
 
 /**

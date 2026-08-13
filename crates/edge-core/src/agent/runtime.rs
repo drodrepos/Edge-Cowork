@@ -21,7 +21,7 @@ use crate::agent::prompt::{self, PromptEnv};
 use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
 use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, StopReason, ToolCall, Usage};
 use crate::provider::Provider;
-use crate::sandbox::backup::RecordSnapshot;
+use crate::sandbox::backup::{Backed, RecordSnapshot};
 use crate::storage::replay::{self, PendingInteraction, ReplayState};
 use crate::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionMeta, SessionStatus, SessionStore, StorageError,
@@ -88,6 +88,14 @@ struct ApprovalCard {
     /// an earlier approved mutation captured.
     backup_id: Option<String>,
     backup_fresh: bool,
+    /// THIS request's backup computation wrote the "session created this
+    /// path" record for a target that did not exist. A denial takes it
+    /// back: the session never created the file, and left behind the
+    /// record exempts the path from every later backup and card, so a file
+    /// the user creates there afterwards is overwritten unprotected
+    /// (thirteenth round). Only this request's own write is undone — a
+    /// record an earlier approved creation wrote is that request's truth.
+    backup_created: bool,
     /// The pre-mutation backup failed; approving proceeds without one.
     backup_error: Option<String>,
     /// Beside `backup_error`: approving first re-takes a baseline of the
@@ -104,6 +112,22 @@ struct ApprovalCard {
 pub struct AnsweredQuestions<'a> {
     pub call_id: &'a str,
     pub questions: &'a AskUserArgs,
+}
+
+/// What one call to [`SessionRuntime::compute_backups`] did. Named rather
+/// than a tuple for the same reason as [`BackupDegrade`]: `fresh` and
+/// `created` are adjacent bools, and transposing them at a call site would
+/// compile silently while inverting which cleanup a denial performs.
+#[derive(Default)]
+struct ComputedBackup {
+    /// The clone protecting the target, if there is one.
+    id: Option<String>,
+    /// THIS computation took that clone.
+    fresh: bool,
+    /// THIS computation recorded the target as created by the session.
+    created: bool,
+    /// The backup could not be taken; approving is the explicit override.
+    error: Option<String>,
 }
 
 /// The backup half of an ApprovalCard, named so a re-present site cannot
@@ -227,6 +251,11 @@ impl SessionRuntime {
                         // for 30 days.
                         backup_id: a.backup_id,
                         backup_fresh: a.backup_fresh,
+                        // Likewise restored: a denial after restart takes
+                        // back the created-by-session record this request
+                        // wrote, instead of leaving the path exempt from
+                        // every later backup (thirteenth round).
+                        backup_created: a.backup_created,
                         backup_error: a.backup_error,
                         backup_rearm: a.backup_rearm,
                         escalation: a.escalation,
@@ -672,8 +701,12 @@ impl SessionRuntime {
             // the explicit "proceed without backup" override. Lenient about
             // unresolvable targets at card time: an out-of-grant path fails
             // in execute with the sandbox's own, better error.
-            let (mut backup_id, mut backup_fresh, mut backup_error) =
-                self.compute_backups(tool.as_ref(), &call.arguments, false, false);
+            let ComputedBackup {
+                id: mut backup_id,
+                fresh: mut backup_fresh,
+                created: backup_created,
+                error: mut backup_error,
+            } = self.compute_backups(tool.as_ref(), &call.arguments, false, false);
 
             match self.gate.check(tool.name(), tier, &paths) {
                 GateDecision::Allow if backup_error.is_none() => {
@@ -718,6 +751,7 @@ impl SessionRuntime {
                             paused_after,
                             backup_id,
                             backup_fresh,
+                            backup_created,
                             backup_error,
                             backup_rearm,
                             escalation,
@@ -788,22 +822,21 @@ impl SessionRuntime {
         args: &Value,
         heal: bool,
         unresolvable_is_error: bool,
-    ) -> (Option<String>, bool, Option<String>) {
+    ) -> ComputedBackup {
         let targets = tool.mutation_targets(args);
         // One card carries one backup id. Every tool today mutates at most
         // one path; a second target would silently lose protection
         // tracking (only the last id would ever be re-verified), so refuse
         // loudly and force the card until tracking grows up (sixth round).
         if targets.len() > 1 {
-            return (
-                None,
-                false,
-                Some("this action changes more than one file, which backups cannot track yet".into()),
-            );
+            return ComputedBackup {
+                error: Some(
+                    "this action changes more than one file, which backups cannot track yet".into(),
+                ),
+                ..ComputedBackup::default()
+            };
         }
-        let mut id = None;
-        let mut fresh = false;
-        let mut error = None;
+        let mut computed = ComputedBackup::default();
         for raw in targets {
             match self.ctx.guard.resolve(&raw) {
                 Ok(resolved) => {
@@ -813,19 +846,19 @@ impl SessionRuntime {
                         self.ctx.backup.ensure_backup(&resolved)
                     };
                     match outcome {
-                        Ok(Some(b)) => {
-                            id = Some(b.id);
-                            fresh = b.fresh;
+                        Ok(Backed::Clone(b)) => {
+                            computed.id = Some(b.id);
+                            computed.fresh = b.fresh;
                         }
-                        Ok(None) => {}
-                        Err(e) => error = Some(e.to_string()),
+                        Ok(Backed::Created { fresh }) => computed.created = fresh,
+                        Err(e) => computed.error = Some(e.to_string()),
                     }
                 }
-                Err(e) if unresolvable_is_error => error = Some(e.to_string()),
+                Err(e) if unresolvable_is_error => computed.error = Some(e.to_string()),
                 Err(_) => {}
             }
         }
-        (id, fresh, error)
+        computed
     }
 
     /// The card's tier and summary, derived once per card so the persisted
@@ -902,17 +935,20 @@ impl SessionRuntime {
                 paused_after: card.paused_after,
                 backup_id: card.backup_id.clone(),
                 backup_fresh: card.backup_fresh,
+                backup_created: card.backup_created,
                 backup_error: card.backup_error.clone(),
                 backup_rearm: card.backup_rearm,
                 escalation: card.escalation.clone(),
             },
         ) {
-            // This request's fresh clone must not outlive the failed park:
-            // the log has no entry naming it and no card will ever exist
-            // to deny it, so left alone a file snapshot — or a whole tree
-            // copy, for shell — would sit until the GC (eleventh round).
-            // No record restore needed here: a park-time fresh clone only
-            // exists for files that had no prior record (a Forfeit or
+            // The backup state this request created must not outlive the
+            // failed park: the log has no entry naming it and no card will
+            // ever exist to deny it, so left alone a file snapshot — or a
+            // whole tree copy, for shell — would sit until the GC
+            // (eleventh round), and a created-by-session record would
+            // exempt the path from backups for good (thirteenth).
+            // No record RESTORE is needed here: a park-time fresh clone
+            // only exists for files that had no prior record (a Forfeit or
             // stale baseline errors into a card before any clone), so
             // discard's record erasure restores exactly the prior state.
             // Coverage note: unreachable end-to-end in the harness — every
@@ -922,7 +958,12 @@ impl SessionRuntime {
             // any clone is taken. The mirror of this rule at the
             // decision-append site IS reproduced across a reload
             // (a_forfeit_survives_a_failed_approve_and_its_denial).
-            self.discard_fresh_clone(card.backup_fresh, card.backup_id.as_ref());
+            self.undo_card_backup(
+                &card.call,
+                card.backup_fresh,
+                card.backup_id.as_ref(),
+                card.backup_created,
+            );
             return Err((e.into(), Some(Box::new(card))));
         }
         self.emit_approval_card(request_id.clone(), &card, tier, summary);
@@ -997,15 +1038,31 @@ impl SessionRuntime {
         // same call.
         let tool = self.registry.get(&card.call.name);
 
-        // Any clone the checks below take is remembered — TOGETHER with a
-        // snapshot of the index record the re-take replaces — so a FAILED
-        // resolution can undo both halves. Recording it on the in-memory
-        // card (tenth round) evaporates at the per-command runtime rebuild
-        // production always performs; discarding the clone alone (eleventh
-        // round) erased the record with it, silently downgrading a Forfeit
-        // to "no record" — and the next mutation would then rebaseline
-        // agent content as the user's original (twelfth round).
-        let mut fresh_clone: Option<(String, Option<RecordSnapshot>)> = None;
+        // What a re-take below changes, remembered so a FAILED resolution
+        // can put it all back. Recording it on the in-memory card (tenth
+        // round) evaporates at the per-command runtime rebuild production
+        // always performs; discarding the clone alone (eleventh round)
+        // erased the record with it, silently downgrading a Forfeit to "no
+        // record" — and the next mutation would then rebaseline agent
+        // content as the user's original (twelfth round).
+        //
+        // The two halves are tracked SEPARATELY because they do not always
+        // occur together: a re-take of a path whose file is gone writes a
+        // created-by-session record and takes no clone at all, and gating
+        // the record restore on "a clone was taken" left that write
+        // standing (thirteenth round).
+        //
+        // Known limit, accepted 2026-08-12: both halves live only in this
+        // call. A crash between a successful re-take and the decision
+        // append below leaves the replaced record with no undo — on APFS
+        // that window is one clonefile plus one index write, but on a
+        // non-APFS volume it is as long as the byte copy takes. Closing it
+        // means journaling the prior record (in the index, keyed by
+        // request id, rolled back on rebuild when the log shows no
+        // decision); revisit when a restore-from-backup UI makes the
+        // index's truthfulness something the user reads directly.
+        let mut retake_clone: Option<String> = None;
+        let mut retake_prior: Option<RecordSnapshot> = None;
 
         // The card the user answered must still be true when the approval
         // lands (the user's 2026-08-10 rule): an approval executes only with
@@ -1030,9 +1087,12 @@ impl SessionRuntime {
                         .map(|p| self.ctx.backup.snapshot_record(&p))
                 })
                 .flatten();
-            // The two degraded shapes produce (id, fresh, err, rearm) and
-            // share ONE repark/record tail — the twelfth round found the
-            // hand copies already drifting on their comments.
+            // Both degraded shapes build the SAME named struct the
+            // re-present site consumes — the twelfth round replaced two
+            // drifting hand copies with a shared tail, but spelled the
+            // shared value as a bare (Option<String>, bool, Option<String>,
+            // bool), putting `fresh` and `rearm` back beside each other
+            // where transposing them compiles silently (thirteenth round).
             let recompute = if card.backup_error.is_none()
                 && card
                     .backup_id
@@ -1048,20 +1108,24 @@ impl SessionRuntime {
                 Some(if t.clones_grant_tree() {
                     // A tree clone is never re-taken behind the user's
                     // back; the shell card says what approving does.
-                    (
-                        None,
-                        false,
-                        Some(
+                    BackupDegrade {
+                        id: None,
+                        fresh: false,
+                        error: Some(
                             "the folder backup taken for this command was cleared or \
                              expired, so it would run with no restorable copy"
                                 .to_string(),
                         ),
-                        false,
-                    )
+                        rearm: false,
+                    }
                 } else {
-                    let (id, fresh, err) =
-                        self.compute_backups(t.as_ref(), &card.call.arguments, false, true);
-                    (id, fresh, err, true)
+                    let c = self.compute_backups(t.as_ref(), &card.call.arguments, false, true);
+                    BackupDegrade {
+                        id: c.id,
+                        fresh: c.fresh,
+                        error: c.error,
+                        rearm: true,
+                    }
                 })
             } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree()
             {
@@ -1070,31 +1134,30 @@ impl SessionRuntime {
                 // must not fall through to the write — the card the user
                 // finally approves has to mean what it says, so this comes
                 // back as the "nothing restorable" card instead.
-                let (id, fresh, err) =
-                    self.compute_backups(t.as_ref(), &card.call.arguments, true, true);
-                Some((id, fresh, err, false))
+                let c = self.compute_backups(t.as_ref(), &card.call.arguments, true, true);
+                Some(BackupDegrade {
+                    id: c.id,
+                    fresh: c.fresh,
+                    error: c.error,
+                    rearm: false,
+                })
             } else {
                 None
             };
-            if let Some((id, fresh, err, rearm)) = recompute {
-                if let Some(error) = err {
-                    return self.repark_degraded(
-                        request_id,
-                        prior_decision,
-                        card,
-                        BackupDegrade {
-                            id,
-                            fresh,
-                            error: Some(error),
-                            rearm,
-                        },
-                    );
+            if let Some(degrade) = recompute {
+                if degrade.error.is_some() {
+                    return self.repark_degraded(request_id, prior_decision, card, degrade);
                 }
-                // The re-take or heal succeeded. The approve path never
-                // reads the ids again; remember the clone WITH the record
-                // it replaced, so a failed append below can undo both.
-                if fresh && let Some(id) = id {
-                    fresh_clone = Some((id, prior_record));
+                // The re-take or heal succeeded, so the index may now say
+                // something this resolution wrote. Remember BOTH the clone
+                // (when one was taken) and the record it displaced —
+                // separately, because a re-take over a vanished file writes
+                // a created-by-session record and takes no clone, and
+                // hanging the record restore off the clone left that write
+                // standing when the append failed (thirteenth round).
+                retake_prior = prior_record;
+                if degrade.fresh && let Some(id) = degrade.id {
+                    retake_clone = Some(id);
                 }
             }
             // Remaining override shapes — the bare single-file card and a
@@ -1135,11 +1198,23 @@ impl SessionRuntime {
             // replaced (discard erases it, and a Forfeit downgraded to "no
             // record" silently rebaselines agent content on the next
             // mutation; twelfth round). The retry simply re-takes.
-            if let Some((id, snapshot)) = fresh_clone {
+            if let Some(id) = retake_clone {
                 self.ctx.backup.discard(&id);
-                if let Some(snapshot) = snapshot {
-                    self.ctx.backup.restore_record(snapshot);
-                }
+            }
+            if let Some(snapshot) = retake_prior
+                && let Err(err) = self.ctx.backup.restore_record(snapshot)
+            {
+                // Nothing here can repair it — the disk just failed a write
+                // — but a restore that quietly does nothing leaves exactly
+                // the erased record it was called to prevent, and the next
+                // mutation of that path would rebaseline agent content as
+                // the user's original with no trace of why (thirteenth
+                // round).
+                tracing::error!(
+                    error = %err,
+                    "the backup record replaced by a re-take could not be put back after a failed \
+                     approval; that path's next change may treat agent content as the original"
+                );
             }
             self.pending = Some(Pending::Approval {
                 request_id,
@@ -1154,6 +1229,7 @@ impl SessionRuntime {
             paused_after,
             backup_id,
             backup_fresh,
+            backup_created,
             backup_error,
             backup_rearm,
             escalation,
@@ -1240,10 +1316,13 @@ impl SessionRuntime {
                 )?,
             }
         } else {
-            // The denial must not leave behind the clone this very request
-            // caused: retaining a copy of a file the user refused to let
-            // the agent touch would be surveillance by accident.
-            self.discard_fresh_clone(backup_fresh, backup_id.as_ref());
+            // The denial must not leave behind the backup state this very
+            // request caused: retaining a copy of a file the user refused
+            // to let the agent touch would be surveillance by accident,
+            // and keeping the created-by-session record for a creation
+            // that never happened would quietly disarm backups for that
+            // path for the rest of the session.
+            self.undo_card_backup(&call, backup_fresh, backup_id.as_ref(), backup_created);
             let msg = message.unwrap_or_else(|| "The user declined this action.".to_string());
             self.record_tool_result(
                 &call.id,
@@ -1264,15 +1343,43 @@ impl SessionRuntime {
         }
     }
 
-    /// The orphan rule in one place: a request's fresh clone must not
-    /// outlive the request's failure or denial (eleventh round; the
-    /// twelfth found the guard hand-written at each site). Reachable
-    /// only for files with no prior index record — a re-take that
-    /// REPLACES a record is undone via `restore_record` at the
+    /// The orphan rule in one place: the backup state a request's OWN
+    /// computation created must not outlive that request's failure or
+    /// denial (eleventh round; the twelfth found the guard hand-written at
+    /// each site). Two halves, because a card-time computation can produce
+    /// either:
+    ///
+    /// - the fresh clone, which would otherwise retain a copy of a file the
+    ///   user refused to let the agent touch, and
+    /// - the "session created this path" record, which would otherwise
+    ///   exempt the path from every later backup and card — so a file the
+    ///   user creates there next is overwritten with nothing to restore
+    ///   (thirteenth round).
+    ///
+    /// Reachable only for state this request created: a re-take that
+    /// REPLACES an existing record is undone via `restore_record` at the
     /// decision-append site instead.
-    fn discard_fresh_clone(&self, fresh: bool, id: Option<&String>) {
+    fn undo_card_backup(&self, call: &ToolCall, fresh: bool, id: Option<&String>, created: bool) {
         if fresh && let Some(id) = id {
             self.ctx.backup.discard(id);
+        }
+        if created && let Some(t) = self.registry.get(&call.name) {
+            for raw in t.mutation_targets(&call.arguments) {
+                // A target the guard cannot resolve now is one no backup
+                // was recorded against either.
+                if let Ok(resolved) = self.ctx.guard.resolve(&raw)
+                    && let Err(e) = self.ctx.backup.forget_created(&resolved)
+                {
+                    // Cleanup must never fail the denial itself, but it
+                    // must not vanish either: the path stays exempt from
+                    // backups and only this line says why.
+                    tracing::warn!(
+                        file = %resolved.display(),
+                        error = %e,
+                        "could not take back the created-by-session record for a refused change"
+                    );
+                }
+            }
         }
     }
 

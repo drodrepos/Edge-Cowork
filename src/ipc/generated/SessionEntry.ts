@@ -36,6 +36,16 @@ backup_id?: string,
  */
 backup_fresh?: boolean, 
 /**
+ * True when THIS request's backup computation recorded the target
+ * as created by the session (it did not exist yet). Persisted for
+ * the same reason as `backup_fresh`: a deny after a restart has to
+ * take that record back, or the path stays exempt from every later
+ * backup and a file the user creates there is overwritten
+ * unprotected. Absent reads as false — the conservative side,
+ * since removing a record another request wrote would be worse.
+ */
+backup_created?: boolean, 
+/**
  * Set when the backup could not be taken. Approving a card that
  * carries this is the explicit "proceed without backup" override —
  * the write is otherwise blocked, never silently unprotected.

@@ -235,6 +235,15 @@ pub enum SessionEntry {
         /// a refused shell command's full-folder copy from lingering.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         backup_fresh: bool,
+        /// True when THIS request's backup computation recorded the target
+        /// as created by the session (it did not exist yet). Persisted for
+        /// the same reason as `backup_fresh`: a deny after a restart has to
+        /// take that record back, or the path stays exempt from every later
+        /// backup and a file the user creates there is overwritten
+        /// unprotected. Absent reads as false — the conservative side,
+        /// since removing a record another request wrote would be worse.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_created: bool,
         /// Set when the backup could not be taken. Approving a card that
         /// carries this is the explicit "proceed without backup" override —
         /// the write is otherwise blocked, never silently unprotected.
@@ -514,20 +523,40 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Read the full log. A torn FINAL line (crash mid-append) is dropped;
-    /// corruption anywhere else is an error — that log needs attention, not
-    /// silent repair.
-    pub fn entries(&self, id: &str) -> Result<Vec<SessionEntry>, StorageError> {
-        let path = self.log_path(id);
-        let raw = fs::read_to_string(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
+    /// Read the full log: the raw lines kept, paired with the entries
+    /// parsed from those SAME lines. A torn FINAL line (crash mid-append)
+    /// is dropped; corruption anywhere else is an error — that log needs
+    /// attention, not silent repair; blank lines are skipped.
+    ///
+    /// ONE definition on purpose. `branch()` needs both halves (it copies
+    /// bytes verbatim but cuts by parsed entry) and used to carry a hand
+    /// copy of this loop; two readers of the same log drifting apart is
+    /// the bug class the eleventh and twelfth rounds were spent on
+    /// (thirteenth round).
+    fn read_log(&self, id: &str) -> Result<(Vec<String>, Vec<SessionEntry>), StorageError> {
+        let raw = fs::read_to_string(self.log_path(id)).map_err(|e| {
+            // Only an absent log means "no such session". Reporting EACCES
+            // or EIO as NotFound tells the user a session that is right
+            // there in the sidebar does not exist, and the natural next
+            // move — delete it and start over — destroys a log that was
+            // never lost (thirteenth round).
+            match e.kind() {
+                std::io::ErrorKind::NotFound => StorageError::NotFound(id.to_string()),
+                _ => StorageError::Io(e),
+            }
+        })?;
         let lines: Vec<&str> = raw.lines().collect();
-        let mut out = Vec::with_capacity(lines.len());
+        let mut kept = Vec::with_capacity(lines.len());
+        let mut entries = Vec::with_capacity(lines.len());
         for (i, line) in lines.iter().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<SessionEntry>(line) {
-                Ok(e) => out.push(e),
+                Ok(e) => {
+                    kept.push((*line).to_string());
+                    entries.push(e);
+                }
                 Err(_) if i == lines.len() - 1 => {
                     tracing::warn!(session = id, "dropping torn final log line");
                     break;
@@ -540,7 +569,12 @@ impl SessionStore {
                 }
             }
         }
-        Ok(out)
+        Ok((kept, entries))
+    }
+
+    /// The parsed half of [`SessionStore::read_log`].
+    pub fn entries(&self, id: &str) -> Result<Vec<SessionEntry>, StorageError> {
+        Ok(self.read_log(id)?.1)
     }
 
     /// Rename a session. A title the user typed is theirs to keep, so this
@@ -611,34 +645,11 @@ impl SessionStore {
         // spaces cannot desynchronize under a concurrent append (twelfth
         // round: a second read could see more lines than the first and
         // index out of bounds, or copy a torn fragment into the child).
-        // Mirrors entries(): missing log = NotFound, torn final line
-        // dropped, blank lines skipped.
-        let raw = fs::read_to_string(self.log_path(parent_id))
-            .map_err(|_| StorageError::NotFound(parent_id.to_string()))?;
-        let lines: Vec<&str> = raw.lines().collect();
-        let mut raw_lines: Vec<&str> = Vec::with_capacity(lines.len());
-        let mut entries: Vec<SessionEntry> = Vec::with_capacity(lines.len());
-        for (i, line) in lines.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<SessionEntry>(line) {
-                Ok(e) => {
-                    raw_lines.push(line);
-                    entries.push(e);
-                }
-                Err(_) if i == lines.len() - 1 => {
-                    tracing::warn!(session = parent_id, "dropping torn final log line");
-                    break;
-                }
-                Err(source) => {
-                    return Err(StorageError::Corrupt {
-                        line: i + 1,
-                        source,
-                    });
-                }
-            }
-        }
+        // read_log() is the single definition of what a log line means —
+        // missing log, torn final line, blank lines, corruption — so a
+        // branch can never read the parent by a different rule than the
+        // transcript does.
+        let (raw_lines, entries) = self.read_log(parent_id)?;
 
         let cut = entries
             .iter()
@@ -759,11 +770,15 @@ mod tests {
             "pre-release builds stamp 0 — flipping this to 1 is the v1.0 \
              release act, and the flip must update this assertion \
              deliberately, bring the whole-log migration contract, revisit \
-             the load_meta clamp (a future stamp becomes a refusal, not a \
-             silent downgrade), audit branch() with a 0-stamped-parent \
-             fixture, and add an explicit restamp store method — \
-             update_meta deliberately discards format_version writes, so \
-             no restamp path exists until the migration builds its own"
+             EVERY clamp_stamp call site (a future stamp becomes a refusal, \
+             not a silent downgrade — load_meta, BOTH of update_meta's \
+             (the view handed to the closure and the meta returned), and \
+             branch()'s child meta; hardening only the load_meta one leaves \
+             set_status and rename deciding on a downgraded stamp), audit \
+             branch() with a 0-stamped-parent fixture, and add an explicit \
+             restamp store method — update_meta deliberately discards \
+             format_version writes, so no restamp path exists until the \
+             migration builds its own"
         );
 
         let old: SessionMeta = serde_json::from_value(json!({
@@ -850,6 +865,35 @@ mod tests {
             store.branch(&parent.id, "u1", "b"),
             Err(StorageError::NotFound(_))
         ));
+    }
+
+    /// Reviewer reproduction (2026-08-12, thirteenth round): every read
+    /// failure of the log was reported as "session not found". A session
+    /// whose log is intact but momentarily unreadable then looks deleted —
+    /// and the natural response, deleting it and starting over, destroys a
+    /// log that was never lost.
+    #[test]
+    fn an_unreadable_log_is_not_reported_as_a_missing_session() {
+        let (_tmp, store) = store();
+        let s = store
+            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        // Present, non-empty, and unreadable as a file.
+        let log = store.log_path(&s.id);
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+
+        let err = store.entries(&s.id).unwrap_err();
+        assert!(
+            !matches!(err, StorageError::NotFound(_)),
+            "an unreadable log is not a missing session: {err}"
+        );
+        // branch() reads through the same definition, so it agrees.
+        let err = store.branch(&s.id, "u1", "b").unwrap_err();
+        assert!(
+            !matches!(err, StorageError::NotFound(_)),
+            "branch must not call it missing either: {err}"
+        );
     }
 
     /// Tenth round: the clamp is a READ-side view. The write path must
@@ -1010,6 +1054,7 @@ mod tests {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
+                backup_created: false,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
