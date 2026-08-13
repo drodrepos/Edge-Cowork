@@ -44,14 +44,37 @@ pub struct BackupOutcome {
 }
 
 /// What the session knows about a path it was asked to mutate.
+///
+/// Note what is NOT here: any record that makes a path SKIP its backup.
+/// There used to be one — "the session created this file, so there is no
+/// original to protect" — and it was an off-switch: once written, the
+/// safety net was off for that path for the rest of the session. It could
+/// be left behind by a refused creation, a failed write, a crash, a
+/// delete-then-recreate, or a folder that moved, and then the user's own
+/// file at that path was overwritten with nothing to restore and an
+/// ordinary-looking card. Six review rounds of guards did not converge,
+/// because the danger was the shape of the thing: derived state that must
+/// stay true about the filesystem forever, whose failure mode is silent
+/// data loss (fifteenth round, the user's 2026-08-13 decision).
+///
+/// Now the only question a record answers is "does a copy already exist
+/// for this path in this task", and provenance rides ON the copy instead
+/// of deciding whether to take one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FileRecord {
     /// Baseline captured at `id`. If the user has since cleared backups,
     /// the baseline is forfeit — never re-cloned from mutated content.
-    BackedUp { id: String },
-    /// The session created this file; there is no original to protect.
-    CreatedBySession,
+    BackedUp {
+        id: String,
+        /// The copy holds content this session wrote, not the user's own:
+        /// the file did not exist when the task started. It is still a
+        /// copy and still restorable — it just must never be described to
+        /// the user as THEIR original (the sixth round's rule, kept as a
+        /// label now that it is no longer an exemption).
+        #[serde(default)]
+        agent_written: bool,
+    },
     /// The file pre-existed but its original is unrecoverable, and the
     /// user has acknowledged that on a "nothing restorable" card. Later
     /// mutations keep surfacing the override card and re-arm only behind
@@ -69,6 +92,14 @@ struct Index {
     /// deterministic suffix, so colliding inner paths cannot collide here.
     #[serde(default)]
     roots: HashMap<String, String>,
+    /// Paths this session brought into existence, recorded AFTER the
+    /// creation actually happened. Used for one thing only: labelling the
+    /// copy taken at the file's first revision, so a restore never offers
+    /// agent-written text as the user's original. Nothing here can stop a
+    /// backup from being taken, so a stale entry costs a wrong label, not
+    /// a lost file.
+    #[serde(default)]
+    created: std::collections::HashSet<String>,
 }
 
 /// What a file's record was when the snapshot was taken — or that the
@@ -95,32 +126,27 @@ pub struct RecordSnapshot {
     prior: PriorRecord,
 }
 
-/// What one backup attempt did for a path. Every non-error outcome is one
-/// of these two: a clone now protects the path, or there was no original
-/// to protect and the session's creation is recorded instead.
+/// What one backup attempt did for a path: either a copy protects it, or
+/// there was nothing there to copy.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Backed {
-    /// A clone is in place. `fresh` is true when THIS call took it.
+    /// A copy is in place. `fresh` is true when THIS call took it.
     Clone(BackupOutcome),
-    /// The path did not exist, so it carries the "created by session"
-    /// record instead of a baseline. `fresh` is true when THIS call wrote
-    /// that record — the only case a denial has to take back, since
-    /// without the write there was nothing there before (thirteenth
-    /// round: a denied creation left the record behind, and the record
-    /// exempts the path from every later backup).
-    Created { fresh: bool },
+    /// The path holds no file, so there was nothing to copy and nothing
+    /// was written down. Deliberately carries no state: the verdict this
+    /// used to record is what a refused or failed creation left behind to
+    /// disarm the path later (fifteenth round).
+    Nothing,
 }
 
 impl Backed {
-    /// The clone protecting the path, if there is one. `None` means the
-    /// path carries the created-by-session record instead — there was no
-    /// original to protect. Test-only: production matches on the variants,
-    /// because which one it is decides what a denial must undo.
+    /// The copy protecting the path, if there is one. `None` means there
+    /// was no file to copy. Test-only: production matches on the variants.
     #[cfg(test)]
     pub fn clone_taken(self) -> Option<BackupOutcome> {
         match self {
             Backed::Clone(outcome) => Some(outcome),
-            Backed::Created { .. } => None,
+            Backed::Nothing => None,
         }
     }
 }
@@ -301,25 +327,36 @@ impl BackupStore {
         self.save_index(&index)
     }
 
-    /// Take back the "session created this path" record that a request's
-    /// own computation wrote, because the request was denied or never
-    /// became a card. The session did not create the file, and leaving the
-    /// record exempts the path from every later backup — so a file the
-    /// user puts there afterwards is overwritten with nothing to restore
-    /// (thirteenth round).
-    ///
-    /// Removes ONLY a `CreatedBySession` record: a baseline or a Forfeit
-    /// belongs to some other request's truth, and a record written by an
-    /// earlier approved creation is protected by the caller passing
-    /// `created` only for the write it made itself.
-    pub fn forget_created(&self, file: &Path) -> Result<(), BackupError> {
-        let mut index = self.load_index()?;
+    /// Whether the copy held for `file` is the session's own work rather
+    /// than the user's original — what a restore list must say out loud,
+    /// and what the "copy expired" card uses so it never tells a user
+    /// their original is gone when they never had one.
+    pub fn is_agent_written(&self, file: &Path) -> bool {
         let key = file.to_string_lossy().into_owned();
-        if !matches!(index.files.get(&key), Some(FileRecord::CreatedBySession)) {
-            return Ok(());
+        self.load_index().is_ok_and(|index| {
+            matches!(
+                index.files.get(&key),
+                Some(FileRecord::BackedUp {
+                    agent_written: true,
+                    ..
+                })
+            )
+        })
+    }
+
+    /// Record that this session brought `file` into existence — called
+    /// AFTER the creation actually happened, so it states a fact rather
+    /// than an intention. Nothing about it can suppress a backup; it only
+    /// decides how the copy taken at the file's first revision is
+    /// described to the user. That is why it needs no undo on a denial, a
+    /// failed write, or a crash: an entry that never becomes true simply
+    /// never gets written, and a stale one costs a wrong label.
+    pub fn note_created(&self, file: &Path) -> Result<(), BackupError> {
+        let mut index = self.load_index()?;
+        if index.created.insert(file.to_string_lossy().into_owned()) {
+            return self.save_index(&index);
         }
-        index.files.remove(&key);
-        self.save_index(&index)
+        Ok(())
     }
 
     fn backup_inner(&self, file: &Path, heal: bool) -> Result<Backed, BackupError> {
@@ -328,10 +365,7 @@ impl BackupStore {
 
         let mut had_baseline = false;
         match index.files.get(&key) {
-            // The record is already there, so this call is not the one that
-            // wrote it and a denial of this call must leave it alone.
-            Some(FileRecord::CreatedBySession) => return Ok(Backed::Created { fresh: false }),
-            Some(FileRecord::BackedUp { id }) => {
+            Some(FileRecord::BackedUp { id, agent_written }) => {
                 if self.dir.join(id).exists() {
                     return Ok(Backed::Clone(BackupOutcome {
                         id: id.clone(),
@@ -339,9 +373,21 @@ impl BackupStore {
                     }));
                 }
                 if !heal {
+                    // The copy is gone (Clear now, or the 30-day sweep).
+                    // Say which copy: telling a user their ORIGINAL cannot
+                    // be restored, for a file this session created and
+                    // they never had a version of, is the same lie the old
+                    // exemption was invented to avoid (fifteenth round).
                     return Err(BackupError::Failed {
                         file: file.display().to_string(),
-                        message: "its earlier backup was cleared or expired, so this change would have no restorable original".into(),
+                        message: if *agent_written {
+                            "this file was created during this task and the copy of its earlier \
+                             draft was cleared or expired, so this change would have nothing to \
+                             go back to"
+                                .into()
+                        } else {
+                            "its earlier backup was cleared or expired, so this change would have no restorable original".to_string()
+                        },
                     });
                 }
                 // Healing: fall through to clone the current content into
@@ -371,26 +417,19 @@ impl BackupStore {
         if !file.exists() {
             if had_baseline {
                 // A pre-existing file whose baseline AND on-disk copy are
-                // both gone. Recording CreatedBySession here would exempt
-                // the path from every future backup and card — so if the
-                // user later restores their own content there, the session
-                // would overwrite it silently. Keep the record as it is and
-                // fail; the caller's card says nothing is restorable.
+                // both gone. Keep the record as it is and fail; the
+                // caller's card says nothing is restorable.
                 return Err(BackupError::Failed {
                     file: file.display().to_string(),
                     message: "its earlier backup was cleared or expired and the file itself is gone, so there is no current version to re-arm from".into(),
                 });
             }
-            // Remember the creation: this file's later revisions are agent
-            // drafts, not originals, and must never be backed up. Written
-            // BEFORE the mutation runs, so a crash between the two cannot
-            // leave agent content looking like a user original — which is
-            // why a denied creation has to take it back explicitly
-            // (`fresh`), rather than the record waiting for an execution
-            // that may never come.
-            index.files.insert(key, FileRecord::CreatedBySession);
-            self.save_index(&index)?;
-            return Ok(Backed::Created { fresh: true });
+            // Nothing is there, so there is nothing to copy — and NOTHING
+            // is written down. The old code recorded a verdict here ("the
+            // session created this, skip it forever"), which is what a
+            // refused or failed creation left behind to disarm the path
+            // later. The next mutation simply looks at the disk again.
+            return Ok(Backed::Nothing);
         }
 
         let root = self
@@ -436,9 +475,17 @@ impl BackupStore {
         }
 
         let id = rel.to_string_lossy().into_owned();
-        index
-            .files
-            .insert(key, FileRecord::BackedUp { id: id.clone() });
+        // Provenance rides on the copy: this content is the session's own
+        // if the session is what brought the file into existence. It
+        // changes what the user is told, never whether the copy is taken.
+        let agent_written = index.created.contains(&key);
+        index.files.insert(
+            key,
+            FileRecord::BackedUp {
+                id: id.clone(),
+                agent_written,
+            },
+        );
         if let Err(e) = self.save_index(&index) {
             // The clone exists but nothing will ever name it: the card
             // this error produces carries no backup_id, so no denial can
@@ -522,7 +569,7 @@ impl BackupStore {
             Ok(mut index) => {
                 index
                     .files
-                    .retain(|_, r| !matches!(r, FileRecord::BackedUp { id: rid } if rid == id));
+                    .retain(|_, r| !matches!(r, FileRecord::BackedUp { id: rid, .. } if rid == id));
                 if let Err(e) = self.save_index(&index) {
                     tracing::warn!(
                         backup = id,
@@ -1165,43 +1212,6 @@ mod tests {
             .expect_err("an unwritable index is not a silent no-op");
     }
 
-    /// Thirteenth round: a denied creation must take its own record back,
-    /// and only its own — a record that was already there belongs to the
-    /// request that wrote it.
-    #[test]
-    fn forgetting_a_creation_leaves_every_other_record_alone() {
-        let data = TempDir::new().unwrap();
-        let (grant, existing) = grant_with_file("kept.md", "original");
-        let created = grant.path().canonicalize().unwrap().join("new.md");
-        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
-
-        s.ensure_backup(&existing).unwrap();
-        assert_eq!(
-            s.ensure_backup(&created).unwrap(),
-            Backed::Created { fresh: true }
-        );
-
-        s.forget_created(&created).unwrap();
-        std::fs::write(&created, "the user's own file").unwrap();
-        let after = s
-            .ensure_backup(&created)
-            .unwrap()
-            .clone_taken()
-            .expect("the path is protected again");
-        assert!(after.fresh);
-
-        // A baseline is never removed by this.
-        s.forget_created(&existing).unwrap();
-        assert!(
-            !s.ensure_backup(&existing)
-                .unwrap()
-                .clone_taken()
-                .unwrap()
-                .fresh,
-            "forget_created only removes a created-by-session record"
-        );
-    }
-
     #[test]
     fn first_mutation_clones_and_later_ones_keep_the_original() {
         let data = TempDir::new().unwrap();
@@ -1222,29 +1232,116 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "original");
     }
 
-    /// Reviewer reproduction (2026-08-09): a file the session itself
-    /// created got its first draft cloned on the second write and shown to
-    /// the user as a restorable "original".
+    /// The rule from the 2026-08-09 reproduction — a file the session
+    /// created must never have its own draft offered back as the user's
+    /// "original" — restated for the design the user chose on 2026-08-13.
+    /// The draft IS copied now (there is no path where protection is
+    /// silently off), and what keeps the old promise is that the copy is
+    /// LABELLED as the session's own work.
     #[test]
-    fn a_session_created_file_is_never_backed_up() {
+    fn a_session_created_files_draft_is_copied_but_never_called_the_users_own() {
         let data = TempDir::new().unwrap();
         let grant = TempDir::new().unwrap();
         let file = grant.path().canonicalize().unwrap().join("summary.md");
         let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
 
-        assert_eq!(
-            s.ensure_backup(&file).unwrap(),
-            Backed::Created { fresh: true },
-            "creation: nothing to protect, and THIS call wrote the record"
-        );
-        std::fs::write(&file, "draft one").unwrap();
-        assert_eq!(
-            s.ensure_backup(&file).unwrap(),
-            Backed::Created { fresh: false },
-            "revising the session's own file must not record a draft as an original, \
-             and must not claim to have written a record that was already there"
-        );
+        // Creation: nothing is there to copy, and — the point of the
+        // redesign — nothing is written down either.
+        assert_eq!(s.ensure_backup(&file).unwrap(), Backed::Nothing);
         assert!(!data.path().join("S1/backups").exists());
+
+        // The session creates it and says so, then revises it.
+        std::fs::write(&file, "draft one").unwrap();
+        s.note_created(&file).unwrap();
+        let taken = s
+            .ensure_backup(&file)
+            .unwrap()
+            .clone_taken()
+            .expect("the first revision copies what is there");
+        assert!(taken.fresh);
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("S1/backups").join(&taken.id)).unwrap(),
+            "draft one"
+        );
+        assert!(
+            s.is_agent_written(&file),
+            "the copy must be labelled the session's own work, never the user's original"
+        );
+
+        // A file the user wrote is labelled as theirs.
+        let theirs = grant.path().canonicalize().unwrap().join("theirs.md");
+        std::fs::write(&theirs, "the user's file").unwrap();
+        s.ensure_backup(&theirs).unwrap().clone_taken().unwrap();
+        assert!(!s.is_agent_written(&theirs));
+    }
+
+    /// The user's 2026-08-13 question: an assistant-created file's copy
+    /// ages out on the same 30-day clock as any other. When it does, the
+    /// card must not tell the user their ORIGINAL is unrecoverable — they
+    /// never had a version of this file. That honest wording is the whole
+    /// job of the provenance label.
+    #[test]
+    fn an_expired_copy_of_an_assistant_file_does_not_claim_to_be_the_users_original() {
+        let data = TempDir::new().unwrap();
+        let grant = TempDir::new().unwrap();
+        let theirs = grant.path().canonicalize().unwrap().join("theirs.md");
+        let ours = grant.path().canonicalize().unwrap().join("ours.md");
+        std::fs::write(&theirs, "the user's file").unwrap();
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        // One copy of each kind, then both copies age away.
+        s.ensure_backup(&theirs).unwrap().clone_taken().unwrap();
+        std::fs::write(&ours, "agent draft").unwrap();
+        s.note_created(&ours).unwrap();
+        s.ensure_backup(&ours).unwrap().clone_taken().unwrap();
+        clear(data.path());
+
+        let theirs_err = s.ensure_backup(&theirs).unwrap_err().to_string();
+        assert!(
+            theirs_err.contains("no restorable original"),
+            "their own file: {theirs_err}"
+        );
+
+        let ours_err = s.ensure_backup(&ours).unwrap_err().to_string();
+        assert!(
+            ours_err.contains("created during this task"),
+            "a file the task made: {ours_err}"
+        );
+        assert!(
+            !ours_err.contains("no restorable original"),
+            "must not claim the user lost an original they never had: {ours_err}"
+        );
+    }
+
+    /// The whole reason the exemption was deleted: no note, however stale,
+    /// may stop a file from being copied. A path the session recorded as
+    /// created, that the USER then puts a file at, is protected like any
+    /// other — the failure that cost real files in five review rounds.
+    #[test]
+    fn a_stale_creation_note_never_suppresses_a_backup() {
+        let data = TempDir::new().unwrap();
+        let grant = TempDir::new().unwrap();
+        let file = grant.path().canonicalize().unwrap().join("notes.md");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        // However the note got there — a refused creation, a failed write,
+        // a crash, a delete-and-recreate — it is now stale.
+        std::fs::write(&file, "agent draft").unwrap();
+        s.note_created(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+
+        // The user writes their own file at that path.
+        std::fs::write(&file, "the user's own notes").unwrap();
+        let taken = s
+            .ensure_backup(&file)
+            .unwrap()
+            .clone_taken()
+            .expect("a stale note must never disarm the backup");
+        assert_eq!(
+            std::fs::read_to_string(data.path().join("S1/backups").join(&taken.id)).unwrap(),
+            "the user's own notes",
+            "the user's content is what gets protected"
+        );
     }
 
     /// Reviewer reproduction (2026-08-09): "Clear now" mid-session made
@@ -1326,20 +1423,17 @@ mod tests {
             "agent draft"
         );
 
-        // A path that already has a record keeps its own truth: a
-        // session-created file stays exempt, forfeit or no forfeit.
+        // A path with no file has nothing to forfeit and nothing to
+        // record; once a file appears there it is protected like any
+        // other, forfeit bookkeeping or not.
         let created = grant.path().canonicalize().unwrap().join("draft.md");
-        assert_eq!(
-            s.ensure_backup(&created).unwrap(),
-            Backed::Created { fresh: true },
-            "this call is the one that records the creation"
-        );
+        assert_eq!(s.ensure_backup(&created).unwrap(), Backed::Nothing);
         s.forfeit_baseline(&created).unwrap();
         std::fs::write(&created, "revision").unwrap();
-        assert_eq!(
-            s.ensure_backup(&created).unwrap(),
-            Backed::Created { fresh: false },
-            "an existing record is never overwritten by a forfeit"
+        let err = s.ensure_backup(&created).unwrap_err();
+        assert!(
+            err.to_string().contains("forfeited"),
+            "a forfeit still routes the next change onto the override card: {err}"
         );
     }
 
@@ -1360,8 +1454,7 @@ mod tests {
             .expect_err("nothing to re-arm from: no baseline, no file");
 
         // The record survived as BackedUp: content the user restores at
-        // this path still surfaces the forfeit and re-arms — never the
-        // silence of a CreatedBySession record.
+        // this path still surfaces the forfeit and re-arms.
         std::fs::write(&file, "restored by the user").unwrap();
         let err = s.ensure_backup(&file).unwrap_err();
         assert!(err.to_string().contains("cleared or expired"), "{err}");

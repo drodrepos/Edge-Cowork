@@ -235,22 +235,13 @@ pub enum SessionEntry {
         /// a refused shell command's full-folder copy from lingering.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         backup_fresh: bool,
-        /// The resolved path THIS request's backup computation recorded as
-        /// created by the session (it did not exist yet). Persisted for the
-        /// same reason as `backup_fresh`: a cleanup after a restart has to
-        /// take that record back, or the path stays exempt from every later
-        /// backup and a file the user creates there is overwritten
-        /// unprotected. Absent reads as "recorded nothing" — the
-        /// conservative side, since removing a record another request wrote
-        /// would be worse.
-        ///
-        /// The path rather than a flag: re-deriving the target at cleanup
-        /// time went back through the guard, which fails once a grant is
-        /// revoked or a folder moves, and the cleanup was silently skipped
-        /// with it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        backup_created: Option<String>,
+        // No created-by-session field: this entry used to persist one so a
+        // denial could take that record back, and the record itself was an
+        // off-switch that disarmed backups for a path whose stale entries
+        // cost users their files. Both are gone (fifteenth round). Old
+        // logs carrying the field — in either the bool or the string shape
+        // it briefly had — still parse: serde ignores fields it does not
+        // know, so a session written by an older build stays readable.
         /// Set when the backup could not be taken. Approving a card that
         /// carries this is the explicit "proceed without backup" override —
         /// the write is otherwise blocked, never silently unprotected.
@@ -559,14 +550,17 @@ impl SessionStore {
         raw: &'a str,
         mut keep: impl FnMut(&'a str, SessionEntry),
     ) -> Result<(), StorageError> {
-        let lines: Vec<&str> = raw.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
+        // Peeked rather than collected: knowing whether a line is the last
+        // one does not require a vector with an entry per line, on a path
+        // that runs on every rebuild and every transcript read.
+        let mut lines = raw.lines().enumerate().peekable();
+        while let Some((i, line)) = lines.next() {
             if line.trim().is_empty() {
                 continue;
             }
             match serde_json::from_str::<SessionEntry>(line) {
                 Ok(e) => keep(line, e),
-                Err(_) if i == lines.len() - 1 => {
+                Err(_) if lines.peek().is_none() => {
                     tracing::warn!(session = id, "dropping torn final log line");
                     break;
                 }
@@ -584,7 +578,10 @@ impl SessionStore {
     /// Read the full log.
     pub fn entries(&self, id: &str) -> Result<Vec<SessionEntry>, StorageError> {
         let raw = self.read_log_raw(id)?;
-        let mut out = Vec::new();
+        // One line per entry at most, so the line count is the right
+        // reservation: without it this regrows and memmoves its way up on
+        // every rebuild of a long session.
+        let mut out = Vec::with_capacity(raw.lines().count());
         Self::parse_log(id, &raw, |_, e| out.push(e))?;
         Ok(out)
     }
@@ -887,6 +884,28 @@ mod tests {
         ));
     }
 
+    /// Reviewer reproduction (2026-08-13, fifteenth round): a field that
+    /// changed shape between builds made every session written by the
+    /// older one unreadable — one unparseable line fails the whole log, so
+    /// the transcript, the parked card and branching all error out and the
+    /// user's natural response is to delete a log that was never damaged.
+    /// The field is gone now; what this pins is that its absence is
+    /// TOLERANT, in both shapes it ever had.
+    #[test]
+    fn log_lines_from_older_builds_still_parse() {
+        for legacy in [
+            r#"{"t":"approval_request","id":"r1","ts":1,"call_id":"c1","tool":"write_file","summary":"s","risk":"write","backup_created":true}"#,
+            r#"{"t":"approval_request","id":"r1","ts":1,"call_id":"c1","tool":"write_file","summary":"s","risk":"write","backup_created":"/Users/x/notes.md"}"#,
+        ] {
+            let parsed = serde_json::from_str::<SessionEntry>(legacy);
+            assert!(
+                parsed.is_ok(),
+                "a log line from an older build must still open: {:?}",
+                parsed.err()
+            );
+        }
+    }
+
     /// Reviewer reproduction (2026-08-12, thirteenth round): every read
     /// failure of the log was reported as "session not found". A session
     /// whose log is intact but momentarily unreadable then looks deleted —
@@ -1074,7 +1093,6 @@ mod tests {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,

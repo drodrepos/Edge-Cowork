@@ -113,7 +113,16 @@ impl Harness {
 
     /// Same, with the session's profile instructions in play.
     fn reload_with_profile(&mut self, mode: PermissionMode, instructions: &str) {
-        let graveyard = TempDir::new().unwrap();
+        // The mode a later rebuild must use is the CURRENT one, not the one
+        // the harness started in: a test that tightens permissions mid-run
+        // and then answers a card would otherwise have the answer land
+        // under the looser mode and pass for the wrong reason (fifteenth
+        // round). Production reads it from the session's own meta.
+        self.mode = mode;
+        // The graveyard is kept across reloads: it holds what delete_path
+        // trashed, and silently replacing it made "answer a card" destroy
+        // evidence a test may be about to assert on (fifteenth round).
+        let graveyard = self._graveyard.path().to_path_buf();
         let (tx, rx) = mpsc::unbounded_channel();
         self.rt = SessionRuntime::load(
             &self.session_id,
@@ -122,7 +131,7 @@ impl Harness {
             Arc::new(ToolRegistry::standard()),
             ToolCtx {
                 guard: PathGuard::new([self.grant.path().to_path_buf()]).unwrap(),
-                trasher: Arc::new(GraveyardTrasher(graveyard.path().to_path_buf())),
+                trasher: Arc::new(GraveyardTrasher(graveyard.clone())),
                 backup: Arc::new(BackupStore::new(
                     self.store.data_root().session_dir(&self.session_id),
                     vec![self.grant.path().to_path_buf()],
@@ -138,7 +147,6 @@ impl Harness {
             tx,
         )
         .unwrap();
-        self._graveyard = graveyard;
         self.events = rx;
     }
 
@@ -151,6 +159,11 @@ impl Harness {
     /// deleted the user's only pre-mutation copy (fourteenth round).
     /// Reach for this rather than a bare `rt.resolve_approval` whenever a
     /// test spans more than one user action.
+    ///
+    /// Like production, the rebuild starts a FRESH event stream: events
+    /// emitted before the click are not in it. Drain what you need to
+    /// assert on before calling this. The graveyard and every other piece
+    /// of harness state survive.
     async fn user_resolves(
         &mut self,
         request_id: Option<&str>,
@@ -734,7 +747,6 @@ async fn crash_window_read_reruns_silently() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -836,7 +848,6 @@ async fn crash_window_write_reasks_the_user() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -932,7 +943,6 @@ async fn crash_window_denied_completes_the_record() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -1353,7 +1363,6 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         paused_after: None,
         backup_id: None,
         backup_fresh: false,
-        backup_created: None,
         backup_error: None,
         backup_rearm: false,
         escalation: None,
@@ -1386,7 +1395,6 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         paused_after: Some(20),
         backup_id: None,
         backup_fresh: false,
-        backup_created: None,
         backup_error,
         backup_rearm: false,
         escalation: None,
@@ -1520,7 +1528,6 @@ async fn blast_radius_state_survives_reload_while_parked() {
             paused_after: None,
             backup_id: None,
             backup_fresh: false,
-            backup_created: None,
             backup_error: None,
             backup_rearm: false,
             escalation: None,
@@ -1585,7 +1592,6 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
@@ -2907,14 +2913,80 @@ async fn a_denial_clears_a_created_record_the_card_never_knew_about() {
     h.assert_no_rejections().await;
 }
 
-/// Reviewer reproduction (2026-08-13, fourteenth xhigh round): the mirror
-/// of the crash-window clone rule, for the created-by-session record. A
-/// deny in the crash window used to call forget_created for a file the
-/// agent HAD created, so the agent's own first draft was cloned as "the
-/// user's original" on the next edit and a later restore would hand the
-/// user agent-written text as their own content.
+/// Reviewer reproduction (2026-08-13, fifteenth round): the fourteenth
+/// round narrowed the deny-side cleanup to "no decision is on disk",
+/// which also caught DENIALS interrupted before their result landed. A
+/// denial is unambiguous evidence the tool never ran — the decision is
+/// always persisted first — so completing one must still discard the copy
+/// the refused request took. Only an APPROVED decision leaves the outcome
+/// unknown.
 #[tokio::test]
-async fn a_crash_window_denial_keeps_the_record_of_a_real_creation() {
+async fn a_denial_completed_after_a_restart_still_discards_the_refused_copy() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "d1",
+                "write_file",
+                &json!({"path": g.join("private.md").to_string_lossy(), "content": "agent edit"}),
+            ),
+            MockTurn::text("Understood."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("private.md"), "the user's file").unwrap();
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+
+    h.rt.send_message("edit it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    assert!(
+        !walkdir_files(&backups).is_empty(),
+        "the card took a copy of the user's file"
+    );
+
+    // The user denies; the decision lands, then the app dies before the
+    // denial's result is appended.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Denied,
+        message: None,
+        remember: false,
+    });
+
+    // On relaunch the interrupted denial is completed.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.resume().await.unwrap(), SessionStatus::Idle);
+
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("private.md")).unwrap(),
+        "the user's file",
+        "the refused change never ran"
+    );
+    let leftovers = walkdir_files(&backups);
+    assert!(
+        leftovers.is_empty(),
+        "a copy of a file the user refused must not survive the denial, whenever it \
+         was completed: {leftovers:?}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The promise the deleted exemption existed to keep, now kept by a
+/// label instead (the user's 2026-08-13 decision): a file the assistant
+/// creates IS copied before its next revision — there is no path where
+/// protection is silently off — but that copy is recorded as the
+/// assistant's own work, so a restore can never offer it back as the
+/// user's original.
+#[tokio::test]
+async fn an_assistant_created_file_is_copied_and_labelled_as_its_own_work() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         let path = g.join("draft.md").to_string_lossy().into_owned();
         vec![
@@ -2923,44 +2995,36 @@ async fn a_crash_window_denial_keeps_the_record_of_a_real_creation() {
                 "write_file",
                 &json!({"path": path, "content": "agent draft"}),
             ),
-            MockTurn::text("Done."),
+            MockTurn::text("Made it."),
             MockTurn::tool_call(
                 "k2",
                 "write_file",
                 &json!({"path": path, "content": "agent revision"}),
             ),
-            MockTurn::text("Again."),
+            MockTurn::text("Revised it."),
         ]
     })
     .await;
-    let file = h.grant.path().join("draft.md");
+    let file = h.grant.path().canonicalize().unwrap().join("draft.md");
+    let session_dir = h.store.data_root().session_dir(&h.session_id);
 
+    // The assistant creates the file, for real, through the tool.
     h.rt.send_message("make a draft").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval
     );
     let r1 = h.parked_request_id();
-
-    // The approval lands and the creation RUNS, but the app dies before
-    // the tool result is appended: the crash window.
-    h.append(&SessionEntry::ApprovalDecision {
-        request_id: r1.clone(),
-        ts: 5,
-        decision: ApprovalOutcome::Approved,
-        message: None,
-        remember: false,
-    });
-    std::fs::write(&file, "agent draft").unwrap();
-
-    // On relaunch the card is re-asked and the user, unsure, declines.
     assert_eq!(
-        h.user_resolves(Some(&r1), false).await.unwrap(),
+        h.user_resolves(Some(&r1), true).await.unwrap(),
         SessionStatus::Idle
     );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "agent draft");
+    let (backup_id, _) = card_backup(&h, "k1");
+    assert_eq!(backup_id, None, "nothing existed to copy at creation");
 
-    // The record must have SURVIVED: the session really did create this
-    // file, so its later revisions are agent drafts, never originals.
+    // Its next revision copies the draft — protection is never off —
+    // and the copy is labelled as the assistant's work.
     h.rt.send_message("revise it").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
@@ -2968,10 +3032,13 @@ async fn a_crash_window_denial_keeps_the_record_of_a_real_creation() {
     );
     let (backup_id, backup_error) = card_backup(&h, "k2");
     assert_eq!(backup_error, None);
-    assert_eq!(
-        backup_id, None,
-        "the agent's own draft must never be cloned as the user's original; \
-         a backup here means the crash-window denial erased a truthful record"
+    let backup_id = backup_id.expect("the draft is copied before it is revised");
+    assert_clone_holds(&h, &backup_id, "agent draft");
+    let store = BackupStore::new(session_dir, vec![h.grant.path().to_path_buf()]);
+    assert!(
+        store.is_agent_written(&file),
+        "the copy must be labelled the assistant's own work; unlabelled, a restore \
+         would hand this draft back to the user as their original"
     );
     h.assert_no_rejections().await;
 }
@@ -3616,7 +3683,6 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 paused_after: None,
                 backup_id: Some(baseline_id),
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,

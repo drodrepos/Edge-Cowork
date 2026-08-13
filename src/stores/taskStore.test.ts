@@ -25,6 +25,7 @@ vi.mock("@/ipc/commands", () => ({
 
 import * as api from "@/ipc/commands";
 import {
+  UNKNOWN_STATUS,
   isParkedStatus,
   mergeLiveActions,
   needsCardReload,
@@ -1287,6 +1288,51 @@ describe("running a turn", () => {
     expect(
       (api.answerQuestion as Mock).mock.calls[0][2].questions[0].multi_select,
     ).toBe(false);
+  });
+
+  it("says so when the engine reports a state it does not recognize", async () => {
+    // Fifteenth round: rendering an unknown status as parked strands the
+    // session with a card that can never load; rendering it as idle makes
+    // a run that is still waiting look finished. Consecutive rounds
+    // shipped both. Neither guess is right — surface it.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    (api.getTranscript as Mock).mockRejectedValue(new Error("no log"));
+    (api.runTurn as Mock).mockResolvedValue("awaiting_grant");
+
+    await useTaskStore.getState().send("go");
+
+    expect(useTaskStore.getState().error).toBe(UNKNOWN_STATUS);
+    expect(useTaskStore.getState().status).toBe("idle");
+  });
+
+  it("says so when an unrecognized status arrives as a live event", async () => {
+    // The common path: the engine streams its state during a run. This is
+    // one of only two places an engine-supplied status is written to the
+    // store straight through, and it was the one the first version of
+    // this fix missed.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("go");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    emit({
+      type: "taskState",
+      state: "awaiting_grant" as unknown as SessionStatus,
+    } as unknown as AgentEvent);
+
+    expect(useTaskStore.getState().error).toBe(UNKNOWN_STATUS);
+    expect(useTaskStore.getState().status).toBe("idle");
+    run.resolve("idle");
+    await sending;
   });
 
   it("treats a status it does not recognize as not parked", () => {

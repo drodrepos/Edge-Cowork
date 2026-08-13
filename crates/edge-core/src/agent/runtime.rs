@@ -88,19 +88,6 @@ struct ApprovalCard {
     /// an earlier approved mutation captured.
     backup_id: Option<String>,
     backup_fresh: bool,
-    /// The resolved path whose "session created this path" record THIS
-    /// request's backup computation wrote, when it wrote one. Left behind
-    /// for a creation that never happened, that record exempts the path
-    /// from every later backup and card, so a file the user puts there
-    /// afterwards is overwritten unprotected (thirteenth round). Only this
-    /// request's own write is undone — a record an earlier approved
-    /// creation wrote is that request's truth.
-    ///
-    /// The PATH, not a flag: recomputing the target at cleanup time meant
-    /// re-resolving it through the guard, which silently gave up when the
-    /// grant had been revoked or the folder moved while the card sat
-    /// parked — and gave up on the cleanup with it (fourteenth round).
-    backup_created: Option<String>,
     /// The pre-mutation backup failed; approving proceeds without one.
     backup_error: Option<String>,
     /// Beside `backup_error`: approving first re-takes a baseline of the
@@ -129,9 +116,6 @@ struct ComputedBackup {
     id: Option<String>,
     /// THIS computation took that clone.
     fresh: bool,
-    /// The resolved path THIS computation recorded as created by the
-    /// session, if it recorded one.
-    created: Option<String>,
     /// The backup could not be taken; approving is the explicit override.
     error: Option<String>,
 }
@@ -145,7 +129,6 @@ impl ComputedBackup {
         BackupDegrade {
             id: self.id,
             fresh: self.fresh,
-            created: self.created,
             error: self.error,
             rearm,
         }
@@ -157,7 +140,6 @@ impl ComputedBackup {
 struct BackupDegrade {
     id: Option<String>,
     fresh: bool,
-    created: Option<String>,
     error: Option<String>,
     rearm: bool,
 }
@@ -175,7 +157,6 @@ impl BackupDegrade {
         BackupDegrade {
             id: std::mem::replace(&mut card.backup_id, self.id),
             fresh: std::mem::replace(&mut card.backup_fresh, self.fresh),
-            created: std::mem::replace(&mut card.backup_created, self.created),
             error: std::mem::replace(&mut card.backup_error, self.error),
             rearm: std::mem::replace(&mut card.backup_rearm, self.rearm),
         }
@@ -278,11 +259,6 @@ impl SessionRuntime {
                         // for 30 days.
                         backup_id: a.backup_id,
                         backup_fresh: a.backup_fresh,
-                        // Likewise restored: a denial after restart takes
-                        // back the created-by-session record this request
-                        // wrote, instead of leaving the path exempt from
-                        // every later backup (thirteenth round).
-                        backup_created: a.backup_created.clone(),
                         backup_error: a.backup_error,
                         backup_rearm: a.backup_rearm,
                         escalation: a.escalation,
@@ -731,7 +707,6 @@ impl SessionRuntime {
             let ComputedBackup {
                 id: mut backup_id,
                 fresh: mut backup_fresh,
-                created: backup_created,
                 error: mut backup_error,
             } = self.compute_backups(tool.as_ref(), &call.arguments, false, false);
 
@@ -778,7 +753,6 @@ impl SessionRuntime {
                             paused_after,
                             backup_id,
                             backup_fresh,
-                            backup_created,
                             backup_error,
                             backup_rearm,
                             escalation,
@@ -805,14 +779,16 @@ impl SessionRuntime {
             tool: call.name.clone(),
             summary: tool.summarize(&call.arguments),
         });
+        // What is missing before the call tells us afterwards what this
+        // call created — observed, not assumed.
+        let absent_before = self.absent_targets(call);
         let (status, result) = match tool.execute(call.arguments.clone(), &self.ctx, opts).await {
             Ok(v) => (ToolResultStatus::Ok, v),
             Err(e) => (ToolResultStatus::Error, e.to_result_value()),
         };
         self.run_actions += 1;
-        // Before the result is recorded, so a failed append cannot skip it:
-        // a creation that produced no file leaves a record claiming one.
-        self.settle_created_records(call);
+        // Before the result is recorded, so a failed append cannot skip it.
+        self.note_created_paths(&absent_before);
         self.record_tool_result(&call.id, &call.name, status, result)?;
         self.emit(AgentEvent::ToolFinished {
             call_id: call.id.clone(),
@@ -883,12 +859,9 @@ impl SessionRuntime {
                             computed.id = Some(b.id);
                             computed.fresh = b.fresh;
                         }
-                        Ok(Backed::Created { fresh }) => {
-                            if fresh {
-                                computed.created =
-                                    Some(resolved.to_string_lossy().into_owned());
-                            }
-                        }
+                        // Nothing there to copy, and nothing recorded:
+                        // the card simply carries no backup.
+                        Ok(Backed::Nothing) => {}
                         Err(e) => computed.error = Some(e.to_string()),
                     }
                 }
@@ -973,7 +946,6 @@ impl SessionRuntime {
                 paused_after: card.paused_after,
                 backup_id: card.backup_id.clone(),
                 backup_fresh: card.backup_fresh,
-                backup_created: card.backup_created.clone(),
                 backup_error: card.backup_error.clone(),
                 backup_rearm: card.backup_rearm,
                 escalation: card.escalation.clone(),
@@ -996,15 +968,8 @@ impl SessionRuntime {
             // any clone is taken. The mirror of this rule at the
             // decision-append site IS reproduced across a reload
             // (a_forfeit_survives_a_failed_approve_and_its_denial).
-            self.undo_card_backup(
-                &card.call,
-                card.backup_fresh,
-                card.backup_id.as_ref(),
-                card.backup_created.as_deref(),
-                // No card ever existed, so nothing this request proposed
-                // can have run.
-                true,
-            );
+            // No card ever existed, so nothing this request proposed ran.
+            self.undo_card_backup(card.backup_fresh, card.backup_id.as_ref(), true);
             return Err((e.into(), Some(Box::new(card))));
         }
         self.emit_approval_card(request_id.clone(), &card, tier, summary);
@@ -1057,7 +1022,7 @@ impl SessionRuntime {
         let Some(Pending::Approval {
             request_id,
             prior_decision,
-            mut card,
+            card,
         }) = held
         else {
             // Reached when a card is answered that the engine no longer
@@ -1191,15 +1156,6 @@ impl SessionRuntime {
                 if degrade.fresh && let Some(id) = degrade.id {
                     retake_clone = Some(id);
                 }
-                // A re-take over a path whose file is gone records the
-                // creation. That record belongs to THIS request now, so
-                // the card must carry it or nothing downstream can take it
-                // back — the crash-window re-ask can still end in a deny
-                // (fourteenth round; the thirteenth reasoned there was no
-                // deny after an approve and was simply wrong).
-                if let Some(created) = degrade.created {
-                    card.backup_created = Some(created);
-                }
             }
             // Remaining override shapes — the bare single-file card and a
             // shell tree's card — proceed: the card said nothing is
@@ -1270,7 +1226,6 @@ impl SessionRuntime {
             paused_after,
             backup_id,
             backup_fresh,
-            backup_created,
             backup_error,
             backup_rearm,
             escalation,
@@ -1373,11 +1328,11 @@ impl SessionRuntime {
             // Deny arriving as its own Tauri command never saw it
             // (fourteenth round).
             self.undo_card_backup(
-                &call,
                 backup_fresh,
                 backup_id.as_ref(),
-                backup_created.as_deref(),
-                prior_decision.is_none(),
+                // A denial means the tool never ran, whenever it was
+                // decided; only an approved decision leaves that unknown.
+                !matches!(prior_decision, Some(ApprovalOutcome::Approved)),
             );
             let msg = message.unwrap_or_else(|| "The user declined this action.".to_string());
             self.record_tool_result(
@@ -1399,106 +1354,69 @@ impl SessionRuntime {
         }
     }
 
-    /// The orphan rule in one place: the backup state a request's OWN
-    /// computation created must not outlive that request — but only when
-    /// the request's mutation never happened. Those are different
-    /// conditions, and conflating them ("the user denied" ⇒ "undo") is
-    /// what the fourteenth round found: in the crash window a decision is
-    /// already on disk and the tool MAY have run, so a Deny there was
-    /// deleting the clone that had become the only copy of the user's
-    /// pre-mutation content.
+    /// The orphan rule: a copy taken for a request the user REFUSED must
+    /// not outlive it — retaining a copy of a file they refused to let the
+    /// agent touch would be surveillance by accident.
     ///
     /// `never_ran` is the caller's answer to "is this request's mutation
-    /// known NOT to have happened?" — true for a denial of an undecided
-    /// request and for a card that never got parked, false in the crash
-    /// window, where nothing but the filesystem can say.
+    /// known not to have happened?". A denial is unambiguous evidence of
+    /// that, whenever it was decided: the decision is always persisted
+    /// BEFORE the tool runs, so a Denied entry means the tool never got
+    /// its turn. Only an APPROVED decision leaves the outcome unknown —
+    /// that is the crash window, and there the copy may have become the
+    /// user's only pre-mutation version, so it stays. The fourteenth round
+    /// fixed this by asking "is any decision on disk", which also caught
+    /// completed denials and kept the refused copy (fifteenth round).
     ///
-    /// Two halves:
-    /// - the clone, discarded only when the mutation is KNOWN not to have
-    ///   run: retaining a copy of a file the user refused would be
-    ///   surveillance by accident, but deleting the baseline of a write
-    ///   that already executed destroys the user's only original.
-    /// - the created-by-session record, taken back when the mutation is
-    ///   known not to have run OR the file is simply not there — a path
-    ///   that does not exist was not created, whoever decided what. Left
-    ///   standing it exempts the path from every later backup and card.
-    fn undo_card_backup(
-        &self,
-        call: &ToolCall,
-        fresh: bool,
-        id: Option<&String>,
-        created: Option<&str>,
-        never_ran: bool,
-    ) {
+    /// There is no record half any more. The created-by-session record
+    /// this used to take back does not exist: nothing is written down for
+    /// a path with no file, so a refused or failed creation leaves nothing
+    /// behind to clean up.
+    fn undo_card_backup(&self, fresh: bool, id: Option<&String>, never_ran: bool) {
         if never_ran && fresh && let Some(id) = id {
             self.ctx.backup.discard(id);
         }
-        // This request's own record, when its mutation certainly did not
-        // run — true even if a file is there now, because the user may
-        // have created one while the card sat parked, and that file is
-        // theirs to protect.
-        if never_ran && let Some(path) = created {
-            self.forget_created_record(path);
-        }
-        // And the derived half, which needs no flag at all.
-        self.settle_created_records(call);
     }
 
-    /// Settle the created-by-session records for a call: a record for a
-    /// path with NO FILE is a lie whoever wrote it, so it goes.
+    /// Record any path this call brought into existence, so the copy taken
+    /// at that file's FIRST REVISION can be described honestly rather than
+    /// offered back as the user's own original.
     ///
-    /// The record is written BEFORE the mutation on purpose, so a crash
-    /// cannot leave agent content looking like a user original — which
-    /// means a mutation that never produced a file leaves a record
-    /// claiming a creation that did not happen, exempting the path from
-    /// every later backup for the rest of the session (fourteenth round:
-    /// the rule was applied on denial only, so a failed or interrupted
-    /// execution kept the lie). The file itself is the evidence, and it
-    /// answers for records this session cannot otherwise account for.
-    ///
-    /// Derived from the call rather than from a remembered path, because
-    /// the record is not always one the log knows about: an approve-time
-    /// re-take can write it, and a crash before the tool result leaves
-    /// only the index and the call itself as evidence (fourteenth round).
-    fn settle_created_records(&self, call: &ToolCall) {
-        let Some(tool) = self.registry.get(&call.name) else {
-            return;
-        };
-        for raw in tool.mutation_targets(&call.arguments) {
-            match self.ctx.guard.resolve(&raw) {
-                Ok(resolved) if !resolved.exists() => {
-                    self.forget_created_record(&resolved.to_string_lossy())
-                }
-                Ok(_) => {}
-                // A target that no longer resolves (its grant revoked, its
-                // folder moved) may still carry a record. Say so rather
-                // than skipping in silence, which is how the deny-side
-                // cleanup came to give up unnoticed (fourteenth round).
-                Err(e) => tracing::warn!(
-                    target = raw,
+    /// Called after execution with the set of targets that did not exist
+    /// beforehand, so it states what happened rather than what was
+    /// intended. That ordering is the whole point: an intention that never
+    /// comes true is never written, so there is nothing to undo on a
+    /// denial, a failed write, or a crash — the class of bug that six
+    /// rounds of guards could not close (fifteenth round).
+    fn note_created_paths(&self, absent_before: &[PathBuf]) {
+        for path in absent_before {
+            if !path.exists() {
+                continue;
+            }
+            if let Err(e) = self.ctx.backup.note_created(path) {
+                // Only a label is at stake, so this never fails the call.
+                tracing::warn!(
+                    file = %path.display(),
                     error = %e,
-                    "could not check a mutation target for a stale created-by-session record"
-                ),
+                    "could not record that this task created a file; a later copy of it may be \
+                     described as the user's own original"
+                );
             }
         }
     }
 
-    /// Take back one created-by-session record, saying so if it cannot.
-    /// The path is the one that was RECORDED, not one re-derived from the
-    /// call — re-resolving through the guard silently gave up whenever the
-    /// grant had been revoked or the folder moved while the card sat
-    /// parked, and gave up on the cleanup with it (fourteenth round).
-    fn forget_created_record(&self, path: &str) {
-        if let Err(e) = self.ctx.backup.forget_created(Path::new(path)) {
-            // Cleanup must never fail the decision itself, but it must not
-            // vanish either: the path stays exempt from backups and only
-            // this line says why.
-            tracing::warn!(
-                file = path,
-                error = %e,
-                "could not take back the created-by-session record for a change that never happened"
-            );
-        }
+    /// The call's mutation targets that hold no file right now. Taken
+    /// before execution so [`SessionRuntime::note_created_paths`] can tell
+    /// afterwards which ones this call brought into existence.
+    fn absent_targets(&self, call: &ToolCall) -> Vec<PathBuf> {
+        let Some(tool) = self.registry.get(&call.name) else {
+            return Vec::new();
+        };
+        tool.mutation_targets(&call.arguments)
+            .iter()
+            .filter_map(|raw| self.ctx.guard.resolve(raw).ok())
+            .filter(|p| !p.exists())
+            .collect()
     }
 
     /// Park the degraded replacement for a card whose promised protection
@@ -1649,22 +1567,18 @@ impl SessionRuntime {
                     // Approved write/delete/shell with unknown outcome, or
                     // undecided: (re-)ask the user.
                     _ => {
-                        if let Some(Pending::Approval {
-                            prior_decision: pd,
-                            card: held,
-                            ..
-                        }) = &mut self.pending
-                        {
-                            // A decision was already on disk, so the tool may
-                            // already have run. Its backup is then the only
-                            // copy of the pre-mutation content, not a clone
-                            // this still-open request exclusively caused —
-                            // declining must not discard it.
-                            if pd.is_some() {
-                                held.backup_fresh = false;
-                            }
-                            *pd = None; // a fresh decision will be recorded
-                        }
+                        // No in-memory adjustment here. The rule that a
+                        // crash-window decline must not discard the copy
+                        // (it may be the user's only pre-mutation version)
+                        // now lives in resolve_approval, read off the LOG —
+                        // which is the only place it can live, since
+                        // production answers every card in a runtime
+                        // rebuilt from that log. Zeroing fields on this
+                        // instance instead is what made the guard look
+                        // effective for twelve rounds while production
+                        // deleted the user's original, and clearing
+                        // prior_decision here would now erase the very
+                        // signal the real guard reads (fifteenth round).
                         self.emit_approval_card(request_id, &card, tier, summary);
                         self.set_status(SessionStatus::AwaitingApproval)?;
                         Ok(SessionStatus::AwaitingApproval)

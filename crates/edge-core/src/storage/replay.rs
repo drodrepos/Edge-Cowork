@@ -38,9 +38,6 @@ pub struct PendingApproval {
     /// whether it took it exclusively — so a deny after restart can discard.
     pub backup_id: Option<String>,
     pub backup_fresh: bool,
-    /// Carried from the logged request: the path this request recorded as
-    /// created by the session, so a cleanup after restart takes it back.
-    pub backup_created: Option<String>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -96,7 +93,6 @@ struct Request {
     escalation: Option<String>,
     backup_id: Option<String>,
     backup_fresh: bool,
-    backup_created: Option<String>,
     call: Option<ToolCall>,
     /// A later request re-claimed this one's call (the runtime re-presented
     /// its card): the card was withdrawn, so nothing about it — including a
@@ -228,7 +224,6 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 paused_after,
                 backup_id,
                 backup_fresh,
-                backup_created,
                 backup_error,
                 backup_rearm,
                 escalation,
@@ -288,7 +283,6 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     escalation: escalation.clone(),
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
-                    backup_created: backup_created.clone(),
                     call: index.map(|i| turn_calls[i].clone()),
                     superseded: false,
                 });
@@ -344,7 +338,6 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 escalation: r.escalation.clone(),
                 backup_id: r.backup_id.clone(),
                 backup_fresh: r.backup_fresh,
-                backup_created: r.backup_created.clone(),
                 decided: decisions.get(&r.id).cloned(),
             })
         })
@@ -480,7 +473,6 @@ mod tests {
             paused_after: None,
             backup_id: None,
             backup_fresh: false,
-            backup_created: None,
             backup_error: None,
             backup_rearm: false,
             escalation: None,
@@ -827,7 +819,6 @@ mod tests {
                 paused_after: None,
                 backup_id: None,
                 backup_fresh: false,
-                backup_created: None,
                 backup_error: Some("its earlier backup was cleared or expired".into()),
                 backup_rearm: true,
                 escalation: None,
@@ -865,7 +856,6 @@ mod tests {
             paused_after: None,
             backup_id: None,
             backup_fresh: false,
-            backup_created: None,
             backup_error: Some("its earlier backup was cleared or expired".into()),
             backup_rearm: true,
             escalation: None,

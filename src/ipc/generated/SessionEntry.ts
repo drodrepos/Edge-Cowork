@@ -36,22 +36,6 @@ backup_id?: string,
  */
 backup_fresh?: boolean, 
 /**
- * The resolved path THIS request's backup computation recorded as
- * created by the session (it did not exist yet). Persisted for the
- * same reason as `backup_fresh`: a cleanup after a restart has to
- * take that record back, or the path stays exempt from every later
- * backup and a file the user creates there is overwritten
- * unprotected. Absent reads as "recorded nothing" — the
- * conservative side, since removing a record another request wrote
- * would be worse.
- *
- * The path rather than a flag: re-deriving the target at cleanup
- * time went back through the guard, which fails once a grant is
- * revoked or a folder moves, and the cleanup was silently skipped
- * with it.
- */
-backup_created?: string, 
-/**
  * Set when the backup could not be taken. Approving a card that
  * carries this is the explicit "proceed without backup" override —
  * the write is otherwise blocked, never silently unprotected.

@@ -257,7 +257,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         });
         break;
       case "taskState":
-        set({ status: event.state });
+        set(engineStatus(event.state));
         break;
       case "turnFinished":
         set({
@@ -310,7 +310,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       set({
         streaming: "",
         liveActions: [],
-        status: isParkedStatus(status) ? status : "idle",
+        // A parked status is kept so the card stays on screen; anything
+        // else collapses to idle, and an unrecognized one says so.
+        ...engineStatus(isParkedStatus(status) ? status : "idle"),
+        ...(knownStatus(status) ? {} : { error: UNKNOWN_STATUS }),
       });
       return false;
     }
@@ -701,6 +704,52 @@ function pendingFromLog(entries: SessionEntry[]): {
  * round: the pair was hand-written in three places, so a future parked
  * status added to one would miss the others).
  */
+/**
+ * Store an engine-supplied status. Every OTHER status in this store is a
+ * literal derived from the log; these are the only two places a value
+ * from the engine is written straight through, so the "is this a status
+ * we know" question belongs here rather than at each reader.
+ *
+ * An unrecognized status is not something to guess at. Rendering it as
+ * parked strands the session with a card that can never load; rendering
+ * it as idle makes a run that is still waiting look finished. Consecutive
+ * review rounds shipped both, because the code had to answer a boolean
+ * for a value it has no meaning for (fifteenth round). Say so instead.
+ */
+function engineStatus(status: SessionStatus): {
+  status: SessionStatus;
+  error?: string;
+} {
+  if (!knownStatus(status)) return { status: "idle", error: UNKNOWN_STATUS };
+  return { status };
+}
+
+/** Shown when the engine reports a state this build has no meaning for. */
+export const UNKNOWN_STATUS =
+  "This task reported a state this version of the app doesn't recognize. Updating the app should resolve it.";
+
+/**
+ * Whether `status` is one this build knows. The engine and the interface
+ * are versioned together in a release, but a dev run can pair a rebuilt
+ * core with an older bundle, and then a status outside the union arrives
+ * as a plain string that every predicate below would answer wrongly.
+ */
+export function knownStatus(status: SessionStatus): boolean {
+  switch (status) {
+    case "idle":
+    case "running":
+    case "interrupted":
+    case "awaiting_approval":
+    case "awaiting_answer":
+      return true;
+    default: {
+      const unhandled: never = status;
+      void unhandled;
+      return false;
+    }
+  }
+}
+
 export function isParkedStatus(status: SessionStatus): boolean {
   switch (status) {
     case "awaiting_approval":
