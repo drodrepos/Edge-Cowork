@@ -159,7 +159,7 @@ struct PriorDecision {
 /// degraded every refusal to the generic "failed" (eighteenth round).
 const STALE_OVERWRITE: &str = "stale_overwrite";
 
-/// What one reading of a whole-file write's target says about it.
+/// What one reading of a call's target says about it.
 #[derive(Default)]
 struct TargetCheck {
     /// Why the write must not run, if it must not.
@@ -169,9 +169,12 @@ struct TargetCheck {
     /// a verdict, just the absence of one. A card carrying `None` is
     /// answered without a card-time comparison; see `check_target`.
     digest: Option<String>,
-    /// Whether the file already holds exactly what this call would write.
-    /// `None` when it cannot be told: a shell command's output is not a
-    /// known byte string, and neither is a targeted edit's.
+    /// Whether this call's own output is already at the target — the
+    /// crash-window question. `Some(false)` also covers "the target holds
+    /// no file and this tool would have left one", which is why a targeted
+    /// edit can answer it even though its output is not a known byte
+    /// string. `None` is "cannot be told", which the caller reads
+    /// conservatively.
     holds_output: Option<bool>,
 }
 
@@ -975,18 +978,11 @@ impl SessionRuntime {
         expected: Option<&str>,
     ) -> Result<TargetCheck, RuntimeError> {
         let Some(raw) = tool.overwrites_whole_file(&call.arguments) else {
-            // Not a whole-file write, so nothing to refuse and no digest
-            // for a card. The crash-window question still applies, and
-            // existence alone answers it — no need to read the file.
-            let absent = tool
-                .mutation_targets(&call.arguments)
-                .first()
-                .and_then(|raw| self.ctx.guard.resolve(raw).ok())
-                .is_some_and(|p| !p.exists());
-            return Ok(TargetCheck {
-                holds_output: (absent && tool.run_leaves_a_file()).then_some(false),
-                ..TargetCheck::default()
-            });
+            // Not a whole-file write: nothing to refuse, and no digest for
+            // a card. The crash-window question is asked separately, by
+            // the one caller that uses the answer — see
+            // [`SessionRuntime::call_left_its_output`].
+            return Ok(TargetCheck::default());
         };
         let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
             return Ok(TargetCheck::default());
@@ -1052,6 +1048,36 @@ impl SessionRuntime {
             },
         };
         Ok(check)
+    }
+
+    /// Is this call's target empty, for a tool whose successful run always
+    /// leaves a file there? True is proof the call never ran.
+    ///
+    /// False is "cannot say" — the target holds something, the tool makes
+    /// no such promise, or the path does not resolve. The caller reads
+    /// "cannot say" conservatively.
+    async fn call_left_no_file(&self, tool: &dyn Tool, args: &Value) -> bool {
+        if !tool.run_leaves_a_file() {
+            return false;
+        }
+        let Some(target) = self.mutation_target(tool, args) else {
+            return false;
+        };
+        // Off the executor: a stat on a sleeping external volume blocks
+        // exactly as long as an open does.
+        tokio::task::spawn_blocking(move || !target.exists())
+            .await
+            .unwrap_or(false)
+    }
+
+    /// The one path a card is about, resolved. Every mutating tool in this
+    /// build takes a single target, and `compute_backups` says so; naming
+    /// the rule once keeps the sites that ask from drifting apart from it
+    /// (twenty-third round).
+    fn mutation_target(&self, tool: &dyn Tool, args: &Value) -> Option<PathBuf> {
+        tool.mutation_targets(args)
+            .first()
+            .and_then(|raw| self.ctx.guard.resolve(raw).ok())
     }
 
     /// Hash a file without blocking the executor. Hashing streams, so the
@@ -1414,7 +1440,22 @@ impl SessionRuntime {
             && card.backup_id.is_none()
             && card.backup_error.is_none()
             && match &tool {
-                Some(t) if !t.clones_grant_tree() => holds_output.unwrap_or(true),
+                Some(t) if !t.clones_grant_tree() => match holds_output {
+                    Some(known) => known,
+                    // Not a whole-file write, so the file's bytes cannot
+                    // answer it. Existence can, for a tool that would have
+                    // left a file: an empty target is proof this call
+                    // never ran (twenty-second round). Asked HERE, where
+                    // the answer is used — asked in the shared check it
+                    // was a blocking stat on every dispatch of every
+                    // mutating call, thrown away every time (twenty-third
+                    // round).
+                    None => {
+                        !self
+                            .call_left_no_file(t.as_ref(), &card.call.arguments)
+                            .await
+                    }
+                },
                 _ => false,
             };
 
@@ -1464,9 +1505,7 @@ impl SessionRuntime {
             // it; an unresolvable target errors in compute_backups below.
             let prior_record = (!t.clones_grant_tree())
                 .then(|| {
-                    t.mutation_targets(&card.call.arguments)
-                        .first()
-                        .and_then(|raw| self.ctx.guard.resolve(raw).ok())
+                    self.mutation_target(t.as_ref(), &card.call.arguments)
                         .map(|p| self.ctx.backup.snapshot_record(&p))
                 })
                 .flatten();

@@ -77,7 +77,7 @@ impl Tool for ReadFile {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a text file from a working folder. Returns line-numbered content, and total_lines. Use offset/limit for large files; a read counts as having seen the whole file only when it starts at line 1 and returns truncated: false, which is what write_file requires before it will replace the file.".into(),
+            description: "Read a text file from a working folder. Returns line-numbered content, total_lines, and how the file is punctuated (line_endings, final_newline) — the content field itself is rendered line by line, so it shows neither. Use offset/limit for large files; a read counts as having seen the whole file only when it starts at line 1 and returns truncated: false, which is what write_file requires before it will replace the file.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
@@ -129,6 +129,17 @@ impl Tool for ReadFile {
             "path": path.to_string_lossy(),
             "total_lines": total,
             "truncated": truncated,
+            // What the rendering above destroys, said plainly. `content` is
+            // built line by line, so a carriage return never reaches the
+            // model and neither does a missing final newline — and a model
+            // rewriting the file from what it saw would silently reformat
+            // every line of a Windows-authored document. Telling it beats
+            // guessing on its behalf: the tool that guessed could not tell
+            // "the model dropped the CRs because we hid them" from "the
+            // user asked for LF", so it broke the second case silently
+            // (twenty-third round).
+            "line_endings": line_endings(&text),
+            "final_newline": text.is_empty() || text.ends_with('\n'),
             "content": body,
         });
         // The digest rides ONLY a read that showed the whole file. An
@@ -144,56 +155,20 @@ impl Tool for ReadFile {
     }
 }
 
-/// How an existing text file is punctuated, so a whole-file rewrite can
-/// put it back the way it was.
+/// How a file's lines are terminated, for `read_file` to report.
 ///
-/// `read_file` hands the model line-by-line text: the carriage returns of
-/// a CRLF file are gone, and so is the fact that a file ends without a
-/// newline. A model writing back what it was shown would therefore
-/// reformat every line of a Windows-authored document, and the staleness
-/// check would be perfectly satisfied — the model DID read the whole file
-/// (twenty-second round). Detected from the file being replaced rather
-/// than announced to the model, because it is not the model's decision.
-struct TextStyle {
-    crlf: bool,
-    final_newline: bool,
-}
-
-impl TextStyle {
-    /// Read enough of `path` to tell. A prefix decides the line endings —
-    /// a file mixing both has no convention to preserve — and the last
-    /// byte decides the trailing newline, so this stays cheap on a large
-    /// file.
-    fn of(path: &std::path::Path) -> Option<Self> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(path).ok()?;
-        let mut head = vec![0u8; 64 * 1024];
-        let read = file.read(&mut head).ok()?;
-        if read == 0 {
-            return None;
-        }
-        let crlf = head[..read].windows(2).any(|w| w == b"\r\n");
-        file.seek(SeekFrom::End(-1)).ok()?;
-        let mut last = [0u8; 1];
-        file.read_exact(&mut last).ok()?;
-        Some(Self {
-            crlf,
-            final_newline: last[0] == b'\n',
-        })
-    }
-
-    /// Punctuate `content` the way the file was punctuated.
-    fn apply(&self, content: &str) -> String {
-        // Normalise first, so content that already carries CRLF (a model
-        // echoing bytes from elsewhere) is not doubled.
-        let mut out = content.replace("\r\n", "\n");
-        if !self.final_newline && out.ends_with('\n') {
-            out.pop();
-        }
-        if self.crlf {
-            out = out.replace('\n', "\r\n");
-        }
-        out
+/// Counted over the WHOLE text, and "mixed" is a real answer: a file that
+/// mixes both has no single convention, and calling it one or the other
+/// is how a stray CRLF in a mostly-LF file ended up rewriting every line
+/// of it (twenty-third round).
+fn line_endings(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count() - crlf;
+    match (crlf, lf) {
+        (0, 0) => "none",
+        (_, 0) => "crlf",
+        (0, _) => "lf",
+        _ => "mixed",
     }
 }
 
@@ -217,7 +192,7 @@ impl Tool for WriteFile {
             // runtime made the ordinary "now shorten it" turn cost a
             // refusal round-trip and put an error row in front of the user
             // on the happy path (eighteenth round).
-            description: "Create or overwrite a text file in a working folder. Parent directories are created as needed. If the file already exists, read all of it first, and read it again if anything may have changed it since — the whole file is replaced by what you send, so anything you have not read is deleted.".into(),
+            description: "Create or overwrite a text file in a working folder. Parent directories are created as needed. The file is written exactly as you send it. If it already exists, read all of it first, and read it again if anything may have changed it since — the whole file is replaced by what you send, so anything you have not read is deleted — and match the line_endings and final_newline that read_file reported, unless the user asked you to change them.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute destination path inside a working folder"},
@@ -268,7 +243,6 @@ impl Tool for WriteFile {
 
         let existing_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         let existed = existing_len > 0 || path.exists();
-        let existing = TextStyle::of(&path);
         if existing_len >= TRUNCATE_GUARD_MIN_EXISTING && content.len() <= TRUNCATE_GUARD_MAX_NEW {
             return Err(ToolError::Failed(format!(
                 "Refusing to overwrite {} ({existing_len} bytes) with near-empty content — that is an effective deletion. If the user wants it removed, use delete_path; otherwise write the full replacement content.",
@@ -279,26 +253,26 @@ impl Tool for WriteFile {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| ToolError::Io(e.to_string()))?;
         }
-        // Write the file back in its OWN line-ending convention. The model
-        // composes a replacement from what read_file showed it, and that
-        // rendering is line-by-line: a carriage return never reaches the
-        // model, nor does the fact that a file ends without a newline. So
-        // an ordinary "fix this heading" on a Windows-authored document
-        // rewrote every line in it — a change the user never asked for, on
-        // a card that said only "Write report.md" (twenty-second round).
-        let body = existing.map_or_else(|| content.to_string(), |style| style.apply(content));
-        std::fs::write(&path, &body).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
+        // Exactly the bytes the model composed. The twenty-second round
+        // had this tool silently re-punctuate its output to match the file
+        // it was replacing, to stop a Windows-authored document being
+        // reformatted by an ordinary rewrite. That cure was worse: it made
+        // "convert this file to Windows line endings" a silent no-op that
+        // reported success, it broke the runtime's ability to recognise
+        // this call's own output after a crash, and one stray CRLF in a
+        // mostly-LF file converted the whole file the other way. The
+        // information was destroyed at READ time, so that is where it is
+        // restored — `read_file` now tells the model how the file is
+        // punctuated, and the model decides (twenty-third round).
+        std::fs::write(&path, content).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
         Ok(json!({
             "path": path.to_string_lossy(),
             "action": if existed { "overwrote" } else { "created" },
-            "bytes": body.len(),
+            "bytes": content.len(),
             // A file the assistant wrote is one it has seen whole — this is
             // what stops the file the task CREATED being exempt from the
-            // rule, and what stops its own writes tripping it. Of the bytes
-            // actually written, not of what was asked for: a digest of
-            // anything else would not match the file it names, and the very
-            // next write would be refused as stale.
-            DIGEST: crate::digest::of_bytes(body.as_bytes()),
+            // rule, and what stops its own writes tripping it.
+            DIGEST: crate::digest::of_bytes(content.as_bytes()),
         }))
     }
 }
@@ -365,6 +339,28 @@ impl Tool for EditFile {
         let path = ctx.guard.resolve(raw)?;
         let text =
             std::fs::read_to_string(&path).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
+
+        // The model composes old_text from what `read_file` showed it, and
+        // that rendering is line by line, so a multi-line old_text carries
+        // plain newlines even when the file on disk is CRLF. Matching the
+        // raw bytes then fails on every Windows-authored document — and
+        // this tool is what a refused whole-file write TELLS the model to
+        // use instead, so the model was steered from one dead end into
+        // another (twenty-third round). When the plain form does not
+        // appear and the CRLF form does, the CRLF form is what was meant,
+        // and the replacement is punctuated to match.
+        let (old_text, new_text) = if text.contains(old_text) || !old_text.contains('\n') {
+            (old_text.to_string(), new_text.to_string())
+        } else {
+            let crlf = old_text.replace('\n', "\r\n");
+            if text.contains(&crlf) {
+                (crlf, new_text.replace('\n', "\r\n"))
+            } else {
+                (old_text.to_string(), new_text.to_string())
+            }
+        };
+        let (old_text, new_text) = (old_text.as_str(), new_text.as_str());
+
         let count = text.matches(old_text).count();
         if count == 0 {
             return Err(ToolError::Failed(format!(
@@ -975,79 +971,88 @@ mod tests {
         assert!(out.get(DIGEST).is_none());
     }
 
-    /// Reviewer reproduction (2026-08-13, twenty-second round): the
-    /// ordinary flow on a Windows-authored document. read_file shows the
-    /// model line-by-line text, so a whole-file rewrite composed from what
-    /// it saw would have converted every line ending in the file — a
-    /// change the user never asked for, on a card that says only "Write
-    /// report.md", with the staleness check fully satisfied.
+    /// Reviewer reproduction (2026-08-13, twenty-third round): the model
+    /// cannot preserve what it was never shown. `content` is rendered line
+    /// by line, so `read_file` says outright how the file is punctuated.
+    /// The round before had `write_file` silently re-punctuate its output
+    /// instead, which made "convert this file to Windows line endings" a
+    /// no-op that reported success.
     #[tokio::test]
-    async fn a_rewrite_keeps_the_files_own_line_endings() {
+    async fn a_read_says_how_the_file_is_punctuated() {
         let f = fx();
-        let file = f.grant.path().join("report.md");
-        std::fs::write(&file, "one\r\ntwo\r\n").unwrap();
+        std::fs::write(f.grant.path().join("crlf.md"), "one\r\ntwo\r\n").unwrap();
+        std::fs::write(f.grant.path().join("lf.md"), "one\ntwo\n").unwrap();
+        std::fs::write(f.grant.path().join("mixed.md"), "one\r\ntwo\n").unwrap();
+        std::fs::write(f.grant.path().join("bare.txt"), "no newline").unwrap();
 
-        // What the model saw had no carriage returns in it.
-        let seen = run(&ReadFile, &f, json!({"path": p(&f, "report.md")}))
-            .await
-            .unwrap();
-        assert!(!seen["content"].as_str().unwrap().contains('\r'));
+        for (name, endings, final_newline) in [
+            ("crlf.md", "crlf", true),
+            ("lf.md", "lf", true),
+            // A file with both has no convention to preserve, and saying
+            // it has one is how a stray CRLF rewrote a whole LF file.
+            ("mixed.md", "mixed", true),
+            ("bare.txt", "none", false),
+        ] {
+            let out = run(&ReadFile, &f, json!({"path": p(&f, name)}))
+                .await
+                .unwrap();
+            assert_eq!(out["line_endings"], json!(endings), "{name}");
+            assert_eq!(out["final_newline"], json!(final_newline), "{name}");
+            assert!(
+                !out["content"].as_str().unwrap().contains('\r'),
+                "{name}: the rendering still hides them, which is why it must say"
+            );
+        }
+    }
 
+    /// And the write puts down exactly what it was handed, so a request to
+    /// change a file's punctuation can be carried out at all.
+    #[tokio::test]
+    async fn a_write_puts_down_exactly_what_it_was_given() {
+        let f = fx();
+        let file = f.grant.path().join("notes.txt");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
         let out = run(
             &WriteFile,
             &f,
-            json!({"path": p(&f, "report.md"), "content": "one\ntwo revised\n"}),
+            json!({"path": p(&f, "notes.txt"), "content": "one\r\ntwo\r\n"}),
         )
         .await
         .unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "one\r\ntwo revised\r\n",
-            "the file keeps the punctuation it had"
+            "one\r\ntwo\r\n",
+            "\"convert this to Windows line endings\" has to be possible"
         );
-        // And the digest names the bytes on disk, or the next write to
-        // this file would be refused as stale.
-        assert_eq!(
-            out[DIGEST],
-            json!(crate::digest::of_file(&file).unwrap()),
-            "the digest is of what was written"
-        );
+        // And the digest names the bytes on disk, so the runtime can still
+        // recognise this call's own output after a crash.
+        assert_eq!(out[DIGEST], json!(crate::digest::of_file(&file).unwrap()));
     }
 
-    /// The same for a file that ends without a newline: the model is never
-    /// shown that it does, so writing one back is the tool's mistake, not
-    /// the model's.
+    /// A refused whole-file write tells the model to use edit_file
+    /// instead. On a CRLF file that advice used to be a dead end: the
+    /// model's old_text comes from the line-by-line rendering, so a
+    /// multi-line match never found the raw bytes (twenty-third round).
     #[tokio::test]
-    async fn a_rewrite_does_not_add_a_final_newline() {
+    async fn an_edit_matches_across_lines_in_a_crlf_file() {
         let f = fx();
-        let file = f.grant.path().join("note.txt");
-        std::fs::write(&file, "no trailing newline").unwrap();
+        let file = f.grant.path().join("report.md");
+        std::fs::write(&file, "intro\r\nold one\r\nold two\r\nend\r\n").unwrap();
         run(
-            &WriteFile,
+            &EditFile,
             &f,
-            json!({"path": p(&f, "note.txt"), "content": "still none\n"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "still none");
-    }
-
-    /// A NEW file takes the content exactly as composed — there is no
-    /// convention to preserve, and inventing one would be its own
-    /// surprise.
-    #[tokio::test]
-    async fn a_new_file_is_written_exactly_as_composed() {
-        let f = fx();
-        run(
-            &WriteFile,
-            &f,
-            json!({"path": p(&f, "fresh.md"), "content": "one\ntwo\n"}),
+            json!({
+                "path": p(&f, "report.md"),
+                "old_text": "old one\nold two",
+                "new_text": "new one\nnew two",
+            }),
         )
         .await
         .unwrap();
         assert_eq!(
-            std::fs::read_to_string(f.grant.path().join("fresh.md")).unwrap(),
-            "one\ntwo\n"
+            std::fs::read_to_string(&file).unwrap(),
+            "intro\r\nnew one\r\nnew two\r\nend\r\n",
+            "the edit lands and the file keeps its punctuation"
         );
     }
 

@@ -3970,9 +3970,14 @@ async fn a_malformed_write_earns_no_forfeit_in_the_crash_window() {
 /// other branch — let one through. The model would read (same I/O error),
 /// write, and be refused identically until the turn cap. The file is
 /// hashed once now, before any branch, so one answer covers them all.
+///
+/// Unreadable by being a DIRECTORY, not by mode bits: chmod 000 does not
+/// stop root, so under a root CI container the mode-bits version asserted
+/// the right outcome for the wrong reason, and the skip that was added to
+/// say so went to a stderr libtest swallows for passing tests
+/// (twenty-third round). A directory refuses to be read for everyone.
 #[tokio::test]
 async fn an_unreadable_file_is_left_to_the_write_to_report() {
-    use std::os::unix::fs::PermissionsExt;
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         let path = g.join("locked.md").to_string_lossy().into_owned();
         vec![
@@ -3994,35 +3999,15 @@ async fn an_unreadable_file_is_left_to_the_write_to_report() {
     h.rt.send_message("have a look").unwrap();
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
 
-    // Then the file becomes unreadable, so the check cannot see it at all.
-    // Mode 000 does not stop root reading, so under root this would assert
-    // the right outcome for the wrong reason (twenty-first round).
-    if unsafe { libc::geteuid() } == 0 {
-        // Mode 000 does not stop root reading, so this would assert the
-        // right outcome for the wrong reason. Say so: a green run under
-        // root must not read as coverage of this branch.
-        eprintln!(
-            "SKIPPED an_unreadable_file_is_left_to_the_write_to_report: running as root, \
-             where mode 000 does not make a file unreadable"
-        );
-        return;
-    }
-    // Restored by Drop, so a failing assertion cannot leave the fixture
-    // unreadable and break the TempDir cleanup that reports it.
-    struct Unreadable(std::path::PathBuf);
-    impl Drop for Unreadable {
-        fn drop(&mut self) {
-            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
-        }
-    }
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let _restore = Unreadable(file.clone());
+    // Then the path stops being a readable file.
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
 
     h.rt.send_message("rewrite it").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval,
-        "an unreadable file is the write's error to report, not a refusal to loop on"
+        "a file that cannot be read is the write's error to report, not a refusal to loop on"
     );
     h.assert_no_rejections().await;
 }
