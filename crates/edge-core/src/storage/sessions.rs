@@ -575,6 +575,20 @@ impl SessionStore {
         Ok(())
     }
 
+    /// The log's size in bytes — a cheap stamp for callers that cache a
+    /// parse of it. The log is append-only, so a length that has not moved
+    /// is a log that has not changed; a caller keyed on this cannot serve
+    /// a parse that is missing an entry already on disk. Errors map like
+    /// [`SessionStore::read_log_raw`]: only an absent log is NotFound.
+    pub fn log_len(&self, id: &str) -> Result<u64, StorageError> {
+        fs::metadata(self.log_path(id))
+            .map(|m| m.len())
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => StorageError::NotFound(id.to_string()),
+                _ => StorageError::Io(e),
+            })
+    }
+
     /// Read the full log.
     pub fn entries(&self, id: &str) -> Result<Vec<SessionEntry>, StorageError> {
         let raw = self.read_log_raw(id)?;

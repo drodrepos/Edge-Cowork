@@ -280,6 +280,26 @@ describe("toItems", () => {
     );
   });
 
+  it("tells the user a refused whole-file write changed nothing", () => {
+    // Eighteenth round: the engine refuses a whole-file write composed
+    // from a picture older than the user's own edits, with error type
+    // unread_overwrite. The test that pinned this label was deleted along
+    // with the mechanism it was written for, and the very next commit
+    // renamed the type — leaving the user's refusals reading "failed",
+    // which says the app broke rather than that it declined.
+    const items = toItems([
+      assistantWithCall("a1", "c1"),
+      toolResult("c1", "write_file", "error", {
+        error: { type: "unread_overwrite" },
+      }),
+    ]);
+
+    const actions = items[0].actions ?? [];
+    expect(actions[0].note).toBe(
+      "nothing was changed — the file has to be read again before it's replaced",
+    );
+  });
+
   it("omits an interrupted turn that produced nothing", () => {
     const items = toItems([
       { t: "user", id: "u1", ts: 1, content: "go", queued: false },

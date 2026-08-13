@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
 use crate::tools::{
-    ExecOpts, Tool, ToolCtx, ToolError, display_name, opt_bool, opt_str, opt_u64, req_str,
+    ExecOpts, Tool, ToolCtx, ToolError, WholeFileWrite, display_name, opt_bool, opt_str, opt_u64,
+    req_str,
 };
 
 const DEFAULT_READ_LIMIT: u64 = 1500;
@@ -25,9 +26,11 @@ pub(crate) fn schema(props: Value, required: &[&str]) -> Value {
 
 // ---------------------------------------------------------------- read_file
 
-/// The tool whose successful result marks a file as read — named so the
-/// runtime's read-before-overwrite check does not hardcode the string.
+/// The tools whose successful result gives the assistant a picture of a
+/// whole file — named so the runtime's read-before-overwrite check does
+/// not hardcode the strings.
 pub const READ_FILE: &str = "read_file";
+pub const WRITE_FILE: &str = "write_file";
 
 pub struct ReadFile;
 
@@ -101,7 +104,7 @@ pub struct WriteFile;
 #[async_trait]
 impl Tool for WriteFile {
     fn name(&self) -> &'static str {
-        "write_file"
+        WRITE_FILE
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Write
@@ -109,7 +112,12 @@ impl Tool for WriteFile {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Create or overwrite a text file in a working folder. Parent directories are created as needed.".into(),
+            // The read-before-overwrite requirement is stated HERE because
+            // this is where the model looks. Enforcing it only in the
+            // runtime made the ordinary "now shorten it" turn cost a
+            // refusal round-trip and put an error row in front of the user
+            // on the happy path (eighteenth round).
+            description: "Create or overwrite a text file in a working folder. Parent directories are created as needed. If the file already exists, read all of it in this turn first — the whole file is replaced by what you send, so anything you have not read is deleted.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute destination path inside a working folder"},
@@ -130,8 +138,11 @@ impl Tool for WriteFile {
         // whether the file pre-exists is the backup store's question.
         self.arg_paths(args)
     }
-    fn overwrites_whole_file(&self, args: &Value) -> Option<String> {
-        opt_str(args, "path").map(str::to_string)
+    fn whole_file_write(&self, args: &Value) -> Option<WholeFileWrite> {
+        Some(WholeFileWrite {
+            path: opt_str(args, "path")?.to_string(),
+            content: args.get("content")?.as_str()?.to_string(),
+        })
     }
     fn summarize(&self, args: &Value) -> String {
         format!(

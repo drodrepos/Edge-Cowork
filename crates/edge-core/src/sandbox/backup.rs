@@ -60,7 +60,7 @@ pub struct BackupOutcome {
 /// Now the only question a record answers is "does a copy already exist
 /// for this path in this task", and provenance rides ON the copy instead
 /// of deciding whether to take one.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum FileRecord {
     /// Baseline captured at `id`. If the user has since cleared backups,
@@ -89,8 +89,57 @@ enum FileRecord {
     /// it to a literal "unknown" kind on the next save destroyed the other
     /// build's record and made the file unreadable to THAT build — the
     /// same bug in the opposite direction (seventeenth round).
+    ///
+    /// Reached only for a record whose `kind` this build does not know —
+    /// see the hand-written `Deserialize` below for why serde's own
+    /// untagged fallback is the wrong tool on the READ side. On the write
+    /// side it is exactly right: untagged means the value goes back out as
+    /// it came in, with no `kind` of ours inserted into it.
     #[serde(untagged)]
     Unknown(serde_json::Value),
+}
+
+/// The kinds this build understands. Deserialized STRICTLY: a record that
+/// names one of these and then fails to parse is a corrupt record, and the
+/// index fails closed on it.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum KnownRecord {
+    BackedUp { id: String },
+    Forfeit,
+}
+
+impl KnownRecord {
+    /// Every `kind` string this build claims. The round-trip test walks the
+    /// real variants against this list, so adding a variant and forgetting
+    /// this one fails a test rather than silently routing it to `Unknown`.
+    const KINDS: &'static [&'static str] = &["backed_up", "forfeit"];
+}
+
+/// Hand-written because `#[serde(untagged)]` on `Unknown` would swallow
+/// the WRONG failures: serde_derive discards the tagged attempt's error
+/// and falls through to the untagged variant, so a corrupt `backed_up`
+/// record — one with a numeric `id`, say — stops being an error and
+/// becomes "no useful record". The index then takes a fresh copy of
+/// content this task has already changed and files it as the version from
+/// before (eighteenth round). Only an unrecognized `kind` is tolerated
+/// here; a known kind that will not parse is an error, and the "proceed
+/// without backup" card is how the user gets past it.
+impl<'de> Deserialize<'de> for FileRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = serde_json::Value::deserialize(d)?;
+        let known = raw
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|k| KnownRecord::KINDS.contains(&k));
+        if !known {
+            return Ok(FileRecord::Unknown(raw));
+        }
+        match KnownRecord::deserialize(raw).map_err(serde::de::Error::custom)? {
+            KnownRecord::BackedUp { id } => Ok(FileRecord::BackedUp { id }),
+            KnownRecord::Forfeit => Ok(FileRecord::Forfeit),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -210,6 +259,31 @@ impl BackupStore {
     /// card promised, so the approval path re-verifies before running.
     pub fn contains(&self, id: &str) -> bool {
         self.dir.join(id).exists()
+    }
+
+    /// Whether the copy stored under `id` still matches the file it was
+    /// taken from — i.e. whether that file has stood still since.
+    ///
+    /// Only meaningful for a copy taken FOR the request being asked about
+    /// (`backup_fresh`): a copy taken by an earlier mutation in the same
+    /// task is deliberately the pre-task original, and differs from the
+    /// current file by design.
+    ///
+    /// Anything unreadable answers "matches". This is a question asked to
+    /// decide whether to refuse a write, and a refusal the user cannot
+    /// clear is worse than letting the write meet the same I/O error
+    /// itself.
+    pub fn copy_matches(&self, id: &str, file: &Path) -> bool {
+        let copy = self.dir.join(id);
+        match (std::fs::metadata(&copy), std::fs::metadata(file)) {
+            (Ok(a), Ok(b)) if a.len() != b.len() => return false,
+            (Ok(_), Ok(_)) => {}
+            _ => return true,
+        }
+        match (std::fs::read(&copy), std::fs::read(file)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => true,
+        }
     }
 
     /// Back up `file` ahead of a mutation. Returns `None` when the path
@@ -1302,6 +1376,59 @@ mod tests {
             serde_json::json!({"kind": "created_by_session"}),
             "a record from another build must survive this build touching the index"
         );
+    }
+
+    /// Reviewer reproduction (2026-08-13, eighteenth round): tolerating an
+    /// unknown record kind must not tolerate a CORRUPT known one.
+    /// `#[serde(untagged)]` did both — serde_derive discards the tagged
+    /// attempt's error and falls through — so a `backed_up` record whose
+    /// id had the wrong type stopped being an error and became "no record
+    /// here", and the next mutation cloned already-changed content as this
+    /// path's pre-change version. The index fails closed everywhere else;
+    /// this is the one place it quietly did not.
+    #[test]
+    fn a_corrupt_record_of_a_known_kind_still_fails_closed() {
+        let data = TempDir::new().unwrap();
+        let (grant, kept) = grant_with_file("kept.md", "the user's file");
+        let s = session_store(&data, "S1", vec![grant.path().to_path_buf()]);
+
+        s.ensure_backup(&kept).unwrap().expect("baseline");
+        let path = data.path().join("S1/backup-index.json");
+        let mut index: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        // A known kind that will not parse — an id written as a number by
+        // a build that spelled the field differently.
+        index["files"][kept.to_string_lossy().as_ref()] =
+            serde_json::json!({"kind": "backed_up", "id": 42});
+        std::fs::write(&path, serde_json::to_string(&index).unwrap()).unwrap();
+
+        let err = s
+            .ensure_backup(&kept)
+            .expect_err("a record this build claims to understand, and cannot, is an error");
+        assert!(
+            err.to_string().contains("backup index unreadable"),
+            "the user is routed to the override card, not silently rebaselined: {err}"
+        );
+    }
+
+    /// Every kind this build writes must come back as itself. Without
+    /// this, adding a variant and forgetting to name it in
+    /// `KnownRecord::KINDS` would route it to `Unknown` — where the module
+    /// treats it as "no record", which is precisely the silent
+    /// rebaselining the records exist to prevent.
+    #[test]
+    fn every_known_record_kind_round_trips() {
+        for record in [
+            FileRecord::BackedUp { id: "abc".into() },
+            FileRecord::Forfeit,
+        ] {
+            let raw = serde_json::to_string(&record).unwrap();
+            let back: FileRecord = serde_json::from_str(&raw).unwrap();
+            assert!(
+                !matches!(back, FileRecord::Unknown(_)),
+                "{raw} came back as an unknown kind"
+            );
+        }
     }
 
     /// The whole reason the exemption was deleted: a record kind this

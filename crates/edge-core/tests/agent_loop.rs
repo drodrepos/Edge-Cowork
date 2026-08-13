@@ -1695,8 +1695,14 @@ async fn override_approval_rearms_the_baseline_instead_of_looping() {
         vec![
             MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "v1"})),
             MockTurn::text("One."),
+            // Each later turn re-reads first: a file this task has already
+            // written is one the user may have edited since, so the
+            // read-before-overwrite rule applies to it like any other
+            // (eighteenth round).
+            MockTurn::tool_call("r2", "read_file", &json!({"path": path})),
             MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "v2"})),
             MockTurn::text("Two."),
+            MockTurn::tool_call("r3", "read_file", &json!({"path": path})),
             MockTurn::tool_call("w3", "write_file", &json!({"path": path, "content": "v3"})),
             MockTurn::text("Three."),
         ]
@@ -1957,6 +1963,14 @@ async fn a_failed_rearm_represents_the_card_and_the_second_approval_runs_bare() 
                 &json!({"path": g.join("locked.md").to_string_lossy(), "content": "new"}),
             ),
             MockTurn::text("Done."),
+            // Re-read before the second write: this task wrote the file in
+            // turn one, so the rule wants a fresh look before replacing it
+            // (eighteenth round).
+            MockTurn::tool_call(
+                "r2",
+                "read_file",
+                &json!({"path": g.join("locked.md").to_string_lossy()}),
+            ),
             MockTurn::tool_call(
                 "w2",
                 "write_file",
@@ -2761,8 +2775,12 @@ async fn a_forfeit_survives_a_failed_approve_and_its_denial() {
         vec![
             MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "v1"})),
             MockTurn::text("One."),
+            // See the note in the rearm test: a file this task wrote is
+            // re-read before it is replaced (eighteenth round).
+            MockTurn::tool_call("r2", "read_file", &json!({"path": path})),
             MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "v2"})),
             MockTurn::text("Two."),
+            MockTurn::tool_call("r3", "read_file", &json!({"path": path})),
             MockTurn::tool_call("w3", "write_file", &json!({"path": path, "content": "v3"})),
         ]
     })
@@ -3264,6 +3282,83 @@ async fn a_crash_window_reapprove_does_not_baseline_the_agents_own_draft() {
         "the agent's own draft must not be copied as this path's pre-change \
          version: {copies:?}"
     );
+    // Eighteenth round: skipping the copy is only half of it. With no
+    // record either, the NEXT change to this path clones the draft as a
+    // clean "original" — the sixth round's hole, reopened by the fix for
+    // the seventeenth. The forfeit is what keeps that path on the override
+    // card instead.
+    assert_eq!(
+        index_kind(&h, &file),
+        Some("forfeit".to_string()),
+        "a path whose copy was skipped must say so in the index"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, eighteenth round): the OTHER half of
+/// the crash window. The seventeenth round stopped the approve-time
+/// recheck from copying the agent's own draft by skipping it whenever a
+/// decision was already on disk — which also skipped it when the tool
+/// never ran and the file at the path is the USER'S. Their file was then
+/// overwritten with no copy and no record at all.
+///
+/// The two halves are told apart by reading the file: it either holds
+/// exactly what this call would write, or it does not.
+#[tokio::test]
+async fn a_crash_window_reapprove_copies_a_file_the_user_put_there() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "n1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent draft"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("notes.md");
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+    assert!(!file.exists(), "the path starts empty");
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved, and the app dies BEFORE the tool runs. While it is down
+    // the user writes the file themselves.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    std::fs::write(&file, "the user's own notes").unwrap();
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    let copies = walkdir_files(&backups);
+    assert_eq!(
+        copies.len(),
+        1,
+        "the file the user put there must be copied before it is replaced: {copies:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copies[0]).unwrap(),
+        "the user's own notes",
+        "and the copy must hold THEIR content, not the agent's"
+    );
     h.assert_no_rejections().await;
 }
 
@@ -3328,6 +3423,348 @@ async fn a_wholesale_write_is_refused_until_the_file_is_read_again() {
     assert!(
         refusal.contains("unread_overwrite") && refusal.contains("have not read it"),
         "the refusal must name itself and say what to do: {refusal}"
+    );
+    // Eighteenth round: the refusal is a row in the live action feed like
+    // any other tool result, and the feed builds a row on ToolStarted. A
+    // finish with no start is dropped, so emitting only the finish made
+    // every refusal invisible until the transcript was rebuilt.
+    let feed: Vec<_> = h
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::ToolStarted { call_id, .. } if call_id == "w1" => Some("started"),
+            AgentEvent::ToolFinished { call_id, .. } if call_id == "w1" => Some("finished"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        feed,
+        vec!["started", "finished"],
+        "a refused call must open a row before it closes one"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The refusal has to be a detour, not a wall: the model reads the file
+/// and writes it, in the same run, and that write goes through. Also the
+/// test that the log the rule consults is the CURRENT log — the parse is
+/// reused between calls, keyed on the log's length, and a reuse that
+/// outlived the read recorded between them would refuse forever.
+#[tokio::test]
+async fn a_refused_write_lands_once_the_model_reads_the_file() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::text("Read it."),
+            // Next turn: writes from the old picture and is refused...
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "composed from the old picture"}),
+            ),
+            // ...reads, and writes again.
+            MockTurn::tool_call("r2", "read_file", &json!({"path": path})),
+            MockTurn::tool_call(
+                "w2",
+                "write_file",
+                &json!({"path": path, "content": "composed from what is there now"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("have a look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+    h.rt.send_message("now tidy it up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the second write reached its card"
+    );
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "composed from what is there now",
+        "the write that follows a fresh read must run"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, eighteenth round): the rule counted
+/// only reads, so a file the task CREATED was exempt from it forever —
+/// and that is the file the user is likeliest to have edited, because it
+/// is the draft they asked for. Their edits were overwritten by the
+/// assistant's memory of what it wrote, and the pre-task copy does not
+/// hold them either: there was no file before the task.
+#[tokio::test]
+async fn a_file_this_task_wrote_is_re_read_before_it_is_replaced() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("draft.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's draft"}),
+            ),
+            MockTurn::text("Made it."),
+            // A turn later it rewrites the whole thing from memory.
+            MockTurn::tool_call(
+                "w2",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's draft, plus a conclusion"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("draft.md");
+
+    h.rt.send_message("write me a draft").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The user rewrites two paragraphs of the draft, then asks for more.
+    std::fs::write(&file, "the user's own version of the draft").unwrap();
+    h.rt.send_message("now add a conclusion").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::Idle,
+        "the second write is refused before any card"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the user's own version of the draft",
+        "the user's edits to the assistant's own draft survive"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, eighteenth round): every whole-file
+/// write parks on a card, and a card outlives restarts. The log cannot
+/// answer whether the file moved on while it sat there — the read is in
+/// the same turn as the write, so "read since the user last spoke" stays
+/// true for as long as the card waits. The copy taken when the card was
+/// made is what answers it.
+#[tokio::test]
+async fn a_parked_write_is_refused_when_the_file_changed_under_the_card() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("tidy this up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // The user edits the file themselves before answering the card.
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the original, with the user's careful edits",
+        "approving a card whose file has moved on must not run the stale write"
+    );
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        refusal.contains("changed while this request was waiting"),
+        "the model is told what actually happened: {refusal}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// A message typed WHILE the run is in flight resets the window too, and
+/// that is deliberate (2026-08-13, eighteenth round, reported as a false
+/// refusal and kept). The reviewer's case is real — the user typed, they
+/// did not necessarily edit — but the log cannot tell those apart, and the
+/// two mistakes do not cost the same: an unnecessary refusal costs one
+/// re-read, while a missed one costs work the backup does not hold either.
+/// Pinned so it reads as a decision rather than an oversight.
+#[tokio::test]
+async fn a_message_typed_mid_run_counts_as_the_user_being_at_the_keyboard() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::text("Read it."),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("have a look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    // "also make it shorter", typed while the assistant was still working:
+    // the entry lands immediately, marked queued.
+    h.append(&SessionEntry::User {
+        id: "u2".into(),
+        ts: 9,
+        content: "also make it shorter".into(),
+        queued: true,
+    });
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::Idle,
+        "the write is refused: the user has been at the keyboard since the read"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the original");
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, eighteenth round): answering a
+/// question is a user turn, but it is recorded as an `ask_user` tool
+/// result rather than a user entry. Counting only user entries left the
+/// longest user-present pause in the product — the user standing at the
+/// file while a question waits on screen — reading as no pause at all.
+#[tokio::test]
+async fn answering_a_question_counts_as_the_user_speaking() {
+    let questions = json!({
+        "questions": [{
+            "question": "One page or two?",
+            "header": "Length",
+            "options": [
+                {"label": "One", "description": "Tighter"},
+                {"label": "Two", "description": "Fuller"}
+            ]
+        }]
+    });
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("tidy this up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+
+    // Ten minutes at the file while the question waits.
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+    assert_eq!(
+        h.rt.answer_question(None, Some(json!({"Length": "One"})))
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the original, with the user's careful edits",
+        "edits made while a question waited are edits like any other"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, eighteenth round): a TRUNCATED read
+/// satisfied the rule, and the refusal text sent the model off to read and
+/// then "write a replacement based on what is there now". Read 1500 lines
+/// of a 4000-line file, write 1500 back, and the rest is gone — with the
+/// rule having both accepted the partial picture and asked for the write.
+#[tokio::test]
+async fn a_partial_read_does_not_license_a_whole_file_write() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("long.md").to_string_lossy().into_owned();
+        vec![
+            // Reads the first two lines only.
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path, "limit": 2})),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "one\ntwo\n"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("long.md");
+    let whole = "one\ntwo\nthree\nfour\nfive\n";
+    std::fs::write(&file, whole).unwrap();
+
+    h.rt.send_message("shorten it").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        whole,
+        "the lines the assistant never read are still there"
+    );
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        refusal.contains("only read part of"),
+        "the model is told which way the picture is short: {refusal}"
     );
     h.assert_no_rejections().await;
 }
@@ -3480,6 +3917,10 @@ async fn an_assistant_created_file_is_copied_and_labelled_as_its_own_work() {
                 &json!({"path": path, "content": "agent draft"}),
             ),
             MockTurn::text("Made it."),
+            // The revision re-reads first — the user may have edited the
+            // draft between the two turns, which is exactly what the
+            // read-before-overwrite rule is for (eighteenth round).
+            MockTurn::tool_call("k2r", "read_file", &json!({"path": path})),
             MockTurn::tool_call(
                 "k2",
                 "write_file",
@@ -3859,6 +4300,18 @@ async fn a_failed_decision_append_keeps_the_card_open() {
     // The disk recovers; the SAME card is still the open one and the
     // retry decides and executes it.
     h.heal_log(saved);
+    // Eighteenth round: the read-before-overwrite check asks the LOG, and
+    // an unreadable log is an error, not a verdict. Answering it as "not
+    // read recently" would have recorded a refusal telling the model to
+    // read the file — which does not make the log readable — and the run
+    // would spin there until the turn cap.
+    assert!(
+        !h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, .. } if call_id == "w1"
+        )),
+        "a log that cannot be read must not be reported to the model as a refusal"
+    );
     assert_eq!(
         h.rt.resolve_approval(Some(&r1), true, None, false)
             .await
@@ -4144,15 +4597,46 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 id: "a2".into(),
                 ts: 11,
                 content: None,
-                tool_calls: vec![ToolCall {
-                    id: "w2".into(),
-                    name: "write_file".into(),
-                    arguments: json!({"path": h.grant_path("notes.md"), "content": "v2"}),
-                }],
+                tool_calls: vec![
+                    // The read a real second turn now performs before
+                    // replacing a file this task already wrote; without it
+                    // the re-asked card is refused rather than re-presented,
+                    // which is a different test (eighteenth round).
+                    ToolCall {
+                        id: "r2read".into(),
+                        name: "read_file".into(),
+                        arguments: json!({"path": h.grant_path("notes.md")}),
+                    },
+                    ToolCall {
+                        id: "w2".into(),
+                        name: "write_file".into(),
+                        arguments: json!({"path": h.grant_path("notes.md"), "content": "v2"}),
+                    },
+                ],
                 model: "mock-model".into(),
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+            },
+        )
+        .unwrap();
+    h.store
+        .append(
+            &sid,
+            &SessionEntry::Tool {
+                call_id: "r2read".into(),
+                ts: 11,
+                name: "read_file".into(),
+                status: ToolResultStatus::Ok,
+                result: json!({
+                    // The resolved path, as read_file itself records it:
+                    // the check matches on what the guard returns.
+                    "path": h.grant.path().canonicalize().unwrap().join("notes.md")
+                        .to_string_lossy(),
+                    "total_lines": 1,
+                    "truncated": false,
+                    "content": "     1\tv1\n",
+                }),
             },
         )
         .unwrap();
@@ -4414,6 +4898,26 @@ fn card_backup(h: &Harness, call_id: &str) -> (Option<String>, Option<String>) {
             _ => None,
         })
         .unwrap_or_else(|| panic!("no card was logged for {call_id}"))
+}
+
+/// The `kind` the backup index records for `file`, if it records
+/// anything. Read from the file the next runtime would read, not from an
+/// in-memory copy — "no record at all" is a distinct, dangerous state, and
+/// only the file tells the two apart.
+fn index_kind(h: &Harness, file: &std::path::Path) -> Option<String> {
+    let path = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backup-index.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let index: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    index
+        .get("files")?
+        .get(file.to_string_lossy().as_ref())?
+        .get("kind")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Assert the clone `backup_id` names holds exactly `content`.
