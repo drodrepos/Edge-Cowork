@@ -13,6 +13,7 @@ use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
 use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
+use edge_core::sandbox::seen::SeenFiles;
 use edge_core::sandbox::{PathGuard, Trasher};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
@@ -78,7 +79,8 @@ impl Harness {
                     store.data_root().session_dir(&meta.id),
                     vec![grant.path().to_path_buf()],
                 )),
-                tmp_dir: store.data_root().tmp_dir(),
+                seen: Arc::new(SeenFiles::new(store.data_root().session_dir(&meta.id))),
+            tmp_dir: store.data_root().tmp_dir(),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -135,6 +137,9 @@ impl Harness {
                 backup: Arc::new(BackupStore::new(
                     self.store.data_root().session_dir(&self.session_id),
                     vec![self.grant.path().to_path_buf()],
+                )),
+                seen: Arc::new(SeenFiles::new(
+                    self.store.data_root().session_dir(&self.session_id),
                 )),
                 tmp_dir: self.store.data_root().tmp_dir(),
             },
@@ -1280,6 +1285,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
                 store.data_root().session_dir(&meta.id),
                 vec![grant.path().to_path_buf()],
             )),
+            seen: Arc::new(SeenFiles::new(store.data_root().session_dir(&meta.id))),
             tmp_dir: store.data_root().tmp_dir(),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
@@ -2037,7 +2043,7 @@ async fn a_failed_rearm_represents_the_card_and_the_second_approval_runs_bare() 
             _ => None,
         })
         .expect("the forfeit rides the next mutation's card");
-    assert!(err.contains("forfeited"), "{err}");
+    assert!(err.contains("approved to run without a backup"), "{err}");
     assert!(rearm, "protection can re-arm behind the override card");
     assert_eq!(
         h.rt.resolve_approval(None, true, None, false).await.unwrap(),
@@ -2833,9 +2839,10 @@ async fn a_forfeit_survives_a_failed_approve_and_its_denial() {
     // SOME error exists cannot tell a correct restore from a wrong one
     // (thirteenth round).
     assert!(
-        card.contains("forfeited"),
+        card.contains("approved to run without a backup"),
         "the record restored must be the Forfeit itself, not some other \
-         error-producing record: {card}"
+         error-producing record — a stale copy record says \"cleared or \
+         expired\" instead: {card}"
     );
     h.assert_no_rejections().await;
 }
@@ -2979,6 +2986,319 @@ async fn a_denial_completed_after_a_restart_still_discards_the_refused_copy() {
     h.assert_no_rejections().await;
 }
 
+/// Reviewer reproduction (2026-08-13, sixteenth round): "a Denied
+/// decision means the tool never ran" is false when the denial FOLLOWS an
+/// approval for the same request. Approve, crash before the result, deny
+/// on the re-ask, crash again — the replayed card comes back as Denied
+/// while the file already holds agent content, and completing that denial
+/// deleted the user's only copy. What decides is whether the request was
+/// EVER approved, not what the user last said.
+#[tokio::test]
+async fn a_denial_after_an_approval_keeps_the_copy_the_approval_may_have_used() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent edit"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().join("notes.md");
+    std::fs::write(&file, "the user's original").unwrap();
+    let backups = h
+        .store
+        .data_root()
+        .session_dir(&h.session_id)
+        .join("backups");
+
+    h.rt.send_message("edit it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved, the write runs, and the app dies before the result lands.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    std::fs::write(&file, "agent edit").unwrap();
+
+    // The card is re-asked; the user, unsure, denies — and the app dies
+    // AGAIN before the denial's result lands. The log now ends with a
+    // Denied entry after an Approved one, and no result for either.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 6,
+        decision: ApprovalOutcome::Denied,
+        message: None,
+        remember: false,
+    });
+
+    // On the next relaunch the interrupted denial is completed. It must
+    // STILL keep the copy: the approval before it may have run — and did.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.resume().await.unwrap(), SessionStatus::Idle);
+
+    let copies = walkdir_files(&backups);
+    assert_eq!(
+        copies.len(),
+        1,
+        "the user's only pre-change copy must survive: {copies:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copies[0]).unwrap(),
+        "the user's original"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, sixteenth round): on a crash-window
+/// re-ask the decision is already on disk, so the re-append is skipped —
+/// and with it an "always allow" choice made on that card. The gate rule
+/// is rebuilt from the log on every command, so a choice that never
+/// reaches the log silently evaporates.
+#[tokio::test]
+async fn an_always_allow_choice_survives_a_crash_window_reask() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("notes.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "one"})),
+            MockTurn::text("First."),
+            MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "two"})),
+            MockTurn::text("Second."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "original").unwrap();
+
+    h.rt.send_message("edit it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved, then the app dies before the result lands.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+
+    // On the re-ask the user approves again and ticks "always allow".
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resolve_approval(Some(&r1), true, None, true).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // The next write must run unattended. It arrives in a FRESH runtime,
+    // as every command does in production, so the gate is rebuilt from the
+    // log — which is the only place the choice can have survived.
+    h.reload(PermissionMode::AskToMakeChanges);
+    h.rt.send_message("edit it again").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::Idle,
+        "the remembered choice must have been logged; a second card here \
+         means it was dropped"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The user's 2026-08-13 decision: a whole-file write composes its
+/// content from the assistant's picture of that file, and if the USER has
+/// edited it since — refining the output to steer it — writing now
+/// discards their work. The backup does not save them either: that copy
+/// is deliberately from before any edits, so their refinements are not in
+/// it. So the write is refused and the assistant is told to read again.
+/// Targeted edits already work on the live text, so the guard is only
+/// needed for the wholesale path.
+#[tokio::test]
+async fn a_whole_file_write_will_not_discard_the_users_own_edits() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            // It reads the file...
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            // ...then tries to rewrite it wholesale from what it read.
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Refused; reading again."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    // The read runs unattended; the write parks on a card.
+    h.rt.send_message("tidy up the report").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // While the card waits, the user refines the file themselves.
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+
+    // Approving must NOT overwrite their work.
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the original, with the user's careful edits",
+        "the user's edits survive a write composed against the version before them"
+    );
+
+    // And the assistant is told why, in terms it can act on.
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        refusal.contains("changed since you last read it"),
+        "the refusal must tell it to read again: {refusal}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The other half of the same rule: the guard asks whether anything OTHER
+/// than the assistant touched the file. Its own writes are what it knows,
+/// so a second write in the same task must go through untouched — a guard
+/// that blocked it would break ordinary work.
+#[tokio::test]
+async fn the_assistants_own_second_write_is_not_blocked() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": "first"})),
+            MockTurn::text("Wrote it."),
+            MockTurn::tool_call("w2", "write_file", &json!({"path": path, "content": "second"})),
+            MockTurn::text("Wrote it again."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+
+    h.rt.send_message("now change it again").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r2 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r2), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "second",
+        "the assistant's own earlier write must not read as someone else's edit"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, sixteenth round): a card for a path
+/// that held no file parks with no backup at all. If a file appears there
+/// while the card sits open — the user writes one themselves — approving
+/// used to overwrite it with no copy and no warning, because neither
+/// approve-time recheck fires for that card shape. "A file is always
+/// copied before it is changed" has to hold for this shape too.
+#[tokio::test]
+async fn a_file_that_appears_under_a_parked_create_card_is_still_copied() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "n1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent draft"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("notes.md");
+    assert!(!file.exists(), "the path starts empty");
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    let (backup_id, backup_error) = card_backup(&h, "n1");
+    assert_eq!(backup_id, None, "nothing existed to copy at card time");
+    assert_eq!(backup_error, None);
+
+    // While the card waits, the user writes their own file there.
+    std::fs::write(&file, "hours of the user's work").unwrap();
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "agent draft",
+        "the approved write ran"
+    );
+
+    // ...and their work is recoverable.
+    let copies = walkdir_files(
+        &h.store
+            .data_root()
+            .session_dir(&h.session_id)
+            .join("backups"),
+    );
+    assert_eq!(
+        copies.len(),
+        1,
+        "the file that appeared must be copied before it is overwritten: {copies:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&copies[0]).unwrap(),
+        "hours of the user's work"
+    );
+    h.assert_no_rejections().await;
+}
+
 /// The promise the deleted exemption existed to keep, now kept by a
 /// label instead (the user's 2026-08-13 decision): a file the assistant
 /// creates IS copied before its next revision — there is no path where
@@ -3006,8 +3326,6 @@ async fn an_assistant_created_file_is_copied_and_labelled_as_its_own_work() {
     })
     .await;
     let file = h.grant.path().canonicalize().unwrap().join("draft.md");
-    let session_dir = h.store.data_root().session_dir(&h.session_id);
-
     // The assistant creates the file, for real, through the tool.
     h.rt.send_message("make a draft").unwrap();
     assert_eq!(
@@ -3034,12 +3352,6 @@ async fn an_assistant_created_file_is_copied_and_labelled_as_its_own_work() {
     assert_eq!(backup_error, None);
     let backup_id = backup_id.expect("the draft is copied before it is revised");
     assert_clone_holds(&h, &backup_id, "agent draft");
-    let store = BackupStore::new(session_dir, vec![h.grant.path().to_path_buf()]);
-    assert!(
-        store.is_agent_written(&file),
-        "the copy must be labelled the assistant's own work; unlabelled, a restore \
-         would hand this draft back to the user as their original"
-    );
     h.assert_no_rejections().await;
 }
 
@@ -4109,6 +4421,7 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
                 store.data_root().session_dir(&meta.id),
                 vec![grant.clone()],
             )),
+            seen: Arc::new(SeenFiles::new(store.data_root().session_dir(&meta.id))),
             tmp_dir: store.data_root().tmp_dir(),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),

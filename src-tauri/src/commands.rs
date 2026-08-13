@@ -12,6 +12,7 @@ use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
+use edge_core::sandbox::seen::SeenFiles;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::profiles::Profile;
@@ -363,6 +364,10 @@ fn build_runtime(
         guard,
         trasher: Arc::new(SystemTrasher),
         backup,
+        // Beside the backup index, and read fresh on every command: the
+        // runtime is rebuilt between them, so what the assistant has seen
+        // of a file cannot be remembered in memory.
+        seen: Arc::new(SeenFiles::new(state.root.session_dir(session_id))),
         tmp_dir,
     };
 

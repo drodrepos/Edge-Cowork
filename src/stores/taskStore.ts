@@ -257,7 +257,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         });
         break;
       case "taskState":
-        set(engineStatus(event.state));
+        set((s) => engineStatus(event.state, s.error));
         break;
       case "turnFinished":
         set({
@@ -307,14 +307,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // Without the log, fall back to the call's own status word and leave
       // the pending cards alone — the caller (respondToApproval) restores
       // its own card when both the call and this read failed.
-      set({
+      set((s) => ({
         streaming: "",
         liveActions: [],
         // A parked status is kept so the card stays on screen; anything
         // else collapses to idle, and an unrecognized one says so.
-        ...engineStatus(isParkedStatus(status) ? status : "idle"),
+        ...engineStatus(isParkedStatus(status) ? status : "idle", s.error),
         ...(knownStatus(status) ? {} : { error: UNKNOWN_STATUS }),
-      });
+      }));
       return false;
     }
 
@@ -716,12 +716,17 @@ function pendingFromLog(entries: SessionEntry[]): {
  * review rounds shipped both, because the code had to answer a boolean
  * for a value it has no meaning for (fifteenth round). Say so instead.
  */
-function engineStatus(status: SessionStatus): {
-  status: SessionStatus;
-  error?: string;
-} {
+function engineStatus(
+  status: SessionStatus,
+  current: string | null,
+): { status: SessionStatus; error?: string | null } {
   if (!knownStatus(status)) return { status: "idle", error: UNKNOWN_STATUS };
-  return { status };
+  // A recognized status means the mismatch is over, so the banner goes —
+  // but only that banner: setting it unconditionally would wipe a real
+  // error the user still needs. Left sticky, one unknown status made a
+  // healthy session look broken for the rest of the view (sixteenth
+  // round).
+  return { status, ...(current === UNKNOWN_STATUS ? { error: null } : {}) };
 }
 
 /** Shown when the engine reports a state this build has no meaning for. */

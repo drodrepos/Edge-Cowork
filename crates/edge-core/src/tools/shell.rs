@@ -503,6 +503,7 @@ async fn collect_stream(
 
 #[cfg(test)]
 mod tests {
+    use crate::sandbox::seen::SeenFiles;
     use super::*;
     use crate::sandbox::PathGuard;
     use crate::sandbox::backup::BackupStore;
@@ -530,6 +531,7 @@ mod tests {
                 session.path().to_path_buf(),
                 vec![grant.path().to_path_buf()],
             )),
+            seen: Arc::new(SeenFiles::new(tmp.path().to_path_buf())),
             tmp_dir: tmp.path().to_path_buf(),
         };
         Fx {
@@ -727,6 +729,7 @@ mod tests {
             guard: PathGuard::new([]).unwrap(),
             trasher: Arc::new(MockTrasher::new(grantless.path().join("g"))),
             backup: Arc::new(BackupStore::new(session.path().to_path_buf(), vec![])),
+            seen: Arc::new(SeenFiles::new(grantless.path().to_path_buf())),
             tmp_dir: grantless.path().to_path_buf(),
         };
         let err = RunCommand

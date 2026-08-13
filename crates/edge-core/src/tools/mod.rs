@@ -53,6 +53,10 @@ pub struct ToolCtx {
     /// takes the backup before a mutating call runs or is asked about;
     /// tools never write to it themselves.
     pub backup: Arc<BackupStore>,
+    /// What the assistant has seen of each file, so a whole-file write
+    /// cannot silently replace someone else's edits with content composed
+    /// against a version that no longer exists.
+    pub seen: Arc<crate::sandbox::seen::SeenFiles>,
     /// App-owned scratch space; shell commands get it as TMPDIR so their
     /// temp files stay inside the sandbox's writable set.
     pub tmp_dir: std::path::PathBuf,

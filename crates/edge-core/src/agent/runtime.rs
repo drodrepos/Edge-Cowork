@@ -21,7 +21,7 @@ use crate::agent::prompt::{self, PromptEnv};
 use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
 use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, StopReason, ToolCall, Usage};
 use crate::provider::Provider;
-use crate::sandbox::backup::{Backed, RecordSnapshot};
+use crate::sandbox::backup::RecordSnapshot;
 use crate::storage::replay::{self, PendingInteraction, ReplayState};
 use crate::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionMeta, SessionStatus, SessionStore, StorageError,
@@ -56,7 +56,7 @@ enum Pending {
         request_id: String,
         /// Set on resume when a decision was already persisted but the
         /// outcome is unknown (the crash window).
-        prior_decision: Option<ApprovalOutcome>,
+        prior_decision: Option<PriorDecision>,
         /// The card itself, held whole: parking stores exactly what
         /// park_approval was given, so a field added to the card cannot
         /// be silently dropped by a copy site (seventh round).
@@ -133,6 +133,18 @@ impl ComputedBackup {
             rearm,
         }
     }
+}
+
+/// What the log already records about a request whose result never
+/// landed. Two DIFFERENT questions live here, and answering one with the
+/// other cost a round each way: `last` is what the user most recently
+/// said, which decides whether a new decision entry is needed;
+/// `ever_approved` is whether the tool may have run, which decides
+/// whether a copy taken for this request is safe to discard.
+#[derive(Debug, Clone, Copy)]
+struct PriorDecision {
+    last: ApprovalOutcome,
+    ever_approved: bool,
 }
 
 /// The backup half of an ApprovalCard, named so a re-present site cannot
@@ -247,7 +259,10 @@ impl SessionRuntime {
             Some(PendingInteraction::Approval(a)) => (
                 Some(Pending::Approval {
                     request_id: a.request_id,
-                    prior_decision: a.decided.map(|d| d.decision),
+                    prior_decision: a.decided.map(|d| PriorDecision {
+                        last: d.decision,
+                        ever_approved: d.ever_approved,
+                    }),
                     card: ApprovalCard {
                         call: a.call,
                         remaining: replayed.unresolved_calls.clone(),
@@ -779,16 +794,11 @@ impl SessionRuntime {
             tool: call.name.clone(),
             summary: tool.summarize(&call.arguments),
         });
-        // What is missing before the call tells us afterwards what this
-        // call created — observed, not assumed.
-        let absent_before = self.absent_targets(call);
         let (status, result) = match tool.execute(call.arguments.clone(), &self.ctx, opts).await {
             Ok(v) => (ToolResultStatus::Ok, v),
             Err(e) => (ToolResultStatus::Error, e.to_result_value()),
         };
         self.run_actions += 1;
-        // Before the result is recorded, so a failed append cannot skip it.
-        self.note_created_paths(&absent_before);
         self.record_tool_result(&call.id, &call.name, status, result)?;
         self.emit(AgentEvent::ToolFinished {
             call_id: call.id.clone(),
@@ -855,13 +865,14 @@ impl SessionRuntime {
                         self.ctx.backup.ensure_backup(&resolved)
                     };
                     match outcome {
-                        Ok(Backed::Clone(b)) => {
+                        Ok(Some(b)) => {
                             computed.id = Some(b.id);
                             computed.fresh = b.fresh;
                         }
-                        // Nothing there to copy, and nothing recorded:
-                        // the card simply carries no backup.
-                        Ok(Backed::Nothing) => {}
+                        // Nothing there to copy: the card carries no
+                        // backup, and the approve-time check below is what
+                        // catches a file appearing there in the meantime.
+                        Ok(None) => {}
                         Err(e) => computed.error = Some(e.to_string()),
                     }
                 }
@@ -1127,6 +1138,24 @@ impl SessionRuntime {
                     self.compute_backups(t.as_ref(), &card.call.arguments, false, true)
                         .into_degrade(true)
                 })
+            } else if card.backup_id.is_none()
+                && card.backup_error.is_none()
+                && !t.clones_grant_tree()
+            {
+                // The card carries no copy because the path held no file
+                // when it was made. If one has appeared there since — the
+                // user wrote it themselves while the card sat open, and
+                // cards outlive restarts — it must be copied before the
+                // approved change overwrites it. Without this the "always
+                // copied before it is changed" rule simply did not hold
+                // for this card shape, and hours of the user's work went
+                // with no copy and no warning (sixteenth round).
+                //
+                // Lenient about an unresolvable target, like card time: an
+                // out-of-grant path fails in execute with the sandbox's
+                // own, better error rather than becoming a backup card.
+                let c = self.compute_backups(t.as_ref(), &card.call.arguments, false, false);
+                Some(c.into_degrade(false))
             } else if card.backup_error.is_some() && card.backup_rearm && !t.clones_grant_tree()
             {
                 // The override card promised a re-take of the file's
@@ -1164,11 +1193,16 @@ impl SessionRuntime {
             // disk.
         }
         // Crash-window replays skip re-writing a decision that's already on
-        // disk with the same outcome.
-        let already_decided = matches!(
-            (&prior_decision, approved),
-            (Some(ApprovalOutcome::Approved), true) | (Some(ApprovalOutcome::Denied), false)
-        );
+        // disk with the same outcome — UNLESS this answer carries a new
+        // "always allow" choice, which only reaches the gate by being
+        // logged: the rule is rebuilt from the log on every command, so a
+        // suppressed entry drops the user's choice with no sign it did
+        // (sixteenth round).
+        let already_decided = !remember
+            && matches!(
+                (prior_decision.map(|p| p.last), approved),
+                (Some(ApprovalOutcome::Approved), true) | (Some(ApprovalOutcome::Denied), false)
+            );
         if !already_decided
             && let Err(e) = self.store.append(
                 &self.meta.id,
@@ -1332,7 +1366,7 @@ impl SessionRuntime {
                 backup_id.as_ref(),
                 // A denial means the tool never ran, whenever it was
                 // decided; only an approved decision leaves that unknown.
-                !matches!(prior_decision, Some(ApprovalOutcome::Approved)),
+                !prior_decision.is_some_and(|p| p.ever_approved),
             );
             let msg = message.unwrap_or_else(|| "The user declined this action.".to_string());
             self.record_tool_result(
@@ -1378,47 +1412,6 @@ impl SessionRuntime {
         }
     }
 
-    /// Record any path this call brought into existence, so the copy taken
-    /// at that file's FIRST REVISION can be described honestly rather than
-    /// offered back as the user's own original.
-    ///
-    /// Called after execution with the set of targets that did not exist
-    /// beforehand, so it states what happened rather than what was
-    /// intended. That ordering is the whole point: an intention that never
-    /// comes true is never written, so there is nothing to undo on a
-    /// denial, a failed write, or a crash — the class of bug that six
-    /// rounds of guards could not close (fifteenth round).
-    fn note_created_paths(&self, absent_before: &[PathBuf]) {
-        for path in absent_before {
-            if !path.exists() {
-                continue;
-            }
-            if let Err(e) = self.ctx.backup.note_created(path) {
-                // Only a label is at stake, so this never fails the call.
-                tracing::warn!(
-                    file = %path.display(),
-                    error = %e,
-                    "could not record that this task created a file; a later copy of it may be \
-                     described as the user's own original"
-                );
-            }
-        }
-    }
-
-    /// The call's mutation targets that hold no file right now. Taken
-    /// before execution so [`SessionRuntime::note_created_paths`] can tell
-    /// afterwards which ones this call brought into existence.
-    fn absent_targets(&self, call: &ToolCall) -> Vec<PathBuf> {
-        let Some(tool) = self.registry.get(&call.name) else {
-            return Vec::new();
-        };
-        tool.mutation_targets(&call.arguments)
-            .iter()
-            .filter_map(|raw| self.ctx.guard.resolve(raw).ok())
-            .filter(|p| !p.exists())
-            .collect()
-    }
-
     /// Park the degraded replacement for a card whose promised protection
     /// failed at approve time. If parking the replacement fails before
     /// anything was parked (its request entry could not land), the
@@ -1434,7 +1427,7 @@ impl SessionRuntime {
     fn repark_degraded(
         &mut self,
         request_id: String,
-        prior_decision: Option<ApprovalOutcome>,
+        prior_decision: Option<PriorDecision>,
         mut card: ApprovalCard,
         degrade: BackupDegrade,
     ) -> Result<SessionStatus, RuntimeError> {
@@ -1552,7 +1545,7 @@ impl SessionRuntime {
                 // static tier() would restore an argument-escalated call
                 // (an overwriting move is a deletion) as an ordinary write.
                 let (tier, summary) = self.card_shape(&card.call);
-                match prior_decision {
+                match prior_decision.map(|p| p.last) {
                     // Approved read that never recorded a result: safe to
                     // re-run without asking again.
                     Some(ApprovalOutcome::Approved) if tier == RiskTier::Read => {

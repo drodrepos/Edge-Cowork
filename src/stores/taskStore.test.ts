@@ -1335,6 +1335,58 @@ describe("running a turn", () => {
     await sending;
   });
 
+  it("clears the unrecognized-state notice once a known state arrives", async () => {
+    // Sixteenth round: the notice was set but never cleared, so one
+    // unknown status left a healthy session looking broken for the rest
+    // of the view — through successful turns, approvals and refreshes.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("go");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    emit({
+      type: "taskState",
+      state: "awaiting_grant" as unknown as SessionStatus,
+    } as unknown as AgentEvent);
+    expect(useTaskStore.getState().error).toBe(UNKNOWN_STATUS);
+
+    emit({ type: "taskState", state: "running" });
+    expect(useTaskStore.getState().error).toBeNull();
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("keeps a real error when a known state arrives", async () => {
+    // The clearing is scoped to the notice: an error the user still needs
+    // must survive the next status event.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("go");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    emit({ type: "error", message: "the disk is full", recoverable: true });
+    emit({ type: "taskState", state: "running" });
+    expect(useTaskStore.getState().error).toBe("the disk is full");
+    run.resolve("idle");
+    await sending;
+  });
+
   it("treats a status it does not recognize as not parked", () => {
     // Fourteenth round: the exhaustive switch added for the compile-time
     // check returned `unhandled` at runtime — the status STRING, which is

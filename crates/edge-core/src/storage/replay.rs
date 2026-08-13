@@ -16,6 +16,15 @@ pub struct DecidedUnexecuted {
     pub decision: ApprovalOutcome,
     pub message: Option<String>,
     pub remember: bool,
+    /// An Approved decision was recorded for this request at SOME point,
+    /// even if a later entry decided otherwise. The tool may therefore
+    /// have run — decisions are persisted before execution — so a copy
+    /// taken for this request may be the user's only pre-mutation version
+    /// and must not be discarded on a denial. `decision` alone answers
+    /// "what did the user last say", which is a different question
+    /// (sixteenth round: a deny after a crash-window approve read as
+    /// "never ran" and deleted that copy).
+    pub ever_approved: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -294,12 +303,17 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 message,
                 remember,
             } => {
+                let ever_approved = *decision == ApprovalOutcome::Approved
+                    || decisions
+                        .get(request_id)
+                        .is_some_and(|d: &DecidedUnexecuted| d.ever_approved);
                 decisions.insert(
                     request_id.clone(),
                     DecidedUnexecuted {
                         decision: *decision,
                         message: message.clone(),
                         remember: *remember,
+                        ever_approved,
                     },
                 );
                 // Approving the pause card resumes bulk work for the rest
