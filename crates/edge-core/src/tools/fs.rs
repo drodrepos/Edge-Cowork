@@ -172,6 +172,95 @@ fn line_endings(text: &str) -> &'static str {
     }
 }
 
+/// A view of `text` with one line-ending convention, borrowed when it
+/// already has it. Matching happens on this view so a quote composed from
+/// what `read_file` rendered — which never shows a carriage return —
+/// matches the file it came from.
+fn flatten(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
+/// Where each match of `flat_old` sits in the RAW text, given its
+/// positions in the flattened view.
+///
+/// Flattening only DELETES bytes — a carriage return before a newline —
+/// so the two texts run in step and one walk maps every position. This is
+/// what makes the count and the replacement the same set: three rounds
+/// searched one representation and edited another, and each time the gap
+/// between them was a defect (a match counted and never found, a
+/// replace_all that reported more than it did).
+fn raw_ranges(raw: &str, flat_starts: &[usize], flat_old_len: usize) -> Vec<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(flat_starts.len());
+    let mut want = flat_starts.iter().peekable();
+    let mut open: Option<(usize, usize)> = None;
+    let (mut i, mut f) = (0usize, 0usize);
+    loop {
+        if let Some((start, flat_end)) = open
+            && f == flat_end
+        {
+            out.push((start, i));
+            open = None;
+        }
+        if open.is_none()
+            && let Some(&&flat_start) = want.peek()
+            && f == flat_start
+        {
+            want.next();
+            open = Some((i, flat_start + flat_old_len));
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        // The dropped carriage return: raw advances, flat does not.
+        if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+            i += 1;
+            continue;
+        }
+        i += 1;
+        f += 1;
+    }
+    out
+}
+
+/// The line ending a replacement landing at `raw[start..end]` should use.
+///
+/// Whatever the replaced text itself used, if it spanned a line; otherwise
+/// whatever the line it sits on uses. Taken from the bytes being replaced
+/// rather than from the file as a whole, so a file that mixes conventions
+/// keeps each region's own — and taken from somewhere at all, rather than
+/// from a find-order tie-break, which put an LF break inside a Windows
+/// paragraph (twenty-sixth round).
+fn local_ending(raw: &str, start: usize, end: usize) -> &'static str {
+    let replaced = &raw[start..end];
+    if replaced.contains("\r\n") {
+        return "\r\n";
+    }
+    if replaced.contains('\n') {
+        return "\n";
+    }
+    if let Some(offset) = raw[end..].find('\n') {
+        let at = end + offset;
+        return if raw[..at].ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+    }
+    if let Some(at) = raw[..start].rfind('\n') {
+        return if raw[..at].ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+    }
+    "\n"
+}
+
 // --------------------------------------------------------------- write_file
 
 pub struct WriteFile;
@@ -302,7 +391,7 @@ impl Tool for EditFile {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Replace exact text in a file. old_text must match the file's bytes exactly, line endings included, and be unique in the file unless replace_all is true — read_file reports whether the file uses crlf or lf, and text spanning a line break must carry the same. Only the text you name is touched; everything else in the file, including its line endings, is left alone. Prefer this over write_file for a targeted change.".into(),
+            description: "Replace exact text in a file. old_text must match the file's text exactly and be unique unless replace_all is true; line breaks match whichever convention the file uses, so quote the text as read_file showed it. Only the text you name is touched, and the file keeps its own line endings — to CHANGE a file's line endings, use write_file, which writes exactly what you send. Prefer this over write_file for a targeted change.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string"},
@@ -350,53 +439,64 @@ impl Tool for EditFile {
         let text =
             std::fs::read_to_string(&path).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
 
-        // Matched against the file's actual bytes, line endings included.
-        // No translation of any kind: three rounds were spent teaching this
-        // tool to bridge the gap between what `read_file` shows the model
-        // (rendered line by line, so a Windows file's carriage returns
-        // never appear) and what is on disk, and each version reported work
-        // it had not done — an edit that changed nothing, a "replace
-        // everywhere" that replaced some, a deliberate conversion silently
-        // dropped. The gap is closed by TELLING instead: `read_file`
-        // reports the file's convention, and the error below names it when
-        // a multi-line match fails (the user's 2026-08-13 decision to
-        // delete the feature rather than attempt it a fourth time).
-        let count = text.matches(old_text).count();
-        if count == 0 {
-            // A single-line old_text matches a Windows file unchanged, so
-            // this only ever needs saying about text spanning a break.
-            let hint = if old_text.contains('\n') {
-                match line_endings(&text) {
-                    "crlf" => {
-                        " (this file uses Windows line endings, so text spanning a line \
-                               break must carry them: put \\r\\n where you see each break)"
-                    }
-                    "mixed" => {
-                        " (this file mixes Windows and Unix line endings, so text \
-                                spanning a line break must carry the ones it has there)"
-                    }
-                    _ => "",
-                }
+        // Matched against a view of the file with one line-ending
+        // convention, and edited in the file's own.
+        //
+        // The model composes old_text from what `read_file` showed it, and
+        // that rendering is line by line, so a multi-line quote carries
+        // plain newlines even when the file on disk is CRLF. Requiring the
+        // model to supply the carriage returns instead was tried and does
+        // not work: driven against a real local model, it read the file,
+        // noted "this file uses CRLF line endings" in its own plan,
+        // inspected the raw bytes with `od -c`, and still sent plain
+        // newlines three times running, leaving the file untouched
+        // (2026-08-13, the live check that replaced the guess).
+        //
+        // What went wrong the three times BEFORE that was never the
+        // flattening — it was searching one representation and editing
+        // another. Here the search yields byte ranges in the raw text, so
+        // the count and the replacement are the same set: a match that
+        // straddles the two conventions is found, and `replacements` is
+        // what was replaced.
+        let flat_text = flatten(&text);
+        let flat_old = flatten(old_text);
+        let starts: Vec<usize> = flat_text
+            .match_indices(flat_old.as_ref())
+            .map(|(at, _)| at)
+            .collect();
+        if starts.is_empty() {
+            return Err(ToolError::Failed(format!(
+                "old_text not found in {} — re-read the file and match its current content exactly",
+                display_name(raw)
+            )));
+        }
+        if starts.len() > 1 && !replace_all {
+            return Err(ToolError::Failed(format!(
+                "old_text appears {} times in {} — include more surrounding context to make it unique, or set replace_all",
+                starts.len(),
+                display_name(raw)
+            )));
+        }
+        let ranges = raw_ranges(&text, &starts, flat_old.len());
+        let replacements = if replace_all { ranges.len() } else { 1 };
+
+        // The replacement is punctuated to the line it lands on, so this
+        // tool never changes a file's convention. Asking it to is
+        // `write_file`'s job — that one writes exactly what it is given.
+        let flat_new = flatten(new_text);
+        let mut updated = String::with_capacity(text.len());
+        let mut cut = 0usize;
+        for &(start, end) in ranges.iter().take(replacements) {
+            updated.push_str(&text[cut..start]);
+            let eol = local_ending(&text, start, end);
+            if eol == "\n" {
+                updated.push_str(&flat_new);
             } else {
-                ""
-            };
-            return Err(ToolError::Failed(format!(
-                "old_text not found in {}{hint} — re-read the file and match its current content \
-                 exactly",
-                display_name(raw)
-            )));
+                updated.push_str(&flat_new.replace('\n', eol));
+            }
+            cut = end;
         }
-        if count > 1 && !replace_all {
-            return Err(ToolError::Failed(format!(
-                "old_text appears {count} times in {} — include more surrounding context to make it unique, or set replace_all",
-                display_name(raw)
-            )));
-        }
-        let updated = if replace_all {
-            text.replace(old_text, new_text)
-        } else {
-            text.replacen(old_text, new_text, 1)
-        };
+        updated.push_str(&text[cut..]);
         // Same effective-deletion guard as write_file: an edit that empties a
         // substantial file is a deletion wearing a Write-tier costume.
         if text.len() as u64 >= TRUNCATE_GUARD_MIN_EXISTING
@@ -411,7 +511,7 @@ impl Tool for EditFile {
         std::fs::write(&path, &updated).map_err(|e| ToolError::Io(e.to_string()))?;
         Ok(json!({
             "path": path.to_string_lossy(),
-            "replacements": if replace_all { count } else { 1 },
+            "replacements": replacements,
         }))
     }
 }
@@ -1069,34 +1169,39 @@ mod tests {
         assert_eq!(out["final_newline"], json!(false));
     }
 
-    /// A Windows-authored file is edited by quoting its bytes, carriage
-    /// returns and all — `read_file` reports the convention so the model
-    /// knows to. Nothing is translated on the way in or out, and the file
-    /// keeps its punctuation because only the matched range is touched.
+    /// The live failure, now the contract. Driven against a real local
+    /// model on 2026-08-13, requiring the model to supply the carriage
+    /// returns itself did not work: it read the file, noted "this file
+    /// uses CRLF line endings" in its own plan, checked the raw bytes with
+    /// `od -c`, and still sent plain newlines three times running. The
+    /// quote is matched as `read_file` rendered it, and the file keeps its
+    /// punctuation.
     #[tokio::test]
-    async fn an_edit_of_a_crlf_file_quotes_its_bytes() {
+    async fn a_multi_line_quote_matches_a_windows_file() {
         let f = fx();
         let file = f.grant.path().join("report.md");
-        std::fs::write(&file, "intro\r\nold one\r\nold two\r\nend\r\n").unwrap();
-        run(
+        let before = "# Report\r\n\r\nFirst paragraph line one.\r\nFirst paragraph line two.\r\n\r\nEnd.\r\n";
+        std::fs::write(&file, before).unwrap();
+        let out = run(
             &EditFile,
             &f,
             json!({
                 "path": p(&f, "report.md"),
-                "old_text": "old one\r\nold two",
-                "new_text": "new one\r\nnew two",
+                "old_text": "First paragraph line one.\nFirst paragraph line two.",
+                "new_text": "Revised line one.\nRevised line two.",
             }),
         )
         .await
         .unwrap();
+        assert_eq!(out["replacements"], json!(1));
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "intro\r\nnew one\r\nnew two\r\nend\r\n"
+            "# Report\r\n\r\nRevised line one.\r\nRevised line two.\r\n\r\nEnd.\r\n",
+            "the replacement takes the punctuation of what it replaced"
         );
     }
 
-    /// Most edits need no such care: a quote that does not span a line
-    /// break matches a Windows file exactly as it stands.
+    /// A single-line quote needs nothing special either way.
     #[tokio::test]
     async fn a_single_line_edit_needs_nothing_special() {
         let f = fx();
@@ -1115,127 +1220,12 @@ mod tests {
         );
     }
 
-    /// And when a multi-line quote does not match, the error says why and
-    /// what to do about it — the whole cost of deleting the translation is
-    /// this one corrective message, so it has to be a good one.
+    /// This tool never changes a file's convention — the replacement is
+    /// punctuated to the line it lands on, whichever way the model spelled
+    /// it. Changing a file's line endings is `write_file`'s job, and that
+    /// one writes exactly what it is given.
     #[tokio::test]
-    async fn a_failed_multi_line_match_names_the_convention() {
-        let f = fx();
-        for (name, body, expect) in [
-            ("crlf.md", "one\r\ntwo\r\n", "Windows line endings"),
-            (
-                "mixed.md",
-                "one\r\ntwo\nthree\r\n",
-                "mixes Windows and Unix",
-            ),
-        ] {
-            std::fs::write(f.grant.path().join(name), body).unwrap();
-            let err = run(
-                &EditFile,
-                &f,
-                json!({"path": p(&f, name), "old_text": "one\ntwo", "new_text": "x"}),
-            )
-            .await
-            .expect_err("the plain form is not in the file");
-            assert!(err.to_string().contains(expect), "{name}: {err}");
-            assert_eq!(
-                std::fs::read_to_string(f.grant.path().join(name)).unwrap(),
-                body,
-                "{name}: and nothing was touched"
-            );
-        }
-
-        // An LF file's failure is an ordinary not-found: there is no
-        // convention to blame, and saying otherwise would send the model
-        // chasing a difference that is not there.
-        std::fs::write(f.grant.path().join("lf.md"), "one\ntwo\n").unwrap();
-        let err = run(
-            &EditFile,
-            &f,
-            json!({"path": p(&f, "lf.md"), "old_text": "three\nfour", "new_text": "x"}),
-        )
-        .await
-        .expect_err("not in the file at all");
-        assert!(!err.to_string().contains("line endings"), "{err}");
-    }
-
-    /// The two mixed-file reproductions from the twenty-sixth review, run
-    /// against the tool as it stands. Both used to report success for work
-    /// that did not happen: a passage whose line breaks straddled the two
-    /// conventions was counted and then never found, and a replace_all
-    /// reported two replacements having made one. Matching the file's real
-    /// bytes cannot do either — the quote either is in the file or it is
-    /// not, and the answer is the same number in both places.
-    #[tokio::test]
-    async fn the_mixed_file_reproductions_no_longer_report_phantom_work() {
-        let f = fx();
-
-        // Straddling: "A\r\nB\nC" is neither the pure-LF nor the pure-CRLF
-        // spelling, so the old flattened count found it and the splice
-        // could not.
-        let straddling = "head\r\nA\r\nB\nC\r\ntail\n";
-        std::fs::write(f.grant.path().join("straddle.md"), straddling).unwrap();
-        let err = run(
-            &EditFile,
-            &f,
-            json!({"path": p(&f, "straddle.md"), "old_text": "A\nB\nC", "new_text": "Q"}),
-        )
-        .await
-        .expect_err("this quote is not in the file");
-        assert!(err.to_string().contains("mixes Windows and Unix"), "{err}");
-        assert_eq!(
-            std::fs::read_to_string(f.grant.path().join("straddle.md")).unwrap(),
-            straddling,
-            "unchanged, and reported as unchanged"
-        );
-
-        // replace_all over the same shape: the count and the replacements
-        // are now one search, so there is no number to overstate.
-        let partial = "A\r\nB\nC\r\nsep\r\nA\r\nB\r\nC\r\ntail\n";
-        std::fs::write(f.grant.path().join("partial.md"), partial).unwrap();
-        let err = run(
-            &EditFile,
-            &f,
-            json!({
-                "path": p(&f, "partial.md"),
-                "old_text": "A\nB\nC",
-                "new_text": "Q",
-                "replace_all": true,
-            }),
-        )
-        .await
-        .expect_err("nor is this one");
-        assert!(err.to_string().contains("mixes Windows and Unix"), "{err}");
-        assert_eq!(
-            std::fs::read_to_string(f.grant.path().join("partial.md")).unwrap(),
-            partial
-        );
-
-        // And the CRLF-spelled occurrence in that same file IS editable,
-        // by quoting it as it is written.
-        let out = run(
-            &EditFile,
-            &f,
-            json!({
-                "path": p(&f, "partial.md"),
-                "old_text": "A\r\nB\r\nC",
-                "new_text": "Q",
-            }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(out["replacements"], json!(1));
-        assert_eq!(
-            std::fs::read_to_string(f.grant.path().join("partial.md")).unwrap(),
-            "A\r\nB\nC\r\nsep\r\nQ\r\ntail\n"
-        );
-    }
-
-    /// Whatever the model sends goes in as it stands. The tool no longer
-    /// has an opinion about punctuation, so "give these lines Windows
-    /// endings" is something it can actually carry out.
-    #[tokio::test]
-    async fn an_edit_inserts_exactly_what_it_was_given() {
+    async fn an_edit_keeps_the_files_own_line_endings() {
         let f = fx();
         let file = f.grant.path().join("notes.md");
         std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
@@ -1250,29 +1240,65 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\ntwo\nthree\n");
+
+        // The same request through write_file does change it.
+        run(
+            &WriteFile,
+            &f,
+            json!({"path": p(&f, "notes.md"), "content": "one\r\ntwo\r\nthree\r\n"}),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
-            "one\ntwo\r\nthree\n",
-            "an explicit conversion is carried out, not silently dropped"
+            "one\r\ntwo\r\nthree\r\n"
         );
     }
 
-    /// What is counted is what is replaced, because they are the same
-    /// search. The reported number was taken on a different view of the
-    /// file for three rounds, and overstated a partial replace_all as
-    /// complete.
+    /// Reviewer reproductions (2026-08-13, twenty-sixth round), now
+    /// succeeding rather than erroring. Both used to report success for
+    /// work that did not happen; the deletion turned them into refusals;
+    /// mapping the match back to raw byte ranges makes them ordinary
+    /// edits, because the search and the replacement are one set.
     #[tokio::test]
-    async fn the_reported_count_is_what_was_replaced() {
+    async fn the_mixed_file_reproductions_are_edited_correctly() {
         let f = fx();
-        let file = f.grant.path().join("report.md");
-        std::fs::write(&file, "term\r\nmiddle\r\nterm\r\n").unwrap();
+
+        // A quote whose line breaks straddle the two conventions.
+        std::fs::write(
+            f.grant.path().join("straddle.md"),
+            "head\r\nA\r\nB\nC\r\ntail\n",
+        )
+        .unwrap();
+        let out = run(
+            &EditFile,
+            &f,
+            json!({"path": p(&f, "straddle.md"), "old_text": "A\nB\nC", "new_text": "Q"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["replacements"], json!(1));
+        assert_eq!(
+            std::fs::read_to_string(f.grant.path().join("straddle.md")).unwrap(),
+            "head\r\nQ\r\ntail\n",
+            "found, replaced, and everything around it left alone"
+        );
+
+        // replace_all over the same shape: what is counted is what is
+        // replaced, and the FIRST occurrence is not skipped.
+        std::fs::write(
+            f.grant.path().join("partial.md"),
+            "A\r\nB\nC\r\nsep\r\nA\r\nB\r\nC\r\ntail\n",
+        )
+        .unwrap();
         let out = run(
             &EditFile,
             &f,
             json!({
-                "path": p(&f, "report.md"),
-                "old_text": "term",
-                "new_text": "phrase",
+                "path": p(&f, "partial.md"),
+                "old_text": "A\nB\nC",
+                "new_text": "Q",
                 "replace_all": true,
             }),
         )
@@ -1280,10 +1306,71 @@ mod tests {
         .unwrap();
         assert_eq!(out["replacements"], json!(2));
         assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            "phrase\r\nmiddle\r\nphrase\r\n",
-            "every occurrence the count included was replaced"
+            std::fs::read_to_string(f.grant.path().join("partial.md")).unwrap(),
+            "Q\r\nsep\r\nQ\r\ntail\n"
         );
+    }
+
+    /// An inserted line takes the punctuation of the line it lands on, not
+    /// of the file as a whole — so a Windows paragraph inside a mixed file
+    /// does not acquire a stray Unix break (twenty-sixth round).
+    #[tokio::test]
+    async fn an_inserted_line_takes_the_local_convention() {
+        let f = fx();
+        let file = f.grant.path().join("mixed.md");
+        std::fs::write(&file, "- item one\r\n- item three\r\nnotes\nend\n").unwrap();
+        run(
+            &EditFile,
+            &f,
+            json!({
+                "path": p(&f, "mixed.md"),
+                "old_text": "- item one",
+                "new_text": "- item one\n- item two",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "- item one\r\n- item two\r\n- item three\r\nnotes\nend\n"
+        );
+    }
+
+    /// Uniqueness is a promise about the FILE: a block written once in
+    /// each convention is two occurrences, not one.
+    #[tokio::test]
+    async fn an_edit_counts_matches_once_for_the_whole_file() {
+        let f = fx();
+        std::fs::write(
+            f.grant.path().join("report.md"),
+            "a\r\nb\r\nmiddle\r\na\nb\n",
+        )
+        .unwrap();
+        let err = run(
+            &EditFile,
+            &f,
+            json!({"path": p(&f, "report.md"), "old_text": "a\nb", "new_text": "x"}),
+        )
+        .await
+        .expect_err("one occurrence in each convention is two occurrences");
+        assert!(err.to_string().contains("appears 2 times"), "{err}");
+    }
+
+    /// A quote that genuinely is not there still fails, and says so
+    /// without inventing a line-ending explanation for it.
+    #[tokio::test]
+    async fn a_quote_that_is_not_there_still_fails() {
+        let f = fx();
+        std::fs::write(f.grant.path().join("lf.md"), "one\ntwo\n").unwrap();
+        let err = run(
+            &EditFile,
+            &f,
+            json!({"path": p(&f, "lf.md"), "old_text": "three\nfour", "new_text": "x"}),
+        )
+        .await
+        .expect_err("not in the file at all");
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(!err.to_string().contains("line endings"), "{err}");
     }
 
     /// A complete read carries the digest; a partial one does not. This is
