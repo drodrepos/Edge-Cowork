@@ -43,6 +43,9 @@ pub struct PendingApproval {
     pub backup_rearm: bool,
     /// Carried from the logged request: approving lifts this boundary.
     pub escalation: Option<String>,
+    /// Carried from the logged request: the target file's digest when the
+    /// card was made, so approving can check the file has not moved on.
+    pub target_digest: Option<String>,
     /// Carried from the logged request: the clone this request took, and
     /// whether it took it exclusively — so a deny after restart can discard.
     pub backup_id: Option<String>,
@@ -100,6 +103,7 @@ struct Request {
     backup_error: Option<String>,
     backup_rearm: bool,
     escalation: Option<String>,
+    target_digest: Option<String>,
     backup_id: Option<String>,
     backup_fresh: bool,
     call: Option<ToolCall>,
@@ -236,6 +240,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 backup_error,
                 backup_rearm,
                 escalation,
+                target_digest,
             } => {
                 // Which announced call this card is about. Only some calls
                 // are gated, so "first one with this id" is wrong whenever an
@@ -289,6 +294,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     paused_after: *paused_after,
                     backup_error: backup_error.clone(),
                     backup_rearm: *backup_rearm,
+                    target_digest: target_digest.clone(),
                     escalation: escalation.clone(),
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
@@ -350,6 +356,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 backup_error: r.backup_error.clone(),
                 backup_rearm: r.backup_rearm,
                 escalation: r.escalation.clone(),
+                target_digest: r.target_digest.clone(),
                 backup_id: r.backup_id.clone(),
                 backup_fresh: r.backup_fresh,
                 decided: decisions.get(&r.id).cloned(),
@@ -490,6 +497,7 @@ mod tests {
             backup_error: None,
             backup_rearm: false,
             escalation: None,
+            target_digest: None,
         }
     }
 
@@ -836,6 +844,7 @@ mod tests {
                 backup_error: Some("its earlier backup was cleared or expired".into()),
                 backup_rearm: true,
                 escalation: None,
+                target_digest: None,
             },
         ];
         match replay(&entries).pending {
@@ -870,6 +879,7 @@ mod tests {
             backup_error: Some("its earlier backup was cleared or expired".into()),
             backup_rearm: true,
             escalation: None,
+            target_digest: None,
         };
         let entries = vec![
             user("u1", "write it"),

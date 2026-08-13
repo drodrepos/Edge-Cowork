@@ -31,10 +31,29 @@ pub const WRITE_FILE: &str = "write_file";
 /// The result field carrying the digest of a whole file the tool has just
 /// shown to, or written for, the model. The runtime reads it back off the
 /// log to answer "is this file still the one the assistant saw" — see
-/// [`crate::digest`]. Present ONLY when the tool saw the file entire: a
+/// [`crate::digest`]. Present ONLY when the tool knows the file entire: a
 /// truncated or offset read shows part of a file, and a part is not
 /// something a whole-file write may be composed from.
 pub const DIGEST: &str = "digest";
+
+/// The tools whose results the read-before-overwrite rule reads.
+///
+/// A tool belongs here only if it records [`DIGEST`] whenever — and only
+/// when — its call left the model holding the file ENTIRE. Matching on the
+/// result shape instead (any result with a `path`) rested the rule on an
+/// untyped convention: `list_dir` already matched it, and any later tool
+/// returning a `path` would have started refusing writes by accident,
+/// while one returning a field named `digest` for something else could
+/// have licensed an overwrite of a file nobody read (twentieth round).
+pub const DIGEST_RECORDING_TOOLS: &[&str] = &[READ_FILE, WRITE_FILE];
+
+// `edit_file` is deliberately absent. A successful edit proves the model
+// knew one unique substring, not the whole file, so recording a digest
+// there would let a blind edit license a wholesale write. Leaving it out
+// means the read before it still speaks: the file has CHANGED since that
+// read, which is what the refusal then says — accurately, where the
+// earlier shape said "you have not read all of it" about a file the
+// assistant had read entirely (twentieth round).
 
 pub struct ReadFile;
 
@@ -49,7 +68,7 @@ impl Tool for ReadFile {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a text file from a working folder. Returns line-numbered content. Use offset/limit for large files.".into(),
+            description: "Read a text file from a working folder. Returns line-numbered content, and total_lines. Use offset/limit for large files; a read counts as having seen the whole file only when it starts at line 1 and returns truncated: false, which is what write_file requires before it will replace the file.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
@@ -92,7 +111,11 @@ impl Tool for ReadFile {
             .take(limit)
             .map(|(i, l)| format!("{:>6}\t{l}\n", i + 1))
             .collect();
-        let truncated = offset - 1 + limit < total;
+        // Saturating: both numbers come from the model, and a `limit` near
+        // u64::MAX made this panic in debug and wrap to 0 in release —
+        // which reported every non-empty file as truncated and so
+        // suppressed the digest on every read (twentieth round).
+        let truncated = offset.saturating_sub(1).saturating_add(limit) < total;
         let mut result = json!({
             "path": path.to_string_lossy(),
             "total_lines": total,
@@ -845,6 +868,78 @@ mod tests {
     async fn run(tool: &dyn Tool, fx: &Fx, args: serde_json::Value) -> Result<Value, ToolError> {
         tool.execute(args, &fx.ctx, &crate::tools::ExecOpts::default())
             .await
+    }
+
+    /// Reviewer reproduction (2026-08-13, twentieth round): both numbers
+    /// come from the model. `offset - 1 + limit` panicked in debug and
+    /// wrapped to 0 in release, and a wrapped 0 reported every non-empty
+    /// file as truncated — which suppresses the digest on every read and
+    /// so refuses every whole-file write for the rest of the session.
+    #[tokio::test]
+    async fn an_absurd_limit_neither_panics_nor_wraps() {
+        let f = fx();
+        std::fs::write(f.grant.path().join("a.md"), "one\ntwo\n").unwrap();
+        let out = run(
+            &ReadFile,
+            &f,
+            json!({"path": p(&f, "a.md"), "offset": 2, "limit": u64::MAX}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["truncated"], json!(false));
+        // A read from an offset never vouches for the whole file, however
+        // much of it the limit would have allowed.
+        assert!(out.get(DIGEST).is_none());
+    }
+
+    /// A complete read carries the digest; a partial one does not. This is
+    /// the whole of what the read-before-overwrite rule reads.
+    #[tokio::test]
+    async fn only_a_complete_read_carries_a_digest() {
+        let f = fx();
+        let body = "one\ntwo\nthree\n";
+        std::fs::write(f.grant.path().join("a.md"), body).unwrap();
+
+        let whole = run(&ReadFile, &f, json!({"path": p(&f, "a.md")}))
+            .await
+            .unwrap();
+        assert_eq!(
+            whole[DIGEST],
+            json!(crate::digest::of_bytes(body.as_bytes())),
+            "a read from line 1 with nothing after it vouches for the file"
+        );
+
+        for partial in [
+            json!({"path": p(&f, "a.md"), "limit": 1}),
+            json!({"path": p(&f, "a.md"), "offset": 2}),
+        ] {
+            let out = run(&ReadFile, &f, partial.clone()).await.unwrap();
+            assert!(
+                out.get(DIGEST).is_none(),
+                "a partial look must vouch for nothing: {partial}"
+            );
+        }
+    }
+
+    /// An edit deliberately records NO digest: a successful edit proves the
+    /// model knew one unique substring, not the whole file, so a digest
+    /// here would let a blind edit license a wholesale write.
+    #[tokio::test]
+    async fn an_edit_vouches_for_nothing() {
+        let f = fx();
+        std::fs::write(f.grant.path().join("a.md"), "one\ntwo\n").unwrap();
+        let out = run(
+            &EditFile,
+            &f,
+            json!({"path": p(&f, "a.md"), "old_text": "one", "new_text": "uno"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.get(DIGEST).is_none());
+        assert!(
+            !DIGEST_RECORDING_TOOLS.contains(&EditFile.name()),
+            "and it is not one of the tools the rule reads"
+        );
     }
 
     #[tokio::test]

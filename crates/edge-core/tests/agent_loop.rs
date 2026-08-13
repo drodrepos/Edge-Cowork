@@ -765,6 +765,7 @@ async fn crash_window_read_reruns_silently() {
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
+                target_digest: None,
             },
         )
         .unwrap();
@@ -866,6 +867,7 @@ async fn crash_window_write_reasks_the_user() {
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
+                target_digest: None,
             },
         )
         .unwrap();
@@ -964,6 +966,7 @@ async fn crash_window_denied_completes_the_record() {
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
+                target_digest: None,
             },
         )
         .unwrap();
@@ -1384,6 +1387,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         backup_error: None,
         backup_rearm: false,
         escalation: None,
+        target_digest: None,
     });
     h.append(&SessionEntry::ApprovalDecision {
         request_id: "r0".into(),
@@ -1416,6 +1420,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         backup_error,
         backup_rearm: false,
         escalation: None,
+        target_digest: None,
     });
 }
 
@@ -1536,6 +1541,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         backup_error: None,
         backup_rearm: false,
         escalation: None,
+        target_digest: None,
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 1);
@@ -1599,6 +1605,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
+                target_digest: None,
             },
         )
         .unwrap();
@@ -3447,9 +3454,9 @@ async fn a_wholesale_write_is_refused_until_the_file_is_read_again() {
 
 /// The refusal has to be a detour, not a wall: the model reads the file
 /// and writes it, in the same run, and that write goes through. Also the
-/// test that the log the rule consults is the CURRENT log — the parse is
-/// reused between calls, keyed on the log's length, and a reuse that
-/// outlived the read recorded between them would refuse forever.
+/// test that the rule reads the CURRENT log — the check runs twice in one
+/// run, with the recovering read recorded between them, so a lookup that
+/// did not see that read would refuse forever.
 #[tokio::test]
 async fn a_refused_write_lands_once_the_model_reads_the_file() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
@@ -3611,8 +3618,297 @@ async fn a_parked_write_is_refused_when_the_file_changed_under_the_card() {
         })
         .expect("the write recorded a result");
     assert!(
-        refusal.contains("not what you last read"),
+        refusal.contains("has changed since this was proposed"),
         "the model is told what actually happened: {refusal}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, twentieth round): a whole-file
+/// write to a file the assistant NEVER read has no digest in the log, so
+/// the log rule passes it — correctly, since it holds no stale picture.
+/// But the write still must not land on top of an edit the user makes
+/// while its card is parked. Deleting the card-copy comparison in the
+/// nineteenth round left that case with nothing at all: the write ran,
+/// and the copy taken at card time is from before the edit, so the edit
+/// was in neither place.
+#[tokio::test]
+async fn a_blind_write_is_refused_when_the_file_changed_under_the_card() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            // No read anywhere: the model writes the file blind.
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({
+                    "path": g.join("report.md").to_string_lossy(),
+                    "content": "the assistant's rewrite",
+                }),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("rewrite it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // The user edits the file themselves before answering the card.
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the original, with the user's careful edits",
+        "a blind write must not overwrite an edit made while its card waited"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, twentieth round): the refusal for a
+/// partial look told the model to continue with an offset, and an offset
+/// read records no digest — so following the instruction could never
+/// clear the refusal, and any file past the default read limit looped to
+/// the turn cap. The instruction now names the thing that works, and this
+/// is the test that it does.
+#[tokio::test]
+async fn a_partial_read_is_cleared_by_reading_the_whole_file() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("long.md").to_string_lossy().into_owned();
+        vec![
+            // A truncated read, then a write: refused.
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path, "limit": 2})),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "one\ntwo\n"}),
+            ),
+            // The model does what the refusal says: reads it in one call.
+            MockTurn::tool_call("r2", "read_file", &json!({"path": path, "limit": 500})),
+            MockTurn::tool_call(
+                "w2",
+                "write_file",
+                &json!({"path": path, "content": "the whole thing, rewritten"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("long.md");
+    std::fs::write(&file, "one\ntwo\nthree\nfour\nfive\n").unwrap();
+
+    h.rt.send_message("shorten it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the second write, after a complete read, reaches its card"
+    );
+    let refusal = h
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the first write recorded a result");
+    assert!(
+        refusal.contains("read_file takes a limit"),
+        "the refusal names a step that actually clears it: {refusal}"
+    );
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the whole thing, rewritten"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, twentieth round): the rule read ANY
+/// successful tool result carrying a `path`, so what counted as a look was
+/// an untyped convention rather than something a tool opts into. Two
+/// consequences, and this covers the dangerous one: a result from some
+/// other tool that happened to carry a field named `digest` would have
+/// been read as a complete look at the file, licensing an overwrite of a
+/// file the assistant never saw in that state.
+#[tokio::test]
+async fn only_the_tools_that_record_digests_count_as_a_look() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::text("Read it."),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("have a look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    // The user edits the file, and some OTHER tool records a result for
+    // that path carrying the file's current digest.
+    let edited = "the original, with the user's careful edits";
+    std::fs::write(&file, edited).unwrap();
+    h.append(&SessionEntry::Assistant {
+        id: "as1".into(),
+        ts: 8,
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "s1".into(),
+            name: "shell".into(),
+            arguments: json!({"command": "touch report.md"}),
+        }],
+        model: "mock-model".into(),
+        usage: None,
+        stop: Some(edge_core::protocol::StopReason::ToolCalls),
+        interrupted: false,
+    });
+    h.append(&SessionEntry::Tool {
+        call_id: "s1".into(),
+        ts: 9,
+        name: "shell".into(),
+        status: ToolResultStatus::Ok,
+        result: json!({
+            "path": file.to_string_lossy(),
+            "digest": edge_core::digest::of_bytes(edited.as_bytes()),
+        }),
+    });
+
+    h.rt.send_message("now tidy it up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::Idle,
+        "the write is refused: only read_file and write_file speak here"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        edited,
+        "another tool's result must not vouch for a file the assistant never saw"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, twentieth round): a targeted edit
+/// carries a `path` and no digest, so under the shape-matching rule it
+/// downgraded a complete read to "partial" — and the ordinary read, edit,
+/// rewrite turn was refused with a message that was simply false. It is
+/// still refused, because the edit changed the file, but for the true
+/// reason and with the instruction that fits it.
+#[tokio::test]
+async fn an_edit_leaves_the_read_speaking_for_what_was_seen() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::tool_call(
+                "e1",
+                "edit_file",
+                &json!({"path": path, "old_text": "original", "new_text": "revised"}),
+            ),
+            MockTurn::text("Edited."),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "a full rewrite"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("fix the wording").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    h.rt.send_message("now restructure it").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        refusal.contains("not what you last read"),
+        "the reason must be the true one, not that the read fell short: {refusal}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, twentieth round): the partial branch
+/// refused a file it could not read, while the documented rule — and the
+/// other branch — let one through. The model would read (same I/O error),
+/// write, and be refused identically until the turn cap. The file is
+/// hashed once now, before any branch, so one answer covers them all.
+#[tokio::test]
+async fn an_unreadable_file_is_left_to_the_write_to_report() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("locked.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path, "limit": 1})),
+            MockTurn::text("Read some of it."),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "rewritten"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("locked.md");
+    std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+
+    // A truncated read: the last look is PARTIAL.
+    h.rt.send_message("have a look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    // Then the file becomes unreadable, so the check cannot see it at all.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    h.rt.send_message("rewrite it").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "an unreadable file is the write's error to report, not a refusal to loop on"
     );
     h.assert_no_rejections().await;
 }
@@ -3668,12 +3964,25 @@ async fn a_second_card_for_the_same_file_protects_edits_too() {
         SessionStatus::AwaitingApproval
     );
     let r2 = h.parked_request_id();
+    // Positively: find the card and assert what it carries. Asserting
+    // "no card with backup_fresh" instead also passed when there was no
+    // card at all, so a change that stopped carding w2 would have left
+    // the comment false and the test green (twentieth round).
+    let second_card_fresh = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                call_id,
+                backup_fresh,
+                ..
+            } if call_id == "w2" => Some(*backup_fresh),
+            _ => None,
+        })
+        .expect("the second write was carded");
     assert!(
-        !h.entries().iter().rev().any(|e| matches!(
-            e,
-            SessionEntry::ApprovalRequest { call_id, backup_fresh, .. }
-                if call_id == "w2" && *backup_fresh
-        )),
+        !second_card_fresh,
         "the second card carries the earlier baseline, which is the shape that used to skip \
          the check"
     );
@@ -4020,11 +4329,12 @@ async fn typing_while_the_assistant_works_does_not_refuse_its_write() {
     h.assert_no_rejections().await;
 }
 
-/// Reviewer reproduction (2026-08-13, eighteenth round): answering a
-/// question is a user turn, but it is recorded as an `ask_user` tool
-/// result rather than a user entry. Counting only user entries left the
-/// longest user-present pause in the product — the user standing at the
-/// file while a question waits on screen — reading as no pause at all.
+/// A question on screen is one of the longest pauses in the product: the
+/// user stands at the file while it waits. The rule this began as tried to
+/// notice the pause, and missed it — an answer is recorded as an
+/// `ask_user` tool result, not a user entry (eighteenth round). Asking
+/// whether the FILE changed needs no such list of pauses to notice, and
+/// this pins that the case stays covered.
 #[tokio::test]
 async fn edits_made_while_a_question_waits_are_not_overwritten() {
     let questions = json!({
@@ -5013,6 +5323,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
+                target_digest: None,
             },
         )
         .unwrap();

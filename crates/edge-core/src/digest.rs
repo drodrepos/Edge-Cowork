@@ -16,7 +16,6 @@
 //! between the model's content and the user's files, so a digest an
 //! adversary could collide with is not one worth checking.
 
-use std::io::Read;
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -28,21 +27,23 @@ pub fn of_bytes(bytes: &[u8]) -> String {
     hex(&hasher.finalize())
 }
 
-/// The digest of a file on disk, hashed in fixed-size chunks so a 500 MB
-/// file costs 64 KiB of memory rather than 500 MB. The approval path calls
-/// this on a click; the whole point is that it must not be able to freeze
-/// the app on a large file.
+/// The digest of a file on disk, streamed so a 500 MB file costs a fixed
+/// buffer rather than 500 MB.
+///
+/// `io::copy` rather than a hand-rolled read loop: it retries
+/// `ErrorKind::Interrupted`, which a hand-rolled loop reported as a plain
+/// failure. An error here means the caller cannot check the file, and the
+/// callers treat "cannot check" as "let the write through" — so a signal
+/// arriving mid-read silently disabled the guard for that write
+/// (twentieth round).
+///
+/// This blocks the calling thread for as long as the read takes. Callers
+/// on the async executor must run it through `spawn_blocking`; blocking
+/// the executor would freeze every session, not just the one waiting.
 pub fn of_file(path: &Path) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buf[..read]);
-    }
+    std::io::copy(&mut file, &mut hasher)?;
     Ok(hex(&hasher.finalize()))
 }
 

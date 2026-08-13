@@ -1386,34 +1386,53 @@ mod tests {
         );
     }
 
-    /// Every kind this build writes must come back as itself. Without
-    /// this, adding a variant and forgetting to name it in
-    /// `KnownRecord::KINDS` would route it to `Unknown` — where the module
-    /// treats it as "no record", which is precisely the silent
-    /// rebaselining the records exist to prevent.
+    /// Every kind this build writes must come back as itself, and the
+    /// name list the deserializer trusts must hold exactly those kinds.
     ///
-    /// The list is built from an exhaustive `match`, so the COMPILER
-    /// requires a new variant to be added here. Written first as a hand
-    /// list of values, which could not catch the drift it advertised
-    /// against: a new variant simply would not appear in it (nineteenth
-    /// round).
+    /// What enforces it, precisely — the last version of this test
+    /// overclaimed (twentieth round). Rust cannot enumerate an enum's
+    /// variants, so the samples are written by hand. Three things make a
+    /// new variant impossible to add quietly:
+    /// * `kind_of` is an exhaustive `match`, so a new variant stops this
+    ///   test compiling until someone handles it;
+    /// * the count assertion fails unless a sample is added beside it;
+    /// * the round-trip assertion fails unless that kind is also in
+    ///   `KnownRecord::KINDS`, because without it the record comes back
+    ///   as `Unknown` — which `backup_inner` treats as "no record", takes
+    ///   a fresh copy of already-changed content, and files it as the
+    ///   version from before.
     #[test]
     fn every_known_record_kind_round_trips() {
-        fn sample(kind: &FileRecord) -> FileRecord {
-            match kind {
-                FileRecord::BackedUp { .. } => FileRecord::BackedUp { id: "abc".into() },
-                FileRecord::Forfeit => FileRecord::Forfeit,
-                // Unknown is the one variant this build never writes: it
-                // carries another build's JSON back out untouched.
-                FileRecord::Unknown(v) => FileRecord::Unknown(v.clone()),
+        fn kind_of(record: &FileRecord) -> &'static str {
+            match record {
+                FileRecord::BackedUp { .. } => "backed_up",
+                FileRecord::Forfeit => "forfeit",
+                FileRecord::Unknown(_) => {
+                    panic!("Unknown is another build's record; this build never writes one")
+                }
             }
         }
-        let every = [
-            FileRecord::BackedUp { id: String::new() },
+        let samples = [
+            FileRecord::BackedUp { id: "abc".into() },
             FileRecord::Forfeit,
         ];
-        for record in every.iter().map(sample) {
+        assert_eq!(
+            samples.len(),
+            KnownRecord::KINDS.len(),
+            "add the new kind's sample here, or drop it from KINDS"
+        );
+        for record in samples {
+            let kind = kind_of(&record);
+            assert!(
+                KnownRecord::KINDS.contains(&kind),
+                "{kind} is written by this build but not in KINDS, so it reads back as Unknown"
+            );
             let raw = serde_json::to_string(&record).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&raw).unwrap()["kind"],
+                serde_json::json!(kind),
+                "the serialized kind must be the one KINDS names"
+            );
             let back: FileRecord = serde_json::from_str(&raw).unwrap();
             assert!(
                 !matches!(back, FileRecord::Unknown(_)),

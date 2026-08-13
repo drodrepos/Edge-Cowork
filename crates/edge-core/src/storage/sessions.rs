@@ -267,6 +267,16 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         escalation: Option<String>,
+        /// The digest of the file this call would replace WHOLE, as it was
+        /// when the card was made. Approving compares it with the file
+        /// again: a card that outlives a restart can sit for days, and the
+        /// user may edit the file in that time. Absent for calls that do
+        /// not replace a whole file, for a path holding no file, and in
+        /// logs from before this existed — all of which read as "no
+        /// comparison to make". See [`crate::digest`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        target_digest: Option<String>,
     },
     /// Written BEFORE the approved tool executes (decision-before-execution:
     /// a decision with no following Tool entry means "unknown outcome" and
@@ -573,6 +583,52 @@ impl SessionStore {
             }
         }
         Ok(())
+    }
+
+    /// The NEWEST entry `want` accepts, without deserializing the whole
+    /// log: lines are scanned from the end and parsed one at a time,
+    /// stopping at the first match.
+    ///
+    /// For callers that ask a narrow question of a log that can hold the
+    /// full text of every file a session has read. The read-before-
+    /// overwrite check runs on every whole-file write and needs exactly
+    /// one entry; parsing the entire session for it, twice per carded
+    /// write, was megabytes of work per click (twentieth round).
+    ///
+    /// Same torn-final-line rule as [`SessionStore::parse_log`] — a crash
+    /// mid-append leaves a partial last line, which is dropped rather than
+    /// reported as corruption — and the same treatment of corruption
+    /// anywhere else. It differs in ONE way, deliberately: a corrupt line
+    /// OLDER than the match is never reached, so a question this can
+    /// answer is answered even when the far past of the log is damaged.
+    pub fn last_entry_matching(
+        &self,
+        id: &str,
+        want: impl Fn(&SessionEntry) -> bool,
+    ) -> Result<Option<SessionEntry>, StorageError> {
+        let raw = self.read_log_raw(id)?;
+        let lines: Vec<(usize, &str)> = raw
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| !l.trim().is_empty())
+            .collect();
+        let last = lines.len().saturating_sub(1);
+        for (nth, (i, line)) in lines.iter().enumerate().rev() {
+            match serde_json::from_str::<SessionEntry>(line) {
+                Ok(e) if want(&e) => return Ok(Some(e)),
+                Ok(_) => {}
+                Err(_) if nth == last => {
+                    tracing::warn!(session = id, "dropping torn final log line");
+                }
+                Err(source) => {
+                    return Err(StorageError::Corrupt {
+                        line: i + 1,
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Read the full log.
@@ -1096,6 +1152,7 @@ mod tests {
                 backup_error: None,
                 backup_rearm: false,
                 escalation: None,
+                target_digest: None,
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),
@@ -1127,6 +1184,59 @@ mod tests {
                 data: json!({"title": "Organize folder"}),
             },
         ]
+    }
+
+    /// The narrow reader must agree with the full one, including about a
+    /// torn final line — two readers of the same log drifting is the bug
+    /// class the eleventh and twelfth rounds were spent on, so the
+    /// agreement is asserted rather than assumed (twentieth round).
+    #[test]
+    fn the_newest_match_agrees_with_a_full_read() {
+        let (_g, s) = store();
+        let meta = s
+            .create(
+                "t",
+                "profile-1",
+                PermissionMode::AskEveryTime,
+                "mock-model",
+                None,
+            )
+            .unwrap();
+        for content in ["first", "second", "third"] {
+            s.append(
+                &meta.id,
+                &SessionEntry::User {
+                    id: format!("u-{content}"),
+                    ts: 1,
+                    content: content.to_string(),
+                    queued: false,
+                },
+            )
+            .unwrap();
+        }
+        let is_user = |e: &SessionEntry| matches!(e, SessionEntry::User { .. });
+        let full_last = s.entries(&meta.id).unwrap().into_iter().rfind(is_user);
+        assert_eq!(s.last_entry_matching(&meta.id, is_user).unwrap(), full_last);
+
+        // A crash mid-append leaves a partial last line. Both readers drop
+        // it and agree on the newest COMPLETE entry.
+        let log = s.log_path(&meta.id);
+        let mut raw = std::fs::read_to_string(&log).unwrap();
+        raw.push_str("{\"t\":\"user\",\"id\":\"torn\"");
+        std::fs::write(&log, raw).unwrap();
+        let full_last = s.entries(&meta.id).unwrap().into_iter().rfind(is_user);
+        assert_eq!(s.last_entry_matching(&meta.id, is_user).unwrap(), full_last);
+        assert!(matches!(
+            s.last_entry_matching(&meta.id, is_user).unwrap(),
+            Some(SessionEntry::User { content, .. }) if content == "third"
+        ));
+
+        // Nothing matches: not an error, just no answer.
+        assert_eq!(
+            s.last_entry_matching(&meta.id, |e| matches!(e, SessionEntry::Assistant { .. }))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]

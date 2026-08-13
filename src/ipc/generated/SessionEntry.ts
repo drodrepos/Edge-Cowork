@@ -60,4 +60,14 @@ backup_rearm?: boolean,
  * card (a confinement profile that will not apply): approving is
  * the explicit decision to lift that boundary. Never rememberable.
  */
-escalation?: string, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };
+escalation?: string, 
+/**
+ * The digest of the file this call would replace WHOLE, as it was
+ * when the card was made. Approving compares it with the file
+ * again: a card that outlives a restart can sit for days, and the
+ * user may edit the file in that time. Absent for calls that do
+ * not replace a whole file, for a path holding no file, and in
+ * logs from before this existed — all of which read as "no
+ * comparison to make". See [`crate::digest`].
+ */
+target_digest?: string, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };
