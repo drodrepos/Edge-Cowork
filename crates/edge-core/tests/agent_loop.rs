@@ -3971,13 +3971,18 @@ async fn a_malformed_write_earns_no_forfeit_in_the_crash_window() {
 /// write, and be refused identically until the turn cap. The file is
 /// hashed once now, before any branch, so one answer covers them all.
 ///
-/// Unreadable by being a DIRECTORY, not by mode bits: chmod 000 does not
-/// stop root, so under a root CI container the mode-bits version asserted
-/// the right outcome for the wrong reason, and the skip that was added to
-/// say so went to a stderr libtest swallows for passing tests
-/// (twenty-third round). A directory refuses to be read for everyone.
+/// The target is made unreadable by becoming a DIRECTORY, not by mode
+/// bits: chmod 000 does not stop root, so under a root CI container the
+/// mode-bits version asserted the right outcome for the wrong reason, and
+/// the skip added to say so went to a stderr libtest swallows for passing
+/// tests (twenty-third round). A directory refuses everyone.
+///
+/// The branch under test is "the digest could not be taken", which does
+/// not distinguish why — EISDIR and EACCES reach it alike — so the name
+/// says target rather than file, and does not promise coverage of one
+/// particular errno (twenty-fourth round).
 #[tokio::test]
-async fn an_unreadable_file_is_left_to_the_write_to_report() {
+async fn an_unreadable_target_is_left_to_the_write_to_report() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         let path = g.join("locked.md").to_string_lossy().into_owned();
         vec![
@@ -4007,7 +4012,7 @@ async fn an_unreadable_file_is_left_to_the_write_to_report() {
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval,
-        "a file that cannot be read is the write's error to report, not a refusal to loop on"
+        "a target that cannot be read is the write's error to report, not a refusal to loop on"
     );
     h.assert_no_rejections().await;
 }

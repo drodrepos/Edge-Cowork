@@ -170,11 +170,12 @@ struct TargetCheck {
     /// answered without a card-time comparison; see `check_target`.
     digest: Option<String>,
     /// Whether this call's own output is already at the target — the
-    /// crash-window question. `Some(false)` also covers "the target holds
-    /// no file and this tool would have left one", which is why a targeted
-    /// edit can answer it even though its output is not a known byte
-    /// string. `None` is "cannot be told", which the caller reads
-    /// conservatively.
+    /// crash-window question — as far as the file's BYTES can say. Only a
+    /// whole-file write has known output to compare, so this is `None` for
+    /// every other tool; the caller then asks
+    /// [`SessionRuntime::call_left_no_file`], which answers from existence
+    /// instead. Saying a targeted edit could answer here was wrong twice
+    /// over: the code that let it had already moved (twenty-fourth round).
     holds_output: Option<bool>,
 }
 
@@ -963,9 +964,10 @@ impl SessionRuntime {
     ///
     /// `holds_output` answers the crash window, where a decision is on
     /// disk and the call's result is not, so the tool may or may not have
-    /// run. It is asked for EVERY mutating tool, not just whole-file
-    /// writes: an absent target is proof the call never ran, for any tool
-    /// that would have left a file (twenty-second round).
+    /// run — but only as far as the file's BYTES can say it, which means
+    /// only for a whole-file write. Every other mutating tool is answered
+    /// from existence instead, by [`SessionRuntime::call_left_no_file`],
+    /// at the one site that uses the answer.
     ///
     /// Asking all of this together is what keeps the answers consistent —
     /// they are made about one reading of one file, where three separate
@@ -981,7 +983,7 @@ impl SessionRuntime {
             // Not a whole-file write: nothing to refuse, and no digest for
             // a card. The crash-window question is asked separately, by
             // the one caller that uses the answer — see
-            // [`SessionRuntime::call_left_its_output`].
+            // [`SessionRuntime::call_left_no_file`].
             return Ok(TargetCheck::default());
         };
         let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
@@ -1056,18 +1058,30 @@ impl SessionRuntime {
     /// False is "cannot say" — the target holds something, the tool makes
     /// no such promise, or the path does not resolve. The caller reads
     /// "cannot say" conservatively.
-    async fn call_left_no_file(&self, tool: &dyn Tool, args: &Value) -> bool {
+    async fn call_left_no_file(&self, tool: &dyn Tool, args: &Value) -> Result<bool, RuntimeError> {
         if !tool.run_leaves_a_file() {
-            return false;
+            return Ok(false);
         }
-        let Some(target) = self.mutation_target(tool, args) else {
-            return false;
+        let Some(raw) = tool.mutation_targets(args).into_iter().next() else {
+            return Ok(false);
         };
-        // Off the executor: a stat on a sleeping external volume blocks
-        // exactly as long as an open does.
-        tokio::task::spawn_blocking(move || !target.exists())
+        // RESOLVING is the blocking part, not the stat: the guard walks the
+        // path component by component and canonicalises it, so on a
+        // sleeping external volume it blocks for the spin-up. Moving only
+        // the stat off the executor left the several syscalls before it on
+        // it (twenty-fourth round).
+        let guard = self.ctx.guard.clone();
+        tokio::task::spawn_blocking(move || guard.resolve(&raw).map(|target| !target.exists()))
             .await
-            .unwrap_or(false)
+            // A pool failure is not an answer. Reporting one as "cannot
+            // say" would let it become permission — the caller reads that
+            // conservatively and skips the pre-change copy — which is the
+            // rule `digest_off_thread` states for the same reason.
+            .map_err(|e| RuntimeError::InvalidState(format!("could not check the file: {e}")))
+            // An unresolvable path IS an answer: nothing this call could
+            // have left is there to find, and the sandbox will fail the
+            // execute with its own, better error.
+            .map(|resolved| resolved.unwrap_or(false))
     }
 
     /// The one path a card is about, resolved. Every mutating tool in this
@@ -1435,29 +1449,42 @@ impl SessionRuntime {
         // a known byte string, and taking no copy is the conservative side
         // for the index. The caller records a forfeit rather than executing
         // silently, so nothing is left rebaselinable either way.
-        let may_be_agent_output = approved
+        let crash_window_shape = approved
             && prior_decision.is_some_and(|p| p.ever_approved)
             && card.backup_id.is_none()
             && card.backup_error.is_none()
-            && match &tool {
-                Some(t) if !t.clones_grant_tree() => match holds_output {
-                    Some(known) => known,
-                    // Not a whole-file write, so the file's bytes cannot
-                    // answer it. Existence can, for a tool that would have
-                    // left a file: an empty target is proof this call
-                    // never ran (twenty-second round). Asked HERE, where
-                    // the answer is used — asked in the shared check it
-                    // was a blocking stat on every dispatch of every
-                    // mutating call, thrown away every time (twenty-third
-                    // round).
-                    None => {
-                        !self
-                            .call_left_no_file(t.as_ref(), &card.call.arguments)
-                            .await
+            && tool.as_ref().is_some_and(|t| !t.clones_grant_tree());
+        let may_be_agent_output = match (crash_window_shape, holds_output, &tool) {
+            (false, _, _) => false,
+            (true, Some(known), _) => known,
+            // Not a whole-file write, so the file's bytes cannot answer
+            // it. Existence can, for a tool that would have left a file:
+            // an empty target is proof this call never ran (twenty-second
+            // round). Asked HERE, where the answer is used — asked in the
+            // shared check it was a blocking stat on every dispatch of
+            // every mutating call, thrown away every time (twenty-third
+            // round).
+            (true, None, Some(t)) => {
+                match self
+                    .call_left_no_file(t.as_ref(), &card.call.arguments)
+                    .await
+                {
+                    Ok(left_nothing) => !left_nothing,
+                    Err(e) => {
+                        // Same contract as every other failed resolution:
+                        // the card stays open rather than being consumed
+                        // by an answer nothing could give (ninth round).
+                        self.pending = Some(Pending::Approval {
+                            request_id,
+                            prior_decision,
+                            card,
+                        });
+                        return Err(e);
                     }
-                },
-                _ => false,
-            };
+                }
+            }
+            (true, None, None) => false,
+        };
 
         // What a re-take below changes, remembered so a FAILED resolution
         // can put it all back. Recording it on the in-memory card (tenth

@@ -595,7 +595,7 @@ impl SessionStore {
     /// one entry; parsing the entire session for it, twice per carded
     /// write, was megabytes of work per click (twentieth round).
     ///
-    /// Same torn-final-line rule as [`SessionStore::parse_log`]: a crash
+    /// Same torn-final-line rule as `parse_log`: a crash
     /// mid-append leaves a partial last line, which is dropped rather than
     /// reported as corruption, and corruption anywhere else is an error.
     /// "Last" is decided over RAW lines, as `parse_log` decides it — over

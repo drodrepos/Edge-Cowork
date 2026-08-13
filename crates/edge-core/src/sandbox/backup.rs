@@ -494,7 +494,7 @@ impl BackupStore {
     /// shell command runs — shell children bypass PathGuard, and this is what
     /// makes their damage restorable. On APFS `clonefile(2)` makes the tree
     /// near-free and instant; elsewhere it degrades to a fidelity-preserving
-    /// recursive copy, bounded by [`FALLBACK_COPY_CAP`] so a huge folder on a
+    /// recursive copy, bounded by `FALLBACK_COPY_CAP` so a huge folder on a
     /// non-APFS volume cannot stall the card or fill the disk — over the cap
     /// the request routes to the "proceed without backup" card instead.
     ///

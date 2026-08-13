@@ -38,6 +38,15 @@ jobs:
       - name: Clippy
         run: cargo clippy -p edge-core -p edge-mockoai --all-targets -- -D warnings
 
+      # Doc links are not checked by clippy or the test run, so a doc that
+      # points at a renamed item goes unnoticed — and these docs carry the
+      # reasoning for decisions taken over two dozen review rounds
+      # (twenty-fourth round).
+      - name: Docs
+        run: cargo doc -p edge-core --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       - name: Test
         run: cargo test -p edge-core -p edge-mockoai
 
