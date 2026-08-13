@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
 use crate::tools::{
-    ExecOpts, Tool, ToolCtx, ToolError, WholeFileWrite, display_name, opt_bool, opt_str, opt_u64,
-    req_str,
+    ExecOpts, Tool, ToolCtx, ToolError, display_name, opt_bool, opt_str, opt_u64, req_str,
 };
 
 const DEFAULT_READ_LIMIT: u64 = 1500;
@@ -26,11 +25,16 @@ pub(crate) fn schema(props: Value, required: &[&str]) -> Value {
 
 // ---------------------------------------------------------------- read_file
 
-/// The tools whose successful result gives the assistant a picture of a
-/// whole file — named so the runtime's read-before-overwrite check does
-/// not hardcode the strings.
 pub const READ_FILE: &str = "read_file";
 pub const WRITE_FILE: &str = "write_file";
+
+/// The result field carrying the digest of a whole file the tool has just
+/// shown to, or written for, the model. The runtime reads it back off the
+/// log to answer "is this file still the one the assistant saw" — see
+/// [`crate::digest`]. Present ONLY when the tool saw the file entire: a
+/// truncated or offset read shows part of a file, and a part is not
+/// something a whole-file write may be composed from.
+pub const DIGEST: &str = "digest";
 
 pub struct ReadFile;
 
@@ -88,12 +92,23 @@ impl Tool for ReadFile {
             .take(limit)
             .map(|(i, l)| format!("{:>6}\t{l}\n", i + 1))
             .collect();
-        Ok(json!({
+        let truncated = offset - 1 + limit < total;
+        let mut result = json!({
             "path": path.to_string_lossy(),
             "total_lines": total,
-            "truncated": offset - 1 + limit < total,
+            "truncated": truncated,
             "content": body,
-        }))
+        });
+        // The digest rides ONLY a read that showed the whole file. An
+        // offset read reports `truncated: false` whenever nothing follows
+        // its window, so the flag alone would call a read of the last 1500
+        // lines a complete look and license a write that deletes the first
+        // 1500 (nineteenth round). The condition here is the honest one:
+        // started at line 1 and nothing left after.
+        if offset == 1 && !truncated {
+            result[DIGEST] = json!(crate::digest::of_bytes(text.as_bytes()));
+        }
+        Ok(result)
     }
 }
 
@@ -117,7 +132,7 @@ impl Tool for WriteFile {
             // runtime made the ordinary "now shorten it" turn cost a
             // refusal round-trip and put an error row in front of the user
             // on the happy path (eighteenth round).
-            description: "Create or overwrite a text file in a working folder. Parent directories are created as needed. If the file already exists, read all of it in this turn first — the whole file is replaced by what you send, so anything you have not read is deleted.".into(),
+            description: "Create or overwrite a text file in a working folder. Parent directories are created as needed. If the file already exists, read all of it first, and read it again if anything may have changed it since — the whole file is replaced by what you send, so anything you have not read is deleted.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute destination path inside a working folder"},
@@ -138,11 +153,11 @@ impl Tool for WriteFile {
         // whether the file pre-exists is the backup store's question.
         self.arg_paths(args)
     }
-    fn whole_file_write(&self, args: &Value) -> Option<WholeFileWrite> {
-        Some(WholeFileWrite {
-            path: opt_str(args, "path")?.to_string(),
-            content: args.get("content")?.as_str()?.to_string(),
-        })
+    fn overwrites_whole_file(&self, args: &Value) -> Option<String> {
+        opt_str(args, "path").map(str::to_string)
+    }
+    fn whole_file_content<'a>(&self, args: &'a Value) -> Option<&'a str> {
+        args.get("content")?.as_str()
     }
     fn summarize(&self, args: &Value) -> String {
         format!(
@@ -180,6 +195,10 @@ impl Tool for WriteFile {
             "path": path.to_string_lossy(),
             "action": if existed { "overwrote" } else { "created" },
             "bytes": content.len(),
+            // A file the assistant wrote is one it has seen whole — this is
+            // what stops the file the task CREATED being exempt from the
+            // rule, and what stops its own writes tripping it.
+            DIGEST: crate::digest::of_bytes(content.as_bytes()),
         }))
     }
 }

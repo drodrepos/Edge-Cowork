@@ -4,6 +4,7 @@
 //! (or by tests) through [`agent::SessionRuntime`] and the storage layer.
 
 pub mod agent;
+pub mod digest;
 pub mod keychain;
 pub mod permission;
 pub mod protocol;

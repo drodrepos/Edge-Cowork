@@ -149,29 +149,17 @@ struct PriorDecision {
 
 /// The error type carried by a refused whole-file write. The frontend
 /// gives it a human label in `ERROR_LABELS` (src/stores/taskStore.ts);
-/// both sides are pinned by tests, because the last rename silently
+/// both sides are pinned by tests, because a rename here once silently
 /// degraded every refusal to the generic "failed" (eighteenth round).
-const UNREAD_OVERWRITE: &str = "unread_overwrite";
+const STALE_OVERWRITE: &str = "stale_overwrite";
 
-/// What the log says about the assistant's picture of one file.
-///
-/// A picture comes from reading the file OR from writing it whole: a file
-/// the assistant created is one it knows the contents of exactly, and
-/// leaving writes out of this made every file the task itself created
-/// permanently exempt from the read-before-overwrite rule — the case where
-/// the user's edits are most likely to be sitting in the assistant's own
-/// draft (eighteenth round).
-#[derive(Default)]
-struct Picture {
-    /// It has seen this file at some point in this session, so a wholesale
-    /// write is composed from a picture rather than from nothing.
-    ever: bool,
-    /// It has seen this file since the user last spoke, so that picture
-    /// postdates anything the user did before speaking.
-    since_last_message: bool,
-    /// The last look was a truncated read, so the picture covers only part
-    /// of the file and a wholesale write would delete the rest.
-    partial: bool,
+/// What the log says the assistant last saw of one file. `Whole` carries
+/// the digest of the content it saw, which is the one fact the
+/// read-before-overwrite rule turns on — see [`crate::digest`].
+enum LastLook {
+    Never,
+    Part,
+    Whole(String),
 }
 
 /// The backup half of an ApprovalCard, named so a re-present site cannot
@@ -220,10 +208,6 @@ pub struct SessionRuntime {
     plan: Option<PlanArgs>,
     run_start: Option<Instant>,
     run_actions: u32,
-    /// The parsed log and the byte length it was parsed at. See
-    /// [`SessionRuntime::log_entries`]; never read without re-checking the
-    /// length.
-    log_cache: Option<(u64, Vec<SessionEntry>)>,
 }
 
 /// Deepest directory containing both paths.
@@ -266,7 +250,6 @@ impl SessionRuntime {
             plan: None,
             run_start: None,
             run_actions: 0,
-            log_cache: None,
         }
     }
 
@@ -746,7 +729,7 @@ impl SessionRuntime {
             // read. Refuse it when that picture may predate the user's own
             // edits, BEFORE the card: there is nothing to approve, since
             // the write will not run.
-            if let Some(message) = self.unread_overwrite(tool.as_ref(), &call)? {
+            if let Some(message) = self.stale_whole_file_write(tool.as_ref(), &call)? {
                 self.refuse_call(&call, tool.summarize(&call.arguments), message)?;
                 continue;
             }
@@ -873,7 +856,7 @@ impl SessionRuntime {
             &call.id,
             &call.name,
             ToolResultStatus::Error,
-            json!({"error": {"type": UNREAD_OVERWRITE, "message": message}}),
+            json!({"error": {"type": STALE_OVERWRITE, "message": message}}),
         )?;
         self.emit(AgentEvent::ToolFinished {
             call_id: call.id.clone(),
@@ -903,192 +886,187 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Why a whole-file overwrite must not run yet, if it must not.
+    /// Why a whole-file overwrite must not run, if it must not.
     ///
-    /// The content of such a call comes from the model, composed against
-    /// whatever it last read. If the user has edited the file since — the
-    /// ordinary case of steering the output between turns — writing that
-    /// content discards their edits, and the backup does not hold them
-    /// either: it is deliberately the version from before ANY edits (the
-    /// user's 2026-08-13 decision). So the call is refused until the
+    /// The content of such a call is composed against whatever the
+    /// assistant last saw. If the file has changed since, writing that
+    /// content discards the change — and the backup does not hold it
+    /// either: the copy is deliberately the version from before ANY edits
+    /// (the user's 2026-08-13 decision). So the call is refused until the
     /// assistant has read the file again.
     ///
-    /// Asked of the LOG, not of tracked state. The reads are already
-    /// recorded there, so there is nothing to keep in sync, nothing to
-    /// corrupt, and nothing another tool's write can quietly disarm — the
-    /// seventeenth round found six ways a tracked version of this went
-    /// wrong, three of them silent.
+    /// The question is "is this still the file you saw", not "when did you
+    /// look" and not "who changed it". Three rounds were spent on the
+    /// other two. Asking about TIME needs a freshness window, and every
+    /// pause the window failed to notice was a hole: a parked question, a
+    /// parked card, a second card for the same file, a card that outlived
+    /// a restart. Asking WHO needs provenance the harness does not have,
+    /// and guessing it told the user that they had edited a file their
+    /// assistant's own shell command had touched. A digest answers the
+    /// question that actually decides the outcome, and answers it the same
+    /// way at every call site (nineteenth round).
     ///
-    /// Only overwrites of a file that already exists: creating one
-    /// discards nothing.
-    fn unread_overwrite(
-        &mut self,
+    /// Read off the LOG, never tracked: `read_file` and `write_file`
+    /// record the digest of a file they saw ENTIRE, so a truncated or
+    /// offset read licenses nothing, and a file the task created is seen
+    /// like any other.
+    ///
+    /// What passes without a refusal:
+    /// * the path holds no file — creating one discards nothing;
+    /// * the assistant has never looked at this file — it holds no stale
+    ///   view of it, and the card plus the pre-change copy cover a blind
+    ///   write;
+    /// * the file already holds exactly what this call would write — the
+    ///   write changes nothing, so there is nothing to discard. That is
+    ///   also the crash window, where the write ran but its result never
+    ///   landed; refusing there told the user "nothing was changed" about
+    ///   a file that had in fact been rewritten (nineteenth round);
+    /// * the file cannot be read at all — the write is about to meet that
+    ///   same error and will report it far better.
+    fn stale_whole_file_write(
+        &self,
         tool: &dyn Tool,
         call: &ToolCall,
     ) -> Result<Option<String>, RuntimeError> {
-        let Some(write) = tool.whole_file_write(&call.arguments) else {
+        let Some(raw) = tool.overwrites_whole_file(&call.arguments) else {
             return Ok(None);
         };
-        let Ok(resolved) = self.ctx.guard.resolve(&write.path) else {
+        let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
             return Ok(None);
         };
         if !resolved.exists() {
             return Ok(None);
         }
-        let seen = self.picture_of(&resolved)?;
-        let name = crate::tools::display_name(&write.path);
-        // A file the assistant has never seen is one it holds no stale
-        // view of — writing that blind is a different thing, and the card
-        // plus the pre-change copy are what cover it.
-        if !seen.ever {
+        let name = crate::tools::display_name(&raw);
+        let seen = match self.last_look(&resolved)? {
+            // Never looked: it holds no stale view of this file. Writing
+            // blind is a different thing, covered by the card and the
+            // pre-change copy.
+            LastLook::Never => return Ok(None),
+            // Looked at PART of it — a truncated or offset read, or a
+            // targeted edit. A whole-file write composed from part of a
+            // file deletes the rest however recently the look happened,
+            // which is why this is asked before anything about freshness.
+            LastLook::Part => {
+                if self.holds_this_calls_output(tool, &call.arguments) {
+                    return Ok(None);
+                }
+                return Ok(Some(format!(
+                    "You have not read all of {name}, and a whole-file write replaces \
+                     everything — the part you have not read would be deleted. Read it (read_file \
+                     takes an offset to continue past a truncated read), or use edit_file to \
+                     change only the part you mean."
+                )));
+            }
+            LastLook::Whole(digest) => digest,
+        };
+        // An unreadable file is not a verdict. The write is about to meet
+        // the same error and will report it far better than a refusal
+        // telling the model to read a file it cannot read.
+        let Ok(now) = crate::digest::of_file(&resolved) else {
             return Ok(None);
-        }
-        // A partial picture is stale in the other direction: the write is
-        // composed only from the part that was read, so everything past it
-        // goes, no matter how recent the read was. Checked BEFORE the
-        // freshness question, or the refusal above would send the model to
-        // read the file and then accept the same truncated look as
-        // sufficient (eighteenth round).
-        if seen.partial {
-            return Ok(Some(format!(
-                "You have only read part of {name}, and a whole-file write replaces everything — \
-                 the part you have not read would be deleted. Read the rest (read_file takes an \
-                 offset), or use edit_file to change only the part you mean."
-            )));
-        }
-        if seen.since_last_message {
+        };
+        if now == seen || Some(&now) == self.digest_of_content(tool, &call.arguments).as_ref() {
             return Ok(None);
         }
         Ok(Some(format!(
-            "{name} already exists and you have not read it since the user's last message, so \
-             replacing it wholesale could discard edits they have made. Read it, then either \
-             write a replacement based on what is there now, or use edit_file to change only \
-             the part you mean."
+            "{name} is not what you last read — it has changed since. Replacing it wholesale \
+             would discard that change. Read it again, then either write a replacement based on \
+             what is there now, or use edit_file to change only the part you mean."
         )))
     }
 
-    /// Why a parked whole-file write must not run, if the file it targets
-    /// is no longer the file the card was made about.
-    ///
-    /// The log cannot answer this one. A card parks in the same turn the
-    /// assistant read the file, so "read since the user last spoke" stays
-    /// true however long the card waits — and cards outlive restarts. What
-    /// does answer it is the copy taken when the card was made: if the
-    /// file no longer matches that copy, someone changed it while the
-    /// request was waiting, and the content the model composed is a
-    /// version behind (eighteenth round).
-    ///
-    /// Only a copy taken FOR this card can be compared. When the card
-    /// carries an older copy (`backup_fresh` false, the baseline from an
-    /// earlier mutation in this task) the file is expected to differ, and
-    /// this says nothing — the log rule is the only cover there.
-    fn changed_under_the_card(&self, tool: &dyn Tool, card: &ApprovalCard) -> Option<String> {
-        let write = tool.whole_file_write(&card.call.arguments)?;
-        let id = card.backup_id.as_ref().filter(|_| card.backup_fresh)?;
-        let resolved = self.ctx.guard.resolve(&write.path).ok()?;
-        if self.ctx.backup.copy_matches(id, &resolved) {
-            return None;
-        }
-        Some(format!(
-            "{} changed while this request was waiting to be approved, so the replacement you \
-             composed is a version behind and would discard that change. Read it again, then \
-             either write a replacement based on what is there now, or use edit_file to change \
-             only the part you mean.",
-            crate::tools::display_name(&write.path)
-        ))
+    /// The digest of the exact bytes this call would write, when the call
+    /// says what they are. `None` for a tool that does not replace whole
+    /// files, and for a `write_file` whose `content` is missing or is not
+    /// a string — that call is malformed and will be rejected on
+    /// execution, but it is still a call at this path, so it stays inside
+    /// every check on its way there (nineteenth round).
+    fn digest_of_content(&self, tool: &dyn Tool, args: &Value) -> Option<String> {
+        tool.whole_file_content(args)
+            .map(|c| crate::digest::of_bytes(c.as_bytes()))
     }
 
-    /// Could the file at this call's target already be this call's own
-    /// output? Only meaningful in the crash window, where a decision is on
-    /// disk and the call's result is not, so the tool may or may not have
-    /// run.
+    /// What the assistant's last look at `path` was, according to the log.
     ///
-    /// True whenever it cannot be told apart — a shell command's output is
-    /// not a known byte string, and neither is a targeted edit's — which
-    /// is the answer that takes no copy. That is the conservative side for
-    /// the index (never call agent content an original) and the exposed
-    /// side for the file, which is why the caller records a forfeit
-    /// instead of executing silently.
+    /// A tool result naming a path is a look at it; carrying a digest is
+    /// what makes that look a WHOLE one. So a truncated read, a read from
+    /// an offset, and a targeted edit all report `Part` — each leaves the
+    /// assistant holding something less than the file, and a whole-file
+    /// write composed from less than the file deletes the difference.
+    ///
+    /// A log that cannot be read is an error, not a verdict. Answering
+    /// "changed" would refuse every wholesale write with an instruction
+    /// the model cannot satisfy — re-reading the target does not make the
+    /// LOG readable — and the run would spin until the turn cap
+    /// (eighteenth round).
+    fn last_look(&self, path: &Path) -> Result<LastLook, RuntimeError> {
+        let entries = self.store.entries(&self.meta.id)?;
+        let target = path.to_string_lossy();
+        Ok(entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                SessionEntry::Tool {
+                    status: ToolResultStatus::Ok,
+                    result,
+                    ..
+                } if result.get("path").and_then(Value::as_str) == Some(target.as_ref()) => Some(
+                    match result.get(crate::tools::fs::DIGEST).and_then(Value::as_str) {
+                        Some(d) => LastLook::Whole(d.to_string()),
+                        None => LastLook::Part,
+                    },
+                ),
+                _ => None,
+            })
+            .unwrap_or(LastLook::Never))
+    }
+
+    /// Does the file at this call's target already hold this call's own
+    /// output? Asked in the crash window, where a decision is on disk and
+    /// the call's result is not, so the tool may or may not have run: a
+    /// file holding exactly these bytes is the agent's draft, and copying
+    /// it would file that draft as the version from before this task.
+    ///
+    /// A path with NO file answers "no", decisively — a create that ran
+    /// leaves a file behind. Treating that as undecided recorded a forfeit
+    /// against a path holding nothing, which forced every later change to
+    /// it onto the override card (nineteenth round).
+    ///
+    /// Anything else undecidable answers "yes": a shell command's output
+    /// is not a known byte string, and neither is a targeted edit's. That
+    /// is the conservative side for the index and the exposed side for the
+    /// file, which is why the caller records a forfeit rather than
+    /// executing silently.
     fn may_hold_this_calls_output(&self, tool: &dyn Tool, args: &Value) -> bool {
-        let Some(write) = tool.whole_file_write(args) else {
+        let Some(raw) = tool.overwrites_whole_file(args) else {
             return true;
         };
-        let Ok(resolved) = self.ctx.guard.resolve(&write.path) else {
+        let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
             return true;
         };
-        match std::fs::read(&resolved) {
-            Ok(bytes) => bytes == write.content.as_bytes(),
-            // Unreadable is undecided, not "no".
+        match crate::digest::of_file(&resolved) {
+            Ok(now) => Some(&now) == self.digest_of_content(tool, args).as_ref(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => true,
         }
     }
 
-    /// What the log says about the assistant's picture of `path`: whether
-    /// it has one at all, whether it postdates the user's last turn, and
-    /// whether it covers the whole file.
-    ///
-    /// Both kinds of user turn reset the freshness: a message, and an
-    /// answer to a question. The answer is recorded as an `ask_user` tool
-    /// result rather than a user entry, and missing it left the longest
-    /// user-present pause in the product — the user standing at the file
-    /// while a question waits — reading as "no pause at all" (eighteenth
-    /// round).
-    ///
-    /// A log that cannot be read is an error, not a verdict. Answering
-    /// "stale" would refuse every wholesale write with an instruction the
-    /// model cannot satisfy — re-reading the target file does not make the
-    /// LOG readable — and the run would spin until the turn cap
-    /// (eighteenth round).
-    fn picture_of(&mut self, path: &Path) -> Result<Picture, RuntimeError> {
-        let entries = self.log_entries()?;
-        let target = path.to_string_lossy();
-        let mut picture = Picture::default();
-        for entry in entries.iter() {
-            match entry {
-                SessionEntry::User { .. } => picture.since_last_message = false,
-                SessionEntry::Tool {
-                    name,
-                    status: ToolResultStatus::Ok,
-                    ..
-                } if name == crate::tools::interaction::ASK_USER => {
-                    picture.since_last_message = false;
-                }
-                SessionEntry::Tool {
-                    name,
-                    status: ToolResultStatus::Ok,
-                    result,
-                    ..
-                } if (name == crate::tools::fs::READ_FILE
-                    || name == crate::tools::fs::WRITE_FILE)
-                    && result.get("path").and_then(Value::as_str) == Some(target.as_ref()) =>
-                {
-                    picture.ever = true;
-                    picture.since_last_message = true;
-                    // Only a read can be partial, and only the LAST look
-                    // decides: a truncated read followed by a read of the
-                    // rest, or by a write of the whole file, leaves the
-                    // assistant holding all of it.
-                    picture.partial = result.get("truncated") == Some(&Value::Bool(true));
-                }
-                _ => {}
-            }
+    /// The same question asked where only a YES may change the answer:
+    /// does the file hold exactly what this call would write? Anything
+    /// unknown is a no. Used to let a write that changes nothing through
+    /// the staleness check, where "undecided" must not become a licence.
+    fn holds_this_calls_output(&self, tool: &dyn Tool, args: &Value) -> bool {
+        let Some(raw) = tool.overwrites_whole_file(args) else {
+            return false;
+        };
+        let Ok(resolved) = self.ctx.guard.resolve(&raw) else {
+            return false;
+        };
+        match crate::digest::of_file(&resolved) {
+            Ok(now) => Some(&now) == self.digest_of_content(tool, args).as_ref(),
+            Err(_) => false,
         }
-        Ok(picture)
-    }
-
-    /// The session log, parsed at most once per byte-length. Every append
-    /// lengthens the file, so a matching length means a matching parse —
-    /// there is no window in which this returns a log missing an entry
-    /// that has landed. Without the reuse, each whole-file write re-parsed
-    /// the entire session on the executor thread, on top of the parse the
-    /// run loop had just done (eighteenth round).
-    fn log_entries(&mut self) -> Result<&Vec<SessionEntry>, RuntimeError> {
-        let len = self.store.log_len(&self.meta.id)?;
-        if self.log_cache.as_ref().is_none_or(|(at, _)| *at != len) {
-            let entries = self.store.entries(&self.meta.id)?;
-            self.log_cache = Some((len, entries));
-        }
-        Ok(&self.log_cache.as_ref().expect("just filled").1)
     }
 
     /// Compute (or, when `heal`, re-arm) the pre-mutation backups for a
@@ -1332,8 +1310,8 @@ impl SessionRuntime {
         // answer. Bailing out with `?` instead consumed the card and left
         // the user clicking at a ghost (the ninth round's rule).
         let refusal = match (&tool, approved) {
-            (Some(t), true) => match self.unread_overwrite(t.as_ref(), &card.call) {
-                Ok(refusal) => refusal.or_else(|| self.changed_under_the_card(t.as_ref(), &card)),
+            (Some(t), true) => match self.stale_whole_file_write(t.as_ref(), &card.call) {
+                Ok(refusal) => refusal,
                 Err(e) => {
                     self.pending = Some(Pending::Approval {
                         request_id,

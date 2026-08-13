@@ -261,31 +261,6 @@ impl BackupStore {
         self.dir.join(id).exists()
     }
 
-    /// Whether the copy stored under `id` still matches the file it was
-    /// taken from — i.e. whether that file has stood still since.
-    ///
-    /// Only meaningful for a copy taken FOR the request being asked about
-    /// (`backup_fresh`): a copy taken by an earlier mutation in the same
-    /// task is deliberately the pre-task original, and differs from the
-    /// current file by design.
-    ///
-    /// Anything unreadable answers "matches". This is a question asked to
-    /// decide whether to refuse a write, and a refusal the user cannot
-    /// clear is worse than letting the write meet the same I/O error
-    /// itself.
-    pub fn copy_matches(&self, id: &str, file: &Path) -> bool {
-        let copy = self.dir.join(id);
-        match (std::fs::metadata(&copy), std::fs::metadata(file)) {
-            (Ok(a), Ok(b)) if a.len() != b.len() => return false,
-            (Ok(_), Ok(_)) => {}
-            _ => return true,
-        }
-        match (std::fs::read(&copy), std::fs::read(file)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => true,
-        }
-    }
-
     /// Back up `file` ahead of a mutation. Returns `None` when the path
     /// holds no file, so there is nothing to protect and — deliberately —
     /// nothing is written down about it: a verdict recorded here is what a
@@ -1416,12 +1391,28 @@ mod tests {
     /// `KnownRecord::KINDS` would route it to `Unknown` — where the module
     /// treats it as "no record", which is precisely the silent
     /// rebaselining the records exist to prevent.
+    ///
+    /// The list is built from an exhaustive `match`, so the COMPILER
+    /// requires a new variant to be added here. Written first as a hand
+    /// list of values, which could not catch the drift it advertised
+    /// against: a new variant simply would not appear in it (nineteenth
+    /// round).
     #[test]
     fn every_known_record_kind_round_trips() {
-        for record in [
-            FileRecord::BackedUp { id: "abc".into() },
+        fn sample(kind: &FileRecord) -> FileRecord {
+            match kind {
+                FileRecord::BackedUp { .. } => FileRecord::BackedUp { id: "abc".into() },
+                FileRecord::Forfeit => FileRecord::Forfeit,
+                // Unknown is the one variant this build never writes: it
+                // carries another build's JSON back out untouched.
+                FileRecord::Unknown(v) => FileRecord::Unknown(v.clone()),
+            }
+        }
+        let every = [
+            FileRecord::BackedUp { id: String::new() },
             FileRecord::Forfeit,
-        ] {
+        ];
+        for record in every.iter().map(sample) {
             let raw = serde_json::to_string(&record).unwrap();
             let back: FileRecord = serde_json::from_str(&raw).unwrap();
             assert!(

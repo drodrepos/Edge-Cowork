@@ -58,13 +58,6 @@ pub struct ToolCtx {
     pub tmp_dir: std::path::PathBuf,
 }
 
-/// A call that replaces a whole file: the raw path argument and the exact
-/// bytes it would put there. See [`Tool::whole_file_write`].
-pub struct WholeFileWrite {
-    pub path: String,
-    pub content: String,
-}
-
 /// Per-execution options the *runtime* decides — never the model.
 #[derive(Debug, Clone, Default)]
 pub struct ExecOpts {
@@ -101,23 +94,31 @@ pub trait Tool: Send + Sync {
     fn mutation_targets(&self, _args: &Value) -> Vec<String> {
         Vec::new()
     }
-    /// The path and exact bytes of a call that replaces a whole file with
+    /// The raw path whose ENTIRE contents this call would replace with
     /// content the model composed, rather than with a change derived from
     /// the file as it is now. `None` for everything else, including
     /// targeted edits: those match against the live text and fail loudly
     /// when it has moved on, so they need no help.
     ///
-    /// The runtime refuses such a call when the file already exists and
-    /// the assistant has not read it since the user's last message — the
-    /// content would then be composed from a picture that predates the
-    /// user's own edits, and writing it would discard them.
+    /// The runtime refuses such a call when the file on disk is no longer
+    /// the one the assistant last saw whole — see [`crate::digest`].
     ///
-    /// The content is here because one other question needs it: after a
-    /// crash between an approval and its execution, comparing the file on
-    /// disk with these bytes is the only way to tell "the write ran" from
-    /// "the user put a file here while the app was down" (eighteenth
-    /// round).
-    fn whole_file_write(&self, _args: &Value) -> Option<WholeFileWrite> {
+    /// Keyed on the PATH argument alone, deliberately: a call whose other
+    /// arguments are malformed is still a call at this path, and narrowing
+    /// the rule to well-formed calls would let a malformed one past every
+    /// check on its way to being rejected (nineteenth round).
+    fn overwrites_whole_file(&self, _args: &Value) -> Option<String> {
+        None
+    }
+    /// The exact bytes [`Tool::overwrites_whole_file`] would put there,
+    /// when the call is well-formed enough to say. Borrowed from the
+    /// arguments: the three sites that ask only read it, and the body can
+    /// be megabytes.
+    ///
+    /// Used to recognise a write that has ALREADY happened — after a crash
+    /// between an approval and its result, a file holding exactly these
+    /// bytes is this call's own output, not something to protect from it.
+    fn whole_file_content<'a>(&self, _args: &'a Value) -> Option<&'a str> {
         None
     }
     /// True when the runtime must clone the granted folder subtrees before

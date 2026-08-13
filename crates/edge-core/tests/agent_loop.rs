@@ -3421,7 +3421,7 @@ async fn a_wholesale_write_is_refused_until_the_file_is_read_again() {
         })
         .expect("the write recorded a result");
     assert!(
-        refusal.contains("unread_overwrite") && refusal.contains("have not read it"),
+        refusal.contains("stale_overwrite") && refusal.contains("not what you last read"),
         "the refusal must name itself and say what to do: {refusal}"
     );
     // Eighteenth round: the refusal is a row in the live action feed like
@@ -3611,21 +3611,370 @@ async fn a_parked_write_is_refused_when_the_file_changed_under_the_card() {
         })
         .expect("the write recorded a result");
     assert!(
-        refusal.contains("changed while this request was waiting"),
+        refusal.contains("not what you last read"),
         "the model is told what actually happened: {refusal}"
     );
     h.assert_no_rejections().await;
 }
 
-/// A message typed WHILE the run is in flight resets the window too, and
-/// that is deliberate (2026-08-13, eighteenth round, reported as a false
-/// refusal and kept). The reviewer's case is real — the user typed, they
-/// did not necessarily edit — but the log cannot tell those apart, and the
-/// two mistakes do not cost the same: an unnecessary refusal costs one
-/// re-read, while a missed one costs work the backup does not hold either.
-/// Pinned so it reads as a decision rather than an oversight.
+/// Reviewer reproduction (2026-08-13, nineteenth round): the guard that
+/// compared the card's own copy only worked for a file's FIRST write in a
+/// task. Every later card carries the baseline an earlier mutation took,
+/// so the comparison was skipped and edits made while the SECOND card sat
+/// on screen were overwritten. Asking whether the file is what the
+/// assistant last read has no such first-time-only condition.
 #[tokio::test]
-async fn a_message_typed_mid_run_counts_as_the_user_being_at_the_keyboard() {
+async fn a_second_card_for_the_same_file_protects_edits_too() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "first"}),
+            ),
+            MockTurn::text("One."),
+            MockTurn::tool_call("r2", "read_file", &json!({"path": path})),
+            MockTurn::tool_call(
+                "w2",
+                "write_file",
+                &json!({"path": path, "content": "second"}),
+            ),
+            MockTurn::text("Two."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    // Turn one: read, write, approve. The path now has a baseline, so
+    // every later card for it carries backup_fresh = false.
+    h.rt.send_message("tidy this up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+
+    // Turn two: read, write, and the user edits while THAT card waits.
+    h.rt.send_message("again please").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r2 = h.parked_request_id();
+    assert!(
+        !h.entries().iter().rev().any(|e| matches!(
+            e,
+            SessionEntry::ApprovalRequest { call_id, backup_fresh, .. }
+                if call_id == "w2" && *backup_fresh
+        )),
+        "the second card carries the earlier baseline, which is the shape that used to skip \
+         the check"
+    );
+    std::fs::write(&file, "first, with the user's careful edits").unwrap();
+
+    assert_eq!(
+        h.user_resolves(Some(&r2), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "first, with the user's careful edits",
+        "the second card protects the user's edits like the first"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, nineteenth round): read_file's
+/// `truncated` flag only means "there are lines after this window", so a
+/// read that STARTS at an offset reported a complete look and licensed a
+/// write that deleted everything before the window. The digest rides only
+/// a read that began at line 1 with nothing left after it.
+#[tokio::test]
+async fn an_offset_read_does_not_license_a_whole_file_write() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("long.md").to_string_lossy().into_owned();
+        vec![
+            // The tail of the file, and nothing after it: truncated is
+            // false, and the old rule read that as "seen it all".
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path, "offset": 4})),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "four\nfive\n"}),
+            ),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("long.md");
+    let whole = "one\ntwo\nthree\nfour\nfive\n";
+    std::fs::write(&file, whole).unwrap();
+
+    h.rt.send_message("trim it").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        whole,
+        "the lines before the read window are still there"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, nineteenth round): an approval card
+/// is a pause the user spends at their files, and the rule it replaced
+/// could not see it — a second write queued behind the parked one was
+/// checked against a picture taken before the pause. Nothing about this
+/// rule depends on noticing pauses.
+#[tokio::test]
+async fn a_file_edited_while_a_card_waits_is_not_overwritten_by_the_queue() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let a = g.join("a.md").to_string_lossy().into_owned();
+        let b = g.join("b.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("ra", "read_file", &json!({"path": a})),
+            MockTurn::tool_call("rb", "read_file", &json!({"path": b})),
+            // Both writes announced together: the first parks, the second
+            // waits in the queue behind it.
+            MockTurn::two_tool_calls(
+                (
+                    "wa",
+                    "write_file",
+                    &json!({"path": a, "content": "rewritten a"}),
+                ),
+                (
+                    "wb",
+                    "write_file",
+                    &json!({"path": b, "content": "rewritten b"}),
+                ),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let root = h.grant.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.md"), "original a").unwrap();
+    std::fs::write(root.join("b.md"), "original b").unwrap();
+
+    h.rt.send_message("rewrite both").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // Ten minutes at the card, spent editing the OTHER file.
+    std::fs::write(
+        root.join("b.md"),
+        "original b, with the user's careful edits",
+    )
+    .unwrap();
+
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle,
+        "a.md runs; the queued write of b.md is refused before it can even be carded"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("a.md")).unwrap(),
+        "rewritten a"
+    );
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "wb" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the queued write recorded a result");
+    assert!(
+        refusal.contains("stale_overwrite"),
+        "the queued write is refused, not carded and not run: {refusal}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.md")).unwrap(),
+        "original b, with the user's careful edits",
+        "a write queued behind a parked card is checked against the file as it is now"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, nineteenth round): in the crash
+/// window the write may already have run, and refusing it then told the
+/// user "nothing was changed" about a file that had in fact been
+/// rewritten. A file holding exactly this call's own output is not
+/// something to protect from this call.
+#[tokio::test]
+async fn a_write_that_already_ran_is_not_refused_as_stale() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": path, "content": "the assistant's rewrite"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("tidy this up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved; the write runs; the app dies before the result lands.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    std::fs::write(&file, "the assistant's rewrite").unwrap();
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    let result = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        !result.contains("stale_overwrite"),
+        "a write whose output is already on disk must not be reported as changing nothing: \
+         {result}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, nineteenth round): in the crash
+/// window, a path that holds NO file is decisive evidence the create never
+/// ran — a create that ran leaves a file. Reading that as "undecided"
+/// recorded a forfeit against a path holding nothing, and every later
+/// change to it was then forced onto the "nothing restorable" card.
+#[tokio::test]
+async fn a_create_that_never_ran_earns_no_forfeit() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "n1",
+                "write_file",
+                &json!({"path": g.join("notes.md").to_string_lossy(), "content": "agent draft"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("notes.md");
+    assert!(!file.exists(), "the path starts empty");
+
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let r1 = h.parked_request_id();
+
+    // Approved, then the app dies BEFORE the tool runs. Nobody touches the
+    // path while it is down.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: r1.clone(),
+        ts: 5,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        index_kind(&h, &file),
+        None,
+        "a create that left no file behind did not run, so nothing is forfeit"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Reviewer reproduction (2026-08-13, nineteenth round): the check keys on
+/// the PATH argument alone. Keying it on a well-formed (path, content)
+/// pair narrowed the rule to well-formed calls, so a write whose content
+/// was not a string skipped every check on its way to being rejected —
+/// including the crash-window branch, which recorded a forfeit for it.
+#[tokio::test]
+async fn a_malformed_write_is_still_inside_the_rule() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let path = g.join("report.md").to_string_lossy().into_owned();
+        vec![
+            MockTurn::tool_call("r1", "read_file", &json!({"path": path})),
+            MockTurn::text("Read it."),
+            // `content` as a number, which providers do emit.
+            MockTurn::tool_call("w1", "write_file", &json!({"path": path, "content": 12345})),
+            MockTurn::text("Refused."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().canonicalize().unwrap().join("report.md");
+    std::fs::write(&file, "the original").unwrap();
+
+    h.rt.send_message("have a look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    std::fs::write(&file, "the original, with the user's careful edits").unwrap();
+    h.rt.send_message("now tidy it up").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    let refusal = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            SessionEntry::Tool {
+                call_id, result, ..
+            } if call_id == "w1" => Some(result.to_string()),
+            _ => None,
+        })
+        .expect("the write recorded a result");
+    assert!(
+        refusal.contains("stale_overwrite"),
+        "a malformed call is still a call at this path: {refusal}"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// Typing does not change a file, so it does not refuse a write
+/// (2026-08-13, nineteenth round). The previous rule reset a freshness
+/// window on every user message, which meant a message typed while the
+/// assistant was working refused its next write and cost a re-read — kept
+/// deliberately then, because the log could not tell "typed" from "typed
+/// and edited". Asking whether the FILE changed answers that question
+/// directly, and the awkward trade disappears with it.
+#[tokio::test]
+async fn typing_while_the_assistant_works_does_not_refuse_its_write() {
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         let path = g.join("report.md").to_string_lossy().into_owned();
         vec![
@@ -3636,7 +3985,7 @@ async fn a_message_typed_mid_run_counts_as_the_user_being_at_the_keyboard() {
                 "write_file",
                 &json!({"path": path, "content": "the assistant's rewrite"}),
             ),
-            MockTurn::text("Refused."),
+            MockTurn::text("Done."),
         ]
     })
     .await;
@@ -3647,7 +3996,7 @@ async fn a_message_typed_mid_run_counts_as_the_user_being_at_the_keyboard() {
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
 
     // "also make it shorter", typed while the assistant was still working:
-    // the entry lands immediately, marked queued.
+    // the entry lands immediately, marked queued. The file is untouched.
     h.append(&SessionEntry::User {
         id: "u2".into(),
         ts: 9,
@@ -3656,10 +4005,18 @@ async fn a_message_typed_mid_run_counts_as_the_user_being_at_the_keyboard() {
     });
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
-        SessionStatus::Idle,
-        "the write is refused: the user has been at the keyboard since the read"
+        SessionStatus::AwaitingApproval,
+        "the write reaches its card: nothing about the file has changed"
     );
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the original");
+    let r1 = h.parked_request_id();
+    assert_eq!(
+        h.user_resolves(Some(&r1), true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "the assistant's rewrite"
+    );
     h.assert_no_rejections().await;
 }
 
@@ -3669,7 +4026,7 @@ async fn a_message_typed_mid_run_counts_as_the_user_being_at_the_keyboard() {
 /// longest user-present pause in the product — the user standing at the
 /// file while a question waits on screen — reading as no pause at all.
 #[tokio::test]
-async fn answering_a_question_counts_as_the_user_speaking() {
+async fn edits_made_while_a_question_waits_are_not_overwritten() {
     let questions = json!({
         "questions": [{
             "question": "One page or two?",
@@ -3763,7 +4120,7 @@ async fn a_partial_read_does_not_license_a_whole_file_write() {
         })
         .expect("the write recorded a result");
     assert!(
-        refusal.contains("only read part of"),
+        refusal.contains("not read all of"),
         "the model is told which way the picture is short: {refusal}"
     );
     h.assert_no_rejections().await;
