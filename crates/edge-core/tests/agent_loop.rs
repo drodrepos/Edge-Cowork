@@ -18,6 +18,7 @@ use edge_core::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, ToolResultStatus,
 };
 use edge_core::tools::interaction::AskUserArgs;
+use edge_core::tools::trash::{TrashDetail, TrashItemKind};
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use edge_mockoai::{MockServer, MockTurn};
 use serde_json::json;
@@ -784,6 +785,7 @@ async fn crash_window_read_reruns_silently() {
                 backup_rearm: false,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
         )
         .unwrap();
@@ -886,6 +888,7 @@ async fn crash_window_write_reasks_the_user() {
                 backup_rearm: false,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
         )
         .unwrap();
@@ -985,6 +988,7 @@ async fn crash_window_denied_completes_the_record() {
                 backup_rearm: false,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
         )
         .unwrap();
@@ -1406,6 +1410,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         backup_rearm: false,
         escalation: None,
         target_digest: None,
+        trash_detail: None,
     });
     h.append(&SessionEntry::ApprovalDecision {
         request_id: "r0".into(),
@@ -1439,6 +1444,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         backup_rearm: false,
         escalation: None,
         target_digest: None,
+        trash_detail: None,
     });
 }
 
@@ -1560,6 +1566,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         backup_rearm: false,
         escalation: None,
         target_digest: None,
+        trash_detail: None,
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 1);
@@ -1624,6 +1631,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 backup_rearm: false,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
         )
         .unwrap();
@@ -5388,6 +5396,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 backup_rearm: false,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
         )
         .unwrap();
@@ -6023,5 +6032,188 @@ async fn crash_window_denial_keeps_the_baseline_of_an_executed_write() {
         std::fs::read_to_string(&kept[0]).unwrap(),
         "the user's original"
     );
+    h.assert_no_rejections().await;
+}
+
+/// The card a deletion parks on, as the UI receives it: destructive,
+/// never rememberable, and itemised.
+fn deletion_card(events: &[AgentEvent]) -> Option<(bool, bool, Option<TrashDetail>)> {
+    events.iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            destructive,
+            can_remember,
+            trash_detail,
+            ..
+        } => Some((*destructive, *can_remember, trash_detail.clone())),
+        _ => None,
+    })
+}
+
+/// The delete flow end to end. The card a deletion parks on itemises what
+/// goes to the Trash — each entry's kind and size, and the model's reason
+/// — both when first shown and when re-shown by a runtime rebuilt from the
+/// log after a restart; approving moves the entries to the Trash and the
+/// model is told what went.
+#[tokio::test]
+async fn a_deletion_card_itemises_the_trash_and_approval_moves_the_entries_there() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "d1",
+                "delete_path",
+                &json!({
+                    "paths": [
+                        g.join("old.md").to_string_lossy(),
+                        g.join("drafts").to_string_lossy(),
+                    ],
+                    "reason": "Superseded by the new draft"
+                }),
+            ),
+            MockTurn::text("Gone."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("old.md"), "0123456789").unwrap();
+    let drafts = h.grant.path().join("drafts");
+    std::fs::create_dir(&drafts).unwrap();
+    std::fs::write(drafts.join("a.md"), "abc").unwrap();
+    std::fs::write(drafts.join("b.md"), "de").unwrap();
+
+    h.rt.send_message("remove the old draft and the drafts folder")
+        .unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    let (destructive, can_remember, detail) =
+        deletion_card(&h.drain_events()).expect("a card was shown");
+    assert!(destructive, "a deletion card is destructive");
+    assert!(!can_remember, "a deletion is never rememberable");
+    let detail = detail.expect("a deletion card itemises the Trash");
+    assert_eq!(
+        detail.reason.as_deref(),
+        Some("Superseded by the new draft")
+    );
+    assert_eq!(detail.items.len(), 2, "{detail:?}");
+    assert_eq!(detail.items[0].kind, TrashItemKind::File);
+    assert_eq!(detail.items[0].bytes, Some(10));
+    assert_eq!(detail.items[0].items, None);
+    assert_eq!(detail.items[1].kind, TrashItemKind::Folder);
+    assert_eq!(detail.items[1].items, Some(2));
+    assert_eq!(detail.items[1].bytes, Some(5));
+    assert!(!detail.items[1].capped);
+
+    // The log holds the same itemisation: it is what the UI rebuilds a
+    // parked card from after a restart, and the record of what was
+    // proposed.
+    let logged = h.entries().iter().find_map(|e| match e {
+        SessionEntry::ApprovalRequest { trash_detail, .. } => trash_detail.clone(),
+        _ => None,
+    });
+    assert_eq!(logged.as_ref(), Some(&detail));
+
+    // Relaunch with the card parked: the rebuilt runtime re-shows it with
+    // the itemisation it was made with.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let (_, _, reshown) = deletion_card(&h.drain_events()).expect("the parked card is re-shown");
+    assert_eq!(reshown.as_ref(), Some(&detail));
+
+    // The user approves — from a runtime rebuilt from the log, as the
+    // production click is.
+    assert_eq!(
+        h.user_resolves(None, true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        !h.grant.path().join("old.md").exists(),
+        "the file left the folder"
+    );
+    assert!(!drafts.exists(), "the folder left the folder");
+    let graveyard = h._graveyard.path();
+    assert_eq!(
+        std::fs::read_to_string(graveyard.join("old.md")).unwrap(),
+        "0123456789",
+        "the file is in the Trash, intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(graveyard.join("drafts").join("a.md")).unwrap(),
+        "abc",
+        "the folder is in the Trash, contents intact"
+    );
+    let status = h.entries().iter().rev().find_map(|e| match e {
+        SessionEntry::Tool {
+            call_id, status, ..
+        } if call_id == "d1" => Some(*status),
+        _ => None,
+    });
+    assert_eq!(status, Some(ToolResultStatus::Ok));
+    let result = h.tool_result("d1");
+    assert!(
+        result.contains("\"trashed\"") && result.contains("old.md") && result.contains("drafts"),
+        "{result}"
+    );
+    assert!(result.contains("can be restored"), "{result}");
+    h.assert_no_rejections().await;
+}
+
+/// Denying a deletion leaves the entry where it is, and the model is told
+/// the user said no — with their message, so it can adjust rather than
+/// retry.
+#[tokio::test]
+async fn a_denied_deletion_leaves_the_file_and_carries_the_users_message() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "d1",
+                "delete_path",
+                &json!({"paths": [g.join("notes.md").to_string_lossy()], "reason": "clutter"}),
+            ),
+            MockTurn::text("Understood, keeping it."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("notes.md"), "keep me").unwrap();
+
+    h.rt.send_message("tidy up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let (destructive, _, detail) = deletion_card(&h.drain_events()).expect("a card was shown");
+    assert!(destructive);
+    assert_eq!(detail.and_then(|d| d.reason).as_deref(), Some("clutter"));
+
+    assert_eq!(
+        h.rt.resolve_approval(None, false, Some("Keep it, I still need it".into()), false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("notes.md")).unwrap(),
+        "keep me",
+        "nothing moved"
+    );
+    assert!(
+        std::fs::read_dir(h._graveyard.path())
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing reached the Trash"
+    );
+    let status = h.entries().iter().rev().find_map(|e| match e {
+        SessionEntry::Tool {
+            call_id, status, ..
+        } if call_id == "d1" => Some(*status),
+        _ => None,
+    });
+    assert_eq!(status, Some(ToolResultStatus::Denied));
+    let result = h.tool_result("d1");
+    assert!(result.contains("Keep it, I still need it"), "{result}");
     h.assert_no_rejections().await;
 }

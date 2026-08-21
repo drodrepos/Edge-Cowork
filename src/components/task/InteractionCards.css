@@ -75,6 +75,35 @@
   overflow-wrap: anywhere;
 }
 
+/* A deletion's item list: the path, and beside it what the entry is and
+   how big. The size column is the blast-radius signal, so it never wraps
+   away; a long path wraps instead. */
+.ec-card__paths--trash li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s3);
+}
+.ec-card__path {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ec-card__meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+/* The model's one line on why it is asking to delete — its words, quoted,
+   in the secondary voice: context for the decision, not the app talking. */
+.ec-card__reason {
+  margin: 0 0 var(--s2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
 .ec-card__code {
   margin: 0 0 var(--s3);
   padding: var(--s2) var(--s3);

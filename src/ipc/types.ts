@@ -36,6 +36,9 @@ export type { StepStatus } from "./generated/StepStatus";
 export type { StopReason } from "./generated/StopReason";
 export type { ToolCall } from "./generated/ToolCall";
 export type { ToolResultStatus } from "./generated/ToolResultStatus";
+export type { TrashDetail } from "./generated/TrashDetail";
+export type { TrashItem } from "./generated/TrashItem";
+export type { TrashItemKind } from "./generated/TrashItemKind";
 export type { Usage } from "./generated/Usage";
 
 import type { AppSettings } from "./generated/AppSettings";
@@ -43,6 +46,7 @@ import type { GrantRecord } from "./generated/GrantRecord";
 import type { Profile } from "./generated/Profile";
 import type { RiskTier } from "./generated/RiskTier";
 import type { SessionMeta } from "./generated/SessionMeta";
+import type { TrashDetail } from "./generated/TrashDetail";
 
 /** Everything the frontend needs on first paint; camelCase per src-tauri. */
 export interface Bootstrap {
@@ -95,4 +99,8 @@ export interface PendingApproval {
   /** The boundary approving would lift (fail-closed confinement): this is
       the escalation card, visually distinct and never rememberable. */
   escalation?: string;
+  /** Destructive cards only: each entry bound for the Trash with its kind
+      and size, and the model's stated reason — computed when the card was
+      made and carried by the log, so a restored card shows the same list. */
+  trashDetail?: TrashDetail;
 }

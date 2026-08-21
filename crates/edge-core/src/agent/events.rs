@@ -7,6 +7,7 @@ use serde_json::Value;
 use crate::permission::RiskTier;
 use crate::storage::sessions::{SessionStatus, ToolResultStatus};
 use crate::tools::interaction::{AskUserArgs, PlanStep};
+use crate::tools::trash::TrashDetail;
 
 /// Both rename attributes matter: `rename_all` renames the variants,
 /// `rename_all_fields` renames the payload fields. With only the first, the
@@ -66,6 +67,12 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         escalation: Option<String>,
+        /// Set on destructive cards: each entry bound for the Trash with
+        /// its kind and size, and the model's stated reason. The card
+        /// itemises from this rather than from bare `args` paths.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trash_detail: Option<TrashDetail>,
     },
     AskUser {
         call_id: String,
@@ -174,6 +181,7 @@ mod tests {
             backup_error: None,
             backup_rearm: false,
             escalation: None,
+            trash_detail: None,
         })
         .unwrap();
         for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {

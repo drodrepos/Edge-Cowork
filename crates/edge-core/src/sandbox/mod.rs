@@ -152,11 +152,26 @@ pub trait Trasher: Send + Sync {
 
 /// Moves items to the macOS Trash (recoverable by design — the engine has no
 /// permanent-delete capability).
+///
+/// Uses `NSFileManager`'s own trash call, NOT the `trash` crate's default.
+/// The default runs `osascript` telling *Finder* to do the move, which
+/// makes macOS ask the user to let the app control Finder — a permission
+/// prompt at the first deletion, out of nowhere, and exactly the Finder
+/// involvement this product rules out (found in the first manual run of
+/// the delete flow, 2026-08-20: the dev build prompted "Terminal wants
+/// access to control Finder"). The cost of the file-manager method is
+/// cosmetic: no Finder sound, and on some macOS versions Finder's "Put
+/// Back" item is missing for these entries — they are still in the Trash
+/// and can be dragged out.
 pub struct SystemTrasher;
 
 impl Trasher for SystemTrasher {
     fn trash(&self, path: &Path) -> Result<(), String> {
-        trash::delete(path).map_err(|e| e.to_string())
+        use trash::TrashContext;
+        use trash::macos::{DeleteMethod, TrashContextExtMacos};
+        let mut ctx = TrashContext::default();
+        ctx.set_delete_method(DeleteMethod::NsFileManager);
+        ctx.delete(path).map_err(|e| e.to_string())
     }
 }
 

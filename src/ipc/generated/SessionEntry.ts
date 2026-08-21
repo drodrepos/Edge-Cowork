@@ -4,6 +4,7 @@ import type { RiskTier } from "./RiskTier";
 import type { StopReason } from "./StopReason";
 import type { ToolCall } from "./ToolCall";
 import type { ToolResultStatus } from "./ToolResultStatus";
+import type { TrashDetail } from "./TrashDetail";
 import type { Usage } from "./Usage";
 
 /**
@@ -70,4 +71,13 @@ escalation?: string,
  * logs from before this existed — all of which read as "no
  * comparison to make". See [`crate::digest`].
  */
-target_digest?: string, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };
+target_digest?: string, 
+/**
+ * What a destructive card itemised when it was made: each entry
+ * bound for the Trash with its kind and size, and the model's
+ * stated reason. Persisted because parked cards are rebuilt from
+ * this log after a restart, and because the log is the record of
+ * what was proposed. Absent on non-destructive cards and in older
+ * logs — the card then lists bare paths.
+ */
+trash_detail?: TrashDetail, } | { "t": "approval_decision", request_id: string, ts: number, decision: ApprovalOutcome, message?: string | null, remember: boolean, } | { "t": "event", kind: string, ts: number, data: unknown, };

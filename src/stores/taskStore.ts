@@ -245,6 +245,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             backupError: event.backupError,
             backupRearm: event.backupRearm,
             escalation: event.escalation,
+            trashDetail: event.trashDetail,
           },
         });
         break;
@@ -662,7 +663,9 @@ function pendingFromLog(entries: SessionEntry[]): {
         tool: entry.tool,
         tier: entry.risk,
         summary: entry.summary,
-        args: null,
+        // The call's own arguments, as the turn announced them: a restored
+        // card lists the same paths a live one does.
+        args: calls[index].arguments ?? null,
         destructive: entry.risk === "delete",
         // Re-derives permission::can_remember (Rust) — the log carries no
         // can_remember field, so restored cards recompute it. Keep in step.
@@ -677,6 +680,7 @@ function pendingFromLog(entries: SessionEntry[]): {
         // inferred for pre-release logs (mirrors replay() in Rust).
         backupRearm: entry.backup_rearm ?? false,
         escalation: entry.escalation,
+        trashDetail: entry.trash_detail,
       },
       pendingQuestions: null,
       status: "awaiting_approval",

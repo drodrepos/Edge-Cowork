@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
+use crate::tools::trash::TrashProposal;
 use crate::tools::{
     ExecOpts, Tool, ToolCtx, ToolError, display_name, opt_bool, opt_str, opt_u64, req_str,
 };
@@ -819,6 +820,21 @@ impl Tool for MovePath {
             Vec::new()
         }
     }
+    /// The displaced destination is what an overwriting move sends to the
+    /// Trash; the card itemises it like any deletion. No reason: the tool
+    /// has no such argument.
+    fn trash_proposal(&self, args: &Value) -> Option<TrashProposal> {
+        if !opt_bool(args, "overwrite", false) {
+            return None;
+        }
+        Some(TrashProposal {
+            paths: opt_str(args, "destination")
+                .map(String::from)
+                .into_iter()
+                .collect(),
+            reason: None,
+        })
+    }
     fn run_leaves_a_file(&self) -> bool {
         true
     }
@@ -983,6 +999,15 @@ impl Tool for DeletePath {
             })
             .unwrap_or_default()
     }
+    fn trash_proposal(&self, args: &Value) -> Option<TrashProposal> {
+        Some(TrashProposal {
+            paths: self.arg_paths(args),
+            reason: opt_str(args, "reason")
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(String::from),
+        })
+    }
     fn summarize(&self, args: &Value) -> String {
         let paths = self.arg_paths(args);
         match paths.len() {
@@ -1005,15 +1030,36 @@ impl Tool for DeletePath {
         }
         // Resolve everything first — refuse the whole batch if any path is
         // outside the grants, rather than partially trashing.
-        let mut resolved = Vec::with_capacity(raws.len());
+        let mut resolved: Vec<std::path::PathBuf> = Vec::with_capacity(raws.len());
         for raw in &raws {
-            resolved.push(ctx.guard.resolve_entry(raw)?);
+            let p = ctx.guard.resolve_entry(raw)?;
+            // The same entry named twice is one deletion. Trashing it a
+            // second time would fail — it is already gone — and turn a
+            // harmless repeat into a half-done batch.
+            if !resolved.contains(&p) {
+                resolved.push(p);
+            }
         }
-        let mut trashed = Vec::new();
+        let mut trashed: Vec<String> = Vec::new();
         for p in &resolved {
-            ctx.trasher
-                .trash(p)
-                .map_err(|e| ToolError::Failed(format!("could not trash {}: {e}", p.display())))?;
+            if let Err(e) = ctx.trasher.trash(p) {
+                // Honest about a half-done batch. What is already in the
+                // Trash stays there (it is recoverable), and the model has
+                // to know which entries those are: a retry of the whole
+                // batch would find them missing and refuse everything.
+                let done = if trashed.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " Already moved to the Trash before the failure (do not retry these): {}.",
+                        trashed.join(", ")
+                    )
+                };
+                return Err(ToolError::Failed(format!(
+                    "could not trash {}: {e}.{done}",
+                    p.display()
+                )));
+            }
             trashed.push(p.to_string_lossy().into_owned());
         }
         Ok(
@@ -1026,7 +1072,7 @@ impl Tool for DeletePath {
 mod tests {
     use super::*;
     use crate::sandbox::testutil::MockTrasher;
-    use crate::sandbox::{PathGuard, SandboxError};
+    use crate::sandbox::{PathGuard, SandboxError, Trasher};
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -1699,6 +1745,107 @@ mod tests {
         assert_eq!(out["trashed"].as_array().unwrap().len(), 2);
         assert!(!f.grant.path().join("x.txt").exists());
         assert!(!f.grant.path().join("y.txt").exists());
+    }
+
+    /// The same entry named twice is one deletion: a repeat must not fail
+    /// the batch on its second pass over an entry the first pass moved.
+    #[tokio::test]
+    async fn delete_names_each_entry_once_even_when_the_model_repeats_it() {
+        let f = fx();
+        run(
+            &WriteFile,
+            &f,
+            json!({"path": p(&f, "x.txt"), "content": "x"}),
+        )
+        .await
+        .unwrap();
+        let out = run(
+            &DeletePath,
+            &f,
+            json!({"paths": [p(&f, "x.txt"), p(&f, "x.txt")]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["trashed"].as_array().unwrap().len(), 1, "{out}");
+        assert!(!f.grant.path().join("x.txt").exists());
+    }
+
+    /// A trasher that refuses one name: the Trash move failing part-way
+    /// through a batch (a volume with no Trash, a permission error).
+    struct RefusesOne {
+        inner: MockTrasher,
+        name: &'static str,
+    }
+
+    impl Trasher for RefusesOne {
+        fn trash(&self, path: &std::path::Path) -> Result<(), String> {
+            if path.file_name() == Some(std::ffi::OsStr::new(self.name)) {
+                Err("volume has no Trash".into())
+            } else {
+                self.inner.trash(path)
+            }
+        }
+    }
+
+    /// A batch that fails part-way says what already moved, so the model
+    /// does not retry the whole batch — which would find those entries
+    /// missing and be refused wholesale.
+    #[tokio::test]
+    async fn a_half_done_delete_batch_reports_what_already_moved() {
+        let mut f = fx();
+        f.ctx.trasher = Arc::new(RefusesOne {
+            inner: MockTrasher::new(f._graveyard.path().to_path_buf()),
+            name: "b.txt",
+        });
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(f.grant.path().join(name), name).unwrap();
+        }
+        let err = run(
+            &DeletePath,
+            &f,
+            json!({"paths": [p(&f, "a.txt"), p(&f, "b.txt"), p(&f, "c.txt")]}),
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        let (failure, done) = msg
+            .split_once("Already moved to the Trash")
+            .expect("the error names what already moved");
+        assert!(
+            failure.contains("could not trash") && failure.contains("b.txt"),
+            "{msg}"
+        );
+        assert!(done.contains("a.txt"), "{msg}");
+        assert!(
+            !done.contains("c.txt"),
+            "never attempted, so never moved: {msg}"
+        );
+        assert!(
+            !f.grant.path().join("a.txt").exists(),
+            "a.txt moved before the failure"
+        );
+        assert!(
+            f.grant.path().join("b.txt").exists(),
+            "the failed entry stays"
+        );
+        assert!(
+            f.grant.path().join("c.txt").exists(),
+            "the batch stopped at the failure"
+        );
+
+        // Failing on the FIRST entry has nothing to report as moved.
+        let mut f = fx();
+        f.ctx.trasher = Arc::new(RefusesOne {
+            inner: MockTrasher::new(f._graveyard.path().to_path_buf()),
+            name: "a.txt",
+        });
+        std::fs::write(f.grant.path().join("a.txt"), "a").unwrap();
+        let msg = run(&DeletePath, &f, json!({"paths": [p(&f, "a.txt")]}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(msg.contains("could not trash"), "{msg}");
+        assert!(!msg.contains("Already moved"), "{msg}");
     }
 
     #[tokio::test]

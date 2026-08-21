@@ -7,14 +7,15 @@
  * do not look alike.
  */
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   PauseCircle,
   ShieldQuestion,
   Trash2,
 } from "lucide-react";
-import type { AskUserArgs, PendingApproval } from "@/ipc/types";
+import type { AskUserArgs, PendingApproval, TrashItem } from "@/ipc/types";
+import { defaultFocus, describeTrashItem } from "./approvalCard";
 import "./InteractionCards.css";
 
 export function ApprovalCard({
@@ -33,6 +34,23 @@ export function ApprovalCard({
   const [denying, setDenying] = useState(false);
   const [note, setNote] = useState("");
   const escalated = request.escalation != null;
+  const focus = defaultFocus(request);
+  const denyRef = useRef<HTMLButtonElement>(null);
+  const allowRef = useRef<HTMLButtonElement>(null);
+  // Focus is taken explicitly, a frame after the card appears — not with
+  // autoFocus. In the real window the composer kept focus straight through
+  // the card mounting and Enter did nothing (first manual run of the
+  // delete flow, 2026-08-20); the sidebar's rename field needed the same
+  // treatment. Keyed on the request id so a new card in the same slot
+  // takes focus too, and on `denying` so backing out of the note returns
+  // to the default button.
+  useEffect(() => {
+    if (denying) return;
+    const id = requestAnimationFrame(() => {
+      (focus === "deny" ? denyRef : allowRef).current?.focus();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [request.requestId, focus, denying]);
   const folderNames = folders
     .map((path) => path.split("/").filter(Boolean).pop() ?? path)
     .join(", ");
@@ -58,6 +76,11 @@ export function ApprovalCard({
           <AlertTriangle size={13} strokeWidth={1.75} />
           Items go to the Trash and can be restored.
         </p>
+      ) : null}
+
+      {request.trashDetail?.reason ? (
+        // The model's own one line on why, verbatim and quoted as such.
+        <p className="ec-card__reason">“{request.trashDetail.reason}”</p>
       ) : null}
 
       {request.tier === "shell" && !escalated ? (
@@ -125,7 +148,15 @@ export function ApprovalCard({
         </p>
       ) : null}
 
-      <ArgsPreview args={request.args} />
+      {request.trashDetail ? (
+        // A destructive card itemises what goes to the Trash — kind and
+        // size beside each path — from the detail the engine computed
+        // when it made the card. Cards from before the detail existed
+        // fall through to the bare path list.
+        <TrashList items={request.trashDetail.items} />
+      ) : (
+        <ArgsPreview args={request.args} />
+      )}
 
       {denying ? (
         <div className="ec-card__deny">
@@ -163,7 +194,14 @@ export function ApprovalCard({
         </div>
       ) : (
         <div className="ec-card__actions">
+          {/* Where Enter lands is one rule (defaultFocus): destructive
+              actions, boundary lifts, and backup-error cards open on
+              "Don't allow" — Enter must not approve them blind (a
+              re-presented card can appear at the exact spot an ordinary
+              card just vacated) — and every other card opens on Allow.
+              The focus itself is taken by the effect above. */}
           <button
+            ref={denyRef}
             className="ec-btn ec-btn--ghost"
             onClick={() => setDenying(true)}
           >
@@ -179,14 +217,8 @@ export function ApprovalCard({
             </button>
           ) : null}
           <button
+            ref={allowRef}
             className="ec-btn ec-btn--filled"
-            // Destructive actions, boundary lifts, and backup-error cards
-            // never get a default-focused Allow — Enter must not approve
-            // them blind (a re-presented card can appear at the exact spot
-            // an ordinary card just vacated).
-            autoFocus={
-              !request.destructive && !escalated && request.backupError == null
-            }
             onClick={() => onRespond(true)}
           >
             {escalated
@@ -295,6 +327,22 @@ export function QuestionCard({
         </button>
       </div>
     </section>
+  );
+}
+
+/** What a deletion would send to the Trash: each path with what it is and
+    how big, as the engine found it when it made the card. */
+function TrashList({ items }: { items: TrashItem[] }) {
+  if (!items.length) return null;
+  return (
+    <ul className="ec-card__paths ec-card__paths--trash">
+      {items.map((item) => (
+        <li key={item.path}>
+          <span className="mono selectable ec-card__path">{item.path}</span>
+          <span className="ec-card__meta">{describeTrashItem(item)}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 

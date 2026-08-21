@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::permission::RiskTier;
 use crate::protocol::{ChatMessage, ToolCall};
 use crate::storage::sessions::{ApprovalOutcome, SessionEntry, ToolResultStatus};
+use crate::tools::trash::TrashDetail;
 
 /// The ask_user tool is intercepted by the loop, never dispatched.
 pub const ASK_USER_TOOL: &str = "ask_user";
@@ -50,6 +51,9 @@ pub struct PendingApproval {
     /// whether it took it exclusively — so a deny after restart can discard.
     pub backup_id: Option<String>,
     pub backup_fresh: bool,
+    /// Carried from the logged request: what the destructive card itemised
+    /// when it was made, re-shown as-is after a restart.
+    pub trash_detail: Option<TrashDetail>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -57,11 +61,11 @@ pub struct PendingApproval {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PendingInteraction {
-    Approval(PendingApproval),
+    /// Boxed: the approval carries the whole card (its itemised Trash
+    /// list included), several times the size of a question.
+    Approval(Box<PendingApproval>),
     /// An ask_user call awaiting the user's answers.
-    Question {
-        call: ToolCall,
-    },
+    Question { call: ToolCall },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -106,6 +110,7 @@ struct Request {
     target_digest: Option<String>,
     backup_id: Option<String>,
     backup_fresh: bool,
+    trash_detail: Option<TrashDetail>,
     call: Option<ToolCall>,
     /// A later request re-claimed this one's call (the runtime re-presented
     /// its card): the card was withdrawn, so nothing about it — including a
@@ -241,6 +246,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 backup_rearm,
                 escalation,
                 target_digest,
+                trash_detail,
             } => {
                 // Which announced call this card is about. Only some calls
                 // are gated, so "first one with this id" is wrong whenever an
@@ -298,6 +304,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     escalation: escalation.clone(),
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
+                    trash_detail: trash_detail.clone(),
                     call: index.map(|i| turn_calls[i].clone()),
                     superseded: false,
                 });
@@ -347,7 +354,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     let pending_index = awaiting.and_then(|r| r.call_index);
     let pending_approval = awaiting.and_then(|r| {
         r.call.clone().map(|call| {
-            PendingInteraction::Approval(PendingApproval {
+            PendingInteraction::Approval(Box::new(PendingApproval {
                 request_id: r.id.clone(),
                 call,
                 summary: r.summary.clone(),
@@ -359,8 +366,9 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 target_digest: r.target_digest.clone(),
                 backup_id: r.backup_id.clone(),
                 backup_fresh: r.backup_fresh,
+                trash_detail: r.trash_detail.clone(),
                 decided: decisions.get(&r.id).cloned(),
-            })
+            }))
         })
     });
 
@@ -498,6 +506,7 @@ mod tests {
             backup_rearm: false,
             escalation: None,
             target_digest: None,
+            trash_detail: None,
         }
     }
 
@@ -845,6 +854,7 @@ mod tests {
                 backup_rearm: true,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
         ];
         match replay(&entries).pending {
@@ -880,6 +890,7 @@ mod tests {
             backup_rearm: true,
             escalation: None,
             target_digest: None,
+            trash_detail: None,
         };
         let entries = vec![
             user("u1", "write it"),

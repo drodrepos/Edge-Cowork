@@ -770,7 +770,13 @@ describe("open", () => {
         id: "a1",
         ts: 2,
         content: null,
-        tool_calls: [{ id: "c1", name: "delete_path", arguments: {} }],
+        tool_calls: [
+          {
+            id: "c1",
+            name: "delete_path",
+            arguments: { paths: ["/g/old.md", "/g/drafts"], reason: "stale" },
+          },
+        ],
         model: "m",
         interrupted: false,
       },
@@ -782,6 +788,13 @@ describe("open", () => {
         tool: "delete_path",
         summary: "Move 2 items to Trash",
         risk: "delete",
+        trash_detail: {
+          reason: "stale",
+          items: [
+            { path: "/g/old.md", kind: "file", bytes: 10 },
+            { path: "/g/drafts", kind: "folder", bytes: 5, items: 2 },
+          ],
+        },
       },
     ]);
 
@@ -789,6 +802,18 @@ describe("open", () => {
     const pending = useTaskStore.getState().pendingApproval;
     expect(pending?.destructive).toBe(true);
     expect(pending?.canRemember).toBe(false);
+    // The restored card shows what the live one did: the itemised Trash
+    // list the engine logged when it made the card, and the call's own
+    // arguments as the turn announced them.
+    expect(pending?.trashDetail?.reason).toBe("stale");
+    expect(pending?.trashDetail?.items.map((i) => i.kind)).toEqual([
+      "file",
+      "folder",
+    ]);
+    expect(pending?.args).toEqual({
+      paths: ["/g/old.md", "/g/drafts"],
+      reason: "stale",
+    });
   });
 });
 

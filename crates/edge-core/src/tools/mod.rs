@@ -7,6 +7,7 @@
 pub mod fs;
 pub mod interaction;
 pub mod shell;
+pub mod trash;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -93,6 +94,15 @@ pub trait Tool: Send + Sync {
     /// which is already the recovery copy.)
     fn mutation_targets(&self, _args: &Value) -> Vec<String> {
         Vec::new()
+    }
+    /// What this call would send to the Trash — raw paths plus the model's
+    /// stated reason — for the destructive card to itemise. `None` for
+    /// tools that trash nothing. The runtime resolves and stats the paths
+    /// off the async worker when it makes the card ([`trash::describe`]),
+    /// so the card can say "file · 12 KB" or "folder · 38 items" instead
+    /// of a bare path.
+    fn trash_proposal(&self, _args: &Value) -> Option<trash::TrashProposal> {
+        None
     }
     /// The raw path whose ENTIRE contents this call would replace with
     /// content the model composed, rather than with a change derived from

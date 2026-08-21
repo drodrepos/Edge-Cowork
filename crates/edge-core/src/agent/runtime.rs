@@ -29,6 +29,7 @@ use crate::storage::sessions::{
 };
 use crate::storage::{new_id, now_ms};
 use crate::tools::interaction::{ASK_USER, AskUserArgs, PlanArgs, UPDATE_PLAN};
+use crate::tools::trash::{self, TrashDetail};
 use crate::tools::{ExecOpts, Tool, ToolCtx, ToolRegistry};
 
 #[derive(Debug, Error)]
@@ -101,6 +102,10 @@ struct ApprovalCard {
     /// on, and a card can sit parked across restarts for days while the
     /// user edits it (twentieth round).
     target_digest: Option<String>,
+    /// What a destructive card itemises: each entry bound for the Trash
+    /// with its kind and size as they were when the card was made, and
+    /// the model's stated reason. `None` on every other card.
+    trash_detail: Option<TrashDetail>,
 }
 
 /// The question card as the user saw it: the ask_user call id AND the
@@ -319,6 +324,7 @@ impl SessionRuntime {
                         backup_rearm: a.backup_rearm,
                         escalation: a.escalation,
                         target_digest: a.target_digest,
+                        trash_detail: a.trash_detail,
                     },
                 }),
                 SessionStatus::AwaitingApproval,
@@ -823,6 +829,12 @@ impl SessionRuntime {
                     // and a gap in which the card could record something
                     // the check never saw (twenty-first round).
                     let target_digest = target.digest;
+                    // A destructive card itemises what goes to the Trash —
+                    // kind and size of each entry, as it is now — and
+                    // carries the model's reason. Stat'd off the async
+                    // worker like the tree clone above: a folder walk is
+                    // real filesystem work.
+                    let trash_detail = self.describe_trash(tool.as_ref(), &call.arguments).await;
                     // A fresh park has no prior card to restore; the
                     // returned card (if any) is dropped with the error.
                     let status = self
@@ -836,6 +848,7 @@ impl SessionRuntime {
                             backup_rearm,
                             escalation,
                             target_digest,
+                            trash_detail,
                         })
                         .map_err(|(e, _)| e)?;
                     return Ok(DispatchOutcome::Parked(status));
@@ -1272,7 +1285,22 @@ impl SessionRuntime {
             backup_error: card.backup_error.clone(),
             backup_rearm: card.backup_rearm,
             escalation: card.escalation.clone(),
+            trash_detail: card.trash_detail.clone(),
         });
+    }
+
+    /// The itemised half of a destructive card, for a call that sends
+    /// something to the Trash; `None` for every other call. Runs the stats
+    /// off the async worker — a folder walk is real filesystem work, and
+    /// blocking the executor would freeze every session, not just this
+    /// card. A stat task that dies costs the card its item list, never the
+    /// run: the summary and the bare path list still show.
+    async fn describe_trash(&self, tool: &dyn Tool, args: &Value) -> Option<TrashDetail> {
+        let proposal = tool.trash_proposal(args)?;
+        let guard = self.ctx.guard.clone();
+        tokio::task::spawn_blocking(move || trash::describe(&guard, proposal))
+            .await
+            .ok()
     }
 
     /// Park the run on a fresh approval card: append the request entry,
@@ -1310,6 +1338,7 @@ impl SessionRuntime {
                 backup_rearm: card.backup_rearm,
                 escalation: card.escalation.clone(),
                 target_digest: card.target_digest.clone(),
+                trash_detail: card.trash_detail.clone(),
             },
         ) {
             // The backup state this request created must not outlive the
@@ -1741,6 +1770,7 @@ impl SessionRuntime {
             backup_rearm,
             escalation,
             target_digest: _,
+            trash_detail: _,
         } = card;
 
         // Approving the pause card means "keep approving automatically for

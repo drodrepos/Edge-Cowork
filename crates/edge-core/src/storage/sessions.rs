@@ -12,6 +12,7 @@ use crate::permission::{PermissionMode, RiskTier};
 use crate::protocol::{StopReason, ToolCall, Usage};
 use crate::storage::paths::DataRoot;
 use crate::storage::{new_id, now_ms};
+use crate::tools::trash::TrashDetail;
 
 /// The placeholder title new sessions start with. Whether a session may be
 /// retitled automatically is tracked by `SessionMeta::auto_titled`, never by
@@ -277,6 +278,15 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         target_digest: Option<String>,
+        /// What a destructive card itemised when it was made: each entry
+        /// bound for the Trash with its kind and size, and the model's
+        /// stated reason. Persisted because parked cards are rebuilt from
+        /// this log after a restart, and because the log is the record of
+        /// what was proposed. Absent on non-destructive cards and in older
+        /// logs — the card then lists bare paths.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trash_detail: Option<TrashDetail>,
     },
     /// Written BEFORE the approved tool executes (decision-before-execution:
     /// a decision with no following Tool entry means "unknown outcome" and
@@ -1168,6 +1178,7 @@ mod tests {
                 backup_rearm: false,
                 escalation: None,
                 target_digest: None,
+                trash_detail: None,
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),
@@ -1199,6 +1210,55 @@ mod tests {
                 data: json!({"title": "Organize folder"}),
             },
         ]
+    }
+
+    /// A destructive card's itemisation rides the approval entry through
+    /// the log and back; an entry without it (every other card, and logs
+    /// from before it existed) reads as none and writes no key.
+    #[test]
+    fn approval_request_round_trips_its_trash_detail() {
+        use crate::tools::trash::{TrashItem, TrashItemKind};
+        let entry = SessionEntry::ApprovalRequest {
+            id: "apr9".into(),
+            ts: 7,
+            call_id: "d1".into(),
+            tool: "delete_path".into(),
+            summary: "Move old.md to Trash".into(),
+            risk: RiskTier::Delete,
+            paused_after: None,
+            backup_id: None,
+            backup_fresh: false,
+            backup_error: None,
+            backup_rearm: false,
+            escalation: None,
+            target_digest: None,
+            trash_detail: Some(TrashDetail {
+                reason: Some("superseded".into()),
+                items: vec![TrashItem {
+                    path: "/g/old.md".into(),
+                    kind: TrashItemKind::File,
+                    bytes: Some(10),
+                    items: None,
+                    capped: false,
+                }],
+            }),
+        };
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(
+            line.contains(r#""trash_detail":{"reason":"superseded","items":[{"path":"/g/old.md","kind":"file","bytes":10}]}"#),
+            "{line}"
+        );
+        let back: SessionEntry = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, entry);
+
+        let bare = sample_entries()
+            .into_iter()
+            .find(|e| matches!(e, SessionEntry::ApprovalRequest { .. }))
+            .unwrap();
+        let line = serde_json::to_string(&bare).unwrap();
+        assert!(!line.contains("trash_detail"), "{line}");
+        let back: SessionEntry = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, bare);
     }
 
     /// The narrow reader must agree with the full one, including about a

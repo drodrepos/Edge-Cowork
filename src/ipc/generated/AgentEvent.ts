@@ -4,6 +4,7 @@ import type { PlanStep } from "./PlanStep";
 import type { RiskTier } from "./RiskTier";
 import type { SessionStatus } from "./SessionStatus";
 import type { ToolResultStatus } from "./ToolResultStatus";
+import type { TrashDetail } from "./TrashDetail";
 
 /**
  * Both rename attributes matter: `rename_all` renames the variants,
@@ -33,4 +34,10 @@ backupRearm: boolean,
  * The boundary this call would lift (fail-closed confinement):
  * approving runs without it, explicitly.
  */
-escalation?: string, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };
+escalation?: string, 
+/**
+ * Set on destructive cards: each entry bound for the Trash with
+ * its kind and size, and the model's stated reason. The card
+ * itemises from this rather than from bare `args` paths.
+ */
+trashDetail?: TrashDetail, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };
