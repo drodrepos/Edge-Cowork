@@ -80,5 +80,9 @@ export function describeTrashItem(item: TrashItem): string {
       return "not found";
     case "outside":
       return "outside the working folders";
+    case "repeat":
+      return "same entry as one above";
+    case "nested":
+      return "inside a folder above · moves with it";
   }
 }

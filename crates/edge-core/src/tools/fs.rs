@@ -828,10 +828,19 @@ impl Tool for MovePath {
     /// the Trash" read as a broken call (review of 2026-08-21). No reason:
     /// the tool has no such argument.
     fn trash_proposal(&self, args: &Value, guard: &PathGuard) -> Option<TrashProposal> {
+        // Only "nothing there" drops the destination; a destination the
+        // sandbox refuses stays, so the card can label it ("outside the
+        // working folders") instead of showing a bare row for a call that
+        // will fail.
         let paths: Vec<String> = self
             .mutation_targets(args)
             .into_iter()
-            .filter(|dest| guard.resolve_entry(dest).is_ok())
+            .filter(|dest| {
+                !matches!(
+                    guard.resolve_entry(dest),
+                    Err(SandboxError::Unresolvable(_))
+                )
+            })
             .collect();
         (!paths.is_empty()).then_some(TrashProposal {
             paths,
@@ -892,6 +901,15 @@ impl Tool for MovePath {
             Err(SandboxError::Unresolvable(_)) => ctx.guard.resolve(dest_raw)?,
             Err(e) => return Err(e.into()),
         };
+        // The same entry under both names (also `/g/a` and `/g/./a`) is
+        // nothing to do — and with overwrite it would trash the file and
+        // then fail to find it (review of 2026-08-21).
+        if source == dest {
+            return Err(ToolError::Failed(format!(
+                "{} is already at that path — source and destination are the same entry",
+                display_name(source_raw)
+            )));
+        }
         // symlink_metadata, not exists(): a dangling link at the
         // destination is still an entry the move would replace.
         let dest_exists = std::fs::symlink_metadata(&dest).is_ok();
@@ -1064,6 +1082,7 @@ impl Tool for DeletePath {
             match p {
                 trash::Planned::Entry { path, .. } => entries.push(path),
                 trash::Planned::Unresolved { error, .. } => return Err(error.into()),
+                trash::Planned::Folded { .. } => {}
             }
         }
         let mut trashed: Vec<String> = Vec::new();
@@ -1876,6 +1895,56 @@ mod tests {
                 .paths,
             vec![p(&f, "new.md")]
         );
+    }
+
+    /// Reviewer reproduction (2026-08-21): an overwriting move of a file
+    /// onto itself trashed it and then failed to find it.
+    #[tokio::test]
+    async fn moving_an_entry_onto_itself_is_refused_before_anything_moves() {
+        let f = fx();
+        std::fs::write(f.grant.path().join("a.md"), "keep").unwrap();
+        let variant = f
+            .grant
+            .path()
+            .join(".")
+            .join("a.md")
+            .to_string_lossy()
+            .into_owned();
+        let err = run(
+            &MovePath,
+            &f,
+            json!({"source": p(&f, "a.md"), "destination": variant, "overwrite": true}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("same entry"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(f.grant.path().join("a.md")).unwrap(),
+            "keep"
+        );
+        assert!(
+            std::fs::read_dir(f._graveyard.path())
+                .unwrap()
+                .next()
+                .is_none(),
+            "nothing reached the Trash"
+        );
+    }
+
+    /// A destination the sandbox refuses is still itemised, so the card
+    /// labels it instead of showing a bare row for a call that will fail.
+    #[tokio::test]
+    async fn an_overwriting_move_onto_an_outside_file_keeps_its_label() {
+        let f = fx();
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("b.md"), "b").unwrap();
+        let dest = outside.path().join("b.md").to_string_lossy().into_owned();
+        let args = json!({"source": p(&f, "a.md"), "destination": dest, "overwrite": true});
+        let proposal = MovePath
+            .trash_proposal(&args, &f.ctx.guard)
+            .expect("a refused destination is still proposed, for its label");
+        let d = crate::tools::trash::describe(&f.ctx.guard, proposal);
+        assert_eq!(d.items[0].kind, crate::tools::trash::TrashItemKind::Outside);
     }
 
     /// Reviewer reproduction (2026-08-21): the card said "the link moves,

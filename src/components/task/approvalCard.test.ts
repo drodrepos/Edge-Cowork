@@ -107,6 +107,15 @@ describe("describeTrashItem", () => {
     ).toBe("folder · 1,000+ items");
   });
 
+  it("labels a path that goes with another row, so rows match the title", () => {
+    expect(describeTrashItem(item({ kind: "repeat" }))).toBe(
+      "same entry as one above",
+    );
+    expect(describeTrashItem(item({ kind: "nested" }))).toBe(
+      "inside a folder above · moves with it",
+    );
+  });
+
   it("names links, missing and outside entries plainly", () => {
     expect(describeTrashItem(item({ kind: "link" }))).toBe(
       "link · target stays",

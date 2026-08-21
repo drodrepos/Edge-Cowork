@@ -3,4 +3,4 @@
 /**
  * What kind of entry a path names, as the card says it.
  */
-export type TrashItemKind = "file" | "folder" | "link" | "missing" | "outside";
+export type TrashItemKind = "file" | "folder" | "link" | "missing" | "outside" | "repeat" | "nested";

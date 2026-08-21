@@ -10,7 +10,8 @@ export type TrashDetail = {
  */
 reason?: string, 
 /**
- * In the order the model named them, one row per entry that would
- * move — see [`plan`] for what is folded away.
+ * One row per path, in the order the model named them — including
+ * the ones that go with another ([`plan`]), labelled as such, so the
+ * rows and the title's count agree.
  */
 items: Array<TrashItem>, };

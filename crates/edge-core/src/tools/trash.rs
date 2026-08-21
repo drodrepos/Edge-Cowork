@@ -52,6 +52,12 @@ pub enum TrashItemKind {
     Missing,
     /// The sandbox will not touch it (the call will fail on it).
     Outside,
+    /// The same entry as one named earlier in the batch — also in another
+    /// spelling or case. Nothing of its own moves.
+    Repeat,
+    /// Inside a folder named earlier in the batch: it moves with the
+    /// folder. Nothing of its own to do.
+    Nested,
 }
 
 /// One entry bound for the Trash, as it was when the card was made.
@@ -89,12 +95,28 @@ pub struct TrashDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reason: Option<String>,
-    /// In the order the model named them, one row per entry that would
-    /// move — see [`plan`] for what is folded away.
+    /// One row per path, in the order the model named them — including
+    /// the ones that go with another ([`plan`]), labelled as such, so the
+    /// rows and the title's count agree.
     pub items: Vec<TrashItem>,
 }
 
-/// One proposed path, as the batch will treat it.
+/// Why a proposed path has nothing of its own to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fold {
+    /// The same entry as one named earlier — verbatim, in another spelling
+    /// (`/g/./a` for `/g/a`), or in another case on a case-insensitive
+    /// volume.
+    Repeat,
+    /// Inside a folder named earlier: trashing the folder moves it, and
+    /// trying it afterwards would fail on the vanished parent and turn a
+    /// whole success into a half-done error.
+    Nested,
+}
+
+/// One proposed path, as the batch will treat it. In the model's order,
+/// one per path, so the card can show one row per path and the title's
+/// count matches what is listed.
 #[derive(Debug)]
 pub enum Planned {
     /// An entry the batch sends to the Trash.
@@ -103,12 +125,16 @@ pub enum Planned {
     /// batch on it; the card names it ("not found", "outside the working
     /// folders") so the user can see why.
     Unresolved { raw: String, error: SandboxError },
+    /// Goes with another entry of the batch; nothing of its own to do.
+    Folded { raw: String, why: Fold },
 }
 
 impl Planned {
     pub fn raw(&self) -> &str {
         match self {
-            Planned::Entry { raw, .. } | Planned::Unresolved { raw, .. } => raw,
+            Planned::Entry { raw, .. }
+            | Planned::Unresolved { raw, .. }
+            | Planned::Folded { raw, .. } => raw,
         }
     }
 }
@@ -117,33 +143,61 @@ impl Planned {
 #[derive(Debug)]
 pub struct Plan {
     pub planned: Vec<Planned>,
-    /// Raw paths folded into another entry of the batch: the same entry
-    /// named again (also in a textual variant — `/g/./a` for `/g/a`), or
-    /// an entry inside a proposed folder. Trashing the folder moves what
-    /// is inside it, and trying the child afterwards would fail on the
-    /// vanished parent and turn a whole success into a half-done error.
+    /// The raw paths of every [`Planned::Folded`] entry, for the result.
     pub folded: Vec<String>,
+}
+
+/// What makes two resolved entries the same: the inode, when the entry
+/// can be stat'd — so `/g/a`, `/g/./a` and, on a case-insensitive volume,
+/// `/g/A` are one entry — else the resolved path.
+#[derive(PartialEq, Eq)]
+enum Identity {
+    Inode(u64, u64),
+    Path(PathBuf),
+}
+
+fn identity(path: &Path) -> Identity {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            use std::os::unix::fs::MetadataExt;
+            Identity::Inode(meta.dev(), meta.ino())
+        }
+        Err(_) => Identity::Path(path.to_path_buf()),
+    }
 }
 
 /// Resolve a proposed batch as entries (a link is the link, never its
 /// target — `resolve_entry`), fold repeats and nested entries, keep the
-/// order the model used. Stats nothing beyond resolution.
+/// order the model used. Stats only what folding needs.
+///
+/// Repeats are decided by entry identity, not by spelling: the sandbox
+/// keeps the typed leaf name, so `drafts` and `Drafts` resolve to
+/// different strings for one folder on the default (case-insensitive)
+/// macOS volume, and the first version missed exactly that (review of
+/// 2026-08-21). Nesting is decided against the folder's canonical path,
+/// for real folders only — a link to a folder moves as a link and takes
+/// nothing with it.
 pub fn plan(guard: &PathGuard, raws: &[String]) -> Plan {
     let mut planned: Vec<Planned> = Vec::with_capacity(raws.len());
-    let mut folded: Vec<String> = Vec::new();
+    let mut seen: Vec<Identity> = Vec::new();
     for raw in raws {
-        if planned.iter().any(|p| p.raw() == raw) || folded.iter().any(|f| f == raw) {
-            folded.push(raw.clone());
+        if planned.iter().any(|p| p.raw() == raw) {
+            planned.push(Planned::Folded {
+                raw: raw.clone(),
+                why: Fold::Repeat,
+            });
             continue;
         }
         match guard.resolve_entry(raw) {
             Ok(path) => {
-                let repeat = planned
-                    .iter()
-                    .any(|p| matches!(p, Planned::Entry { path: q, .. } if *q == path));
-                if repeat {
-                    folded.push(raw.clone());
+                let id = identity(&path);
+                if seen.contains(&id) {
+                    planned.push(Planned::Folded {
+                        raw: raw.clone(),
+                        why: Fold::Repeat,
+                    });
                 } else {
+                    seen.push(id);
                     planned.push(Planned::Entry {
                         raw: raw.clone(),
                         path,
@@ -156,32 +210,46 @@ pub fn plan(guard: &PathGuard, raws: &[String]) -> Plan {
             }),
         }
     }
-    // Nested entries: anything inside another entry of the batch goes with
-    // it. Decided after resolution so textual variants of the folder's
-    // path still count as the folder.
-    let paths: Vec<PathBuf> = planned
+    let folders: Vec<PathBuf> = planned
         .iter()
         .filter_map(|p| match p {
-            Planned::Entry { path, .. } => Some(path.clone()),
-            Planned::Unresolved { .. } => None,
+            Planned::Entry { path, .. } => {
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                // symlink_metadata: a link to a folder is not a folder here.
+                if meta.is_dir() {
+                    std::fs::canonicalize(path).ok()
+                } else {
+                    None
+                }
+            }
+            _ => None,
         })
         .collect();
-    let mut kept: Vec<Planned> = Vec::with_capacity(planned.len());
-    for p in planned {
-        let inside_another = match &p {
-            Planned::Entry { path, .. } => paths.iter().any(|q| q != path && path.starts_with(q)),
-            Planned::Unresolved { .. } => false,
-        };
-        if inside_another {
-            folded.push(p.raw().to_string());
-        } else {
-            kept.push(p);
-        }
-    }
-    Plan {
-        planned: kept,
-        folded,
-    }
+    let planned: Vec<Planned> = planned
+        .into_iter()
+        .map(|p| match p {
+            // The entry's parent is already canonical (resolve_entry), so a
+            // component-wise prefix test against the canonical folder is
+            // exact whatever case the model typed.
+            Planned::Entry { raw, path }
+                if folders.iter().any(|f| path != *f && path.starts_with(f)) =>
+            {
+                Planned::Folded {
+                    raw,
+                    why: Fold::Nested,
+                }
+            }
+            other => other,
+        })
+        .collect();
+    let folded = planned
+        .iter()
+        .filter_map(|p| match p {
+            Planned::Folded { raw, .. } => Some(raw.clone()),
+            _ => None,
+        })
+        .collect();
+    Plan { planned, folded }
 }
 
 /// Resolve and stat every proposed path. Does real filesystem work —
@@ -204,6 +272,13 @@ fn describe_with_cap(guard: &PathGuard, proposal: TrashProposal, cap: u64) -> Tr
                 match error {
                     SandboxError::Unresolvable(_) => TrashItemKind::Missing,
                     _ => TrashItemKind::Outside,
+                },
+            ),
+            Planned::Folded { raw, why } => bare(
+                raw,
+                match why {
+                    Fold::Repeat => TrashItemKind::Repeat,
+                    Fold::Nested => TrashItemKind::Nested,
                 },
             ),
         })
@@ -511,13 +586,27 @@ mod tests {
         ];
 
         let p = plan(&f.guard, &raws);
-        let kept: Vec<&str> = p.planned.iter().map(|x| x.raw()).collect();
+        // One planned entry per path, in order; the folded ones say why.
+        let shape: Vec<String> = p
+            .planned
+            .iter()
+            .map(|x| match x {
+                Planned::Entry { .. } => format!("entry {}", x.raw().rsplit('/').next().unwrap()),
+                Planned::Folded { why, .. } => {
+                    format!("{why:?} {}", x.raw().rsplit('/').next().unwrap())
+                }
+                Planned::Unresolved { .. } => "unresolved".into(),
+            })
+            .collect();
         assert_eq!(
-            kept,
+            shape,
             vec![
-                raw(&f.grant, "b.txt"),
-                raw(&f.grant, "a.txt"),
-                raw(&f.grant, "drafts")
+                "entry b.txt",
+                "entry a.txt",
+                "Repeat b.txt",
+                "Repeat a.txt",
+                "entry drafts",
+                "Nested old.md"
             ]
         );
         assert_eq!(
@@ -529,11 +618,94 @@ mod tests {
             ]
         );
 
-        // The card reads the same plan.
+        // The card reads the same plan: one row per path, folded ones
+        // labelled, so the rows match the title's count.
         let d = describe(&f.guard, proposal(raws, None));
-        assert_eq!(names(&d), vec!["b.txt", "a.txt", "drafts"]);
-        assert_eq!(d.items[2].kind, TrashItemKind::Folder);
-        assert_eq!(d.items[2].items, Some(1));
+        assert_eq!(
+            names(&d),
+            vec!["b.txt", "a.txt", "b.txt", "a.txt", "drafts", "old.md"]
+        );
+        let kinds: Vec<TrashItemKind> = d.items.iter().map(|i| i.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                TrashItemKind::File,
+                TrashItemKind::File,
+                TrashItemKind::Repeat,
+                TrashItemKind::Repeat,
+                TrashItemKind::Folder,
+                TrashItemKind::Nested
+            ]
+        );
+        assert_eq!(d.items[4].items, Some(1));
+        assert!(d.items[5].bytes.is_none() && d.items[5].items.is_none());
+    }
+
+    /// Reviewer reproduction (2026-08-21): on the default macOS volume
+    /// names compare case-insensitively, and the sandbox keeps the leaf
+    /// name as typed — so `drafts` typed for an on-disk `Drafts` neither
+    /// repeat- nor nested-folded by string comparison. Identity and the
+    /// canonical folder path fold them. Skipped on a case-sensitive volume,
+    /// where the spelling really names something else.
+    #[test]
+    fn folding_sees_through_case_on_a_case_insensitive_volume() {
+        let f = fx();
+        let on_disk = f.grant.path().join("Drafts");
+        std::fs::create_dir(&on_disk).unwrap();
+        std::fs::write(on_disk.join("old.md"), "old").unwrap();
+        if std::fs::metadata(f.grant.path().join("DRAFTS")).is_err() {
+            eprintln!("case-sensitive volume: nothing to fold by case here");
+            return;
+        }
+        let raws = vec![
+            raw(&f.grant, "drafts"),
+            raw(&f.grant, "drafts/old.md"),
+            raw(&f.grant, "DRAFTS"),
+        ];
+        let p = plan(&f.guard, &raws);
+        assert!(
+            matches!(&p.planned[0], Planned::Entry { .. }),
+            "{:?}",
+            p.planned
+        );
+        assert!(
+            matches!(
+                &p.planned[1],
+                Planned::Folded {
+                    why: Fold::Nested,
+                    ..
+                }
+            ),
+            "{:?}",
+            p.planned
+        );
+        assert!(
+            matches!(
+                &p.planned[2],
+                Planned::Folded {
+                    why: Fold::Repeat,
+                    ..
+                }
+            ),
+            "{:?}",
+            p.planned
+        );
+
+        // A link to a folder is not a folder: nothing inside it folds.
+        symlink(&on_disk, f.grant.path().join("drafts-link")).unwrap();
+        let p = plan(
+            &f.guard,
+            &[
+                raw(&f.grant, "drafts-link"),
+                raw(&f.grant, "drafts-link/old.md"),
+            ],
+        );
+        assert!(matches!(&p.planned[0], Planned::Entry { .. }));
+        assert!(
+            matches!(&p.planned[1], Planned::Entry { .. }),
+            "through a link the child stays its own entry: {:?}",
+            p.planned
+        );
     }
 
     #[test]
