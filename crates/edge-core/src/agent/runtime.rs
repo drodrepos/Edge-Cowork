@@ -1296,7 +1296,7 @@ impl SessionRuntime {
     /// card. A stat task that dies costs the card its item list, never the
     /// run: the summary and the bare path list still show.
     async fn describe_trash(&self, tool: &dyn Tool, args: &Value) -> Option<TrashDetail> {
-        let proposal = tool.trash_proposal(args)?;
+        let proposal = tool.trash_proposal(args, &self.ctx.guard)?;
         let guard = self.ctx.guard.clone();
         tokio::task::spawn_blocking(move || trash::describe(&guard, proposal))
             .await

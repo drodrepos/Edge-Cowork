@@ -184,6 +184,23 @@ impl Harness {
         self.store.entries(&self.session_id).unwrap()
     }
 
+    /// The newest recorded status for a call. Sibling of [`Harness::tool_result`]
+    /// — the delete-flow tests were copying this walk too.
+    fn tool_status(&self, call_id: &str) -> ToolResultStatus {
+        self.entries()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                SessionEntry::Tool {
+                    call_id: id,
+                    status,
+                    ..
+                } if id == call_id => Some(*status),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no tool result was recorded for {call_id}"))
+    }
+
     /// The newest recorded result for a call, as JSON text. Thirteen hand
     /// copies of this walk had accumulated before it was named, and each
     /// new refusal test added another (twenty-second round).
@@ -6145,13 +6162,7 @@ async fn a_deletion_card_itemises_the_trash_and_approval_moves_the_entries_there
         "abc",
         "the folder is in the Trash, contents intact"
     );
-    let status = h.entries().iter().rev().find_map(|e| match e {
-        SessionEntry::Tool {
-            call_id, status, ..
-        } if call_id == "d1" => Some(*status),
-        _ => None,
-    });
-    assert_eq!(status, Some(ToolResultStatus::Ok));
+    assert_eq!(h.tool_status("d1"), ToolResultStatus::Ok);
     let result = h.tool_result("d1");
     assert!(
         result.contains("\"trashed\"") && result.contains("old.md") && result.contains("drafts"),
@@ -6206,13 +6217,7 @@ async fn a_denied_deletion_leaves_the_file_and_carries_the_users_message() {
             .is_none(),
         "nothing reached the Trash"
     );
-    let status = h.entries().iter().rev().find_map(|e| match e {
-        SessionEntry::Tool {
-            call_id, status, ..
-        } if call_id == "d1" => Some(*status),
-        _ => None,
-    });
-    assert_eq!(status, Some(ToolResultStatus::Denied));
+    assert_eq!(h.tool_status("d1"), ToolResultStatus::Denied);
     let result = h.tool_result("d1");
     assert!(result.contains("Keep it, I still need it"), "{result}");
     h.assert_no_rejections().await;

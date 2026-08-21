@@ -97,11 +97,14 @@ pub trait Tool: Send + Sync {
     }
     /// What this call would send to the Trash — raw paths plus the model's
     /// stated reason — for the destructive card to itemise. `None` for
-    /// tools that trash nothing. The runtime resolves and stats the paths
-    /// off the async worker when it makes the card ([`trash::describe`]),
-    /// so the card can say "file · 12 KB" or "folder · 38 items" instead
-    /// of a bare path.
-    fn trash_proposal(&self, _args: &Value) -> Option<trash::TrashProposal> {
+    /// tools that trash nothing, and for a call that proposes nothing (an
+    /// overwriting move onto a destination that is not there). The runtime
+    /// resolves and stats the paths off the async worker when it makes
+    /// the card ([`trash::describe`]), so the card can say "file · 12 KB"
+    /// or "folder · 38 items" instead of a bare path. `guard` is for the
+    /// one existence look a tool may need; this runs on the caller's
+    /// thread, so keep it to a stat.
+    fn trash_proposal(&self, _args: &Value, _guard: &PathGuard) -> Option<trash::TrashProposal> {
         None
     }
     /// The raw path whose ENTIRE contents this call would replace with

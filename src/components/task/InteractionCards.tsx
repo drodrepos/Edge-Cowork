@@ -15,7 +15,11 @@ import {
   Trash2,
 } from "lucide-react";
 import type { AskUserArgs, PendingApproval, TrashItem } from "@/ipc/types";
-import { defaultFocus, describeTrashItem } from "./approvalCard";
+import {
+  defaultFocus,
+  describeTrashItem,
+  shouldTakeFocus,
+} from "./approvalCard";
 import "./InteractionCards.css";
 
 export function ApprovalCard({
@@ -43,10 +47,13 @@ export function ApprovalCard({
   // delete flow, 2026-08-20); the sidebar's rename field needed the same
   // treatment. Keyed on the request id so a new card in the same slot
   // takes focus too, and on `denying` so backing out of the note returns
-  // to the default button.
+  // to the default button. Never taken from a text field someone is
+  // writing in (shouldTakeFocus): the composer stays live while a run
+  // works, and a stray Space must not land on Allow.
   useEffect(() => {
     if (denying) return;
     const id = requestAnimationFrame(() => {
+      if (!shouldTakeFocus(document.activeElement)) return;
       (focus === "deny" ? denyRef : allowRef).current?.focus();
     });
     return () => cancelAnimationFrame(id);
@@ -148,15 +155,7 @@ export function ApprovalCard({
         </p>
       ) : null}
 
-      {request.trashDetail ? (
-        // A destructive card itemises what goes to the Trash — kind and
-        // size beside each path — from the detail the engine computed
-        // when it made the card. Cards from before the detail existed
-        // fall through to the bare path list.
-        <TrashList items={request.trashDetail.items} />
-      ) : (
-        <ArgsPreview args={request.args} />
-      )}
+      <ArgsPreview args={request.args} items={request.trashDetail?.items} />
 
       {denying ? (
         <div className="ec-card__deny">
@@ -330,26 +329,18 @@ export function QuestionCard({
   );
 }
 
-/** What a deletion would send to the Trash: each path with what it is and
-    how big, as the engine found it when it made the card. */
-function TrashList({ items }: { items: TrashItem[] }) {
-  if (!items.length) return null;
-  return (
-    <ul className="ec-card__paths ec-card__paths--trash">
-      {items.map((item) => (
-        <li key={item.path}>
-          <span className="mono selectable ec-card__path">{item.path}</span>
-          <span className="ec-card__meta">{describeTrashItem(item)}</span>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** Show what the action will actually touch, when we can say usefully. */
-function ArgsPreview({ args }: { args: unknown }) {
-  if (!args || typeof args !== "object") return null;
-  const record = args as Record<string, unknown>;
+/**
+ * Show what the action will actually touch, when we can say usefully: the
+ * call's own paths, and beside each one the engine itemised for the Trash
+ * — kind and size as it found them when it made the card — that line.
+ * One list, decorated, never replaced: an overwriting move still shows
+ * the source it moves as well as the destination it displaces, and a
+ * card whose Trash list is empty (or from before the detail existed)
+ * still lists its paths (review of 2026-08-21).
+ */
+function ArgsPreview({ args, items }: { args: unknown; items?: TrashItem[] }) {
+  const record =
+    args && typeof args === "object" ? (args as Record<string, unknown>) : {};
 
   const command = typeof record.command === "string" ? record.command : null;
   if (command) {
@@ -363,15 +354,28 @@ function ArgsPreview({ args }: { args: unknown }) {
         ? (record.paths.filter((p) => typeof p === "string") as string[])
         : [],
     );
-  if (!paths.length) return null;
+  const meta = new Map((items ?? []).map((item) => [item.path, item]));
+  // The engine's list is derived from the call's paths, so this only adds
+  // rows when the two have drifted (or the arguments were unreadable).
+  for (const item of items ?? []) {
+    if (!paths.includes(item.path)) paths.push(item.path);
+  }
+  const rows = paths.filter((path, i) => paths.indexOf(path) === i);
+  if (!rows.length) return null;
 
   return (
     <ul className="ec-card__paths">
-      {paths.map((path) => (
-        <li key={path} className="mono selectable">
-          {path}
-        </li>
-      ))}
+      {rows.map((path) => {
+        const item = meta.get(path);
+        return (
+          <li key={path}>
+            <span className="mono selectable ec-card__path">{path}</span>
+            {item ? (
+              <span className="ec-card__meta">{describeTrashItem(item)}</span>
+            ) : null}
+          </li>
+        );
+      })}
     </ul>
   );
 }

@@ -13,6 +13,11 @@
 //! holds what was proposed. Sizes are therefore "as of when the card was
 //! made"; a folder that grew while the card sat parked is still the same
 //! folder, and the Trash is recoverable either way.
+//!
+//! The card and the tool read ONE view of the batch — [`plan`] — so what
+//! is listed is what moves. The first version let them disagree: the list
+//! deduped on the raw string, the tool on the resolved path, and the title
+//! on nothing, so one file could be "2 items" over a one-row list.
 
 use std::path::{Path, PathBuf};
 
@@ -57,13 +62,15 @@ pub struct TrashItem {
     pub path: String,
     pub kind: TrashItemKind,
     /// A file's size; a folder's total file bytes (a lower bound when
-    /// `capped`). Absent for links, missing and outside entries.
+    /// `capped`). Absent for links, missing and outside entries, and for a
+    /// folder that could not be listed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number")]
     pub bytes: Option<u64>,
     /// Folders only: entries inside, counted recursively — files, folders
-    /// and links alike (a lower bound when `capped`).
+    /// and links alike (a lower bound when `capped`). Absent on a folder
+    /// that could not be listed: unknown is not zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number")]
@@ -82,8 +89,99 @@ pub struct TrashDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub reason: Option<String>,
-    /// In the order the model named them; a path named twice appears once.
+    /// In the order the model named them, one row per entry that would
+    /// move — see [`plan`] for what is folded away.
     pub items: Vec<TrashItem>,
+}
+
+/// One proposed path, as the batch will treat it.
+#[derive(Debug)]
+pub enum Planned {
+    /// An entry the batch sends to the Trash.
+    Entry { raw: String, path: PathBuf },
+    /// A path the sandbox could not resolve. The tool refuses the whole
+    /// batch on it; the card names it ("not found", "outside the working
+    /// folders") so the user can see why.
+    Unresolved { raw: String, error: SandboxError },
+}
+
+impl Planned {
+    pub fn raw(&self) -> &str {
+        match self {
+            Planned::Entry { raw, .. } | Planned::Unresolved { raw, .. } => raw,
+        }
+    }
+}
+
+/// The one view of a batch that both the card and the tool read.
+#[derive(Debug)]
+pub struct Plan {
+    pub planned: Vec<Planned>,
+    /// Raw paths folded into another entry of the batch: the same entry
+    /// named again (also in a textual variant — `/g/./a` for `/g/a`), or
+    /// an entry inside a proposed folder. Trashing the folder moves what
+    /// is inside it, and trying the child afterwards would fail on the
+    /// vanished parent and turn a whole success into a half-done error.
+    pub folded: Vec<String>,
+}
+
+/// Resolve a proposed batch as entries (a link is the link, never its
+/// target — `resolve_entry`), fold repeats and nested entries, keep the
+/// order the model used. Stats nothing beyond resolution.
+pub fn plan(guard: &PathGuard, raws: &[String]) -> Plan {
+    let mut planned: Vec<Planned> = Vec::with_capacity(raws.len());
+    let mut folded: Vec<String> = Vec::new();
+    for raw in raws {
+        if planned.iter().any(|p| p.raw() == raw) || folded.iter().any(|f| f == raw) {
+            folded.push(raw.clone());
+            continue;
+        }
+        match guard.resolve_entry(raw) {
+            Ok(path) => {
+                let repeat = planned
+                    .iter()
+                    .any(|p| matches!(p, Planned::Entry { path: q, .. } if *q == path));
+                if repeat {
+                    folded.push(raw.clone());
+                } else {
+                    planned.push(Planned::Entry {
+                        raw: raw.clone(),
+                        path,
+                    });
+                }
+            }
+            Err(error) => planned.push(Planned::Unresolved {
+                raw: raw.clone(),
+                error,
+            }),
+        }
+    }
+    // Nested entries: anything inside another entry of the batch goes with
+    // it. Decided after resolution so textual variants of the folder's
+    // path still count as the folder.
+    let paths: Vec<PathBuf> = planned
+        .iter()
+        .filter_map(|p| match p {
+            Planned::Entry { path, .. } => Some(path.clone()),
+            Planned::Unresolved { .. } => None,
+        })
+        .collect();
+    let mut kept: Vec<Planned> = Vec::with_capacity(planned.len());
+    for p in planned {
+        let inside_another = match &p {
+            Planned::Entry { path, .. } => paths.iter().any(|q| q != path && path.starts_with(q)),
+            Planned::Unresolved { .. } => false,
+        };
+        if inside_another {
+            folded.push(p.raw().to_string());
+        } else {
+            kept.push(p);
+        }
+    }
+    Plan {
+        planned: kept,
+        folded,
+    }
 }
 
 /// Resolve and stat every proposed path. Does real filesystem work —
@@ -94,50 +192,57 @@ pub fn describe(guard: &PathGuard, proposal: TrashProposal) -> TrashDetail {
 
 /// [`describe`] with the folder-walk cap as a parameter, so a test can hit
 /// the cap without creating a thousand files.
-pub fn describe_with_cap(guard: &PathGuard, proposal: TrashProposal, cap: u64) -> TrashDetail {
-    let mut items: Vec<TrashItem> = Vec::with_capacity(proposal.paths.len());
-    for raw in proposal.paths {
-        if items.iter().any(|i| i.path == raw) {
-            continue;
-        }
-        items.push(describe_one(guard, raw, cap));
-    }
+fn describe_with_cap(guard: &PathGuard, proposal: TrashProposal, cap: u64) -> TrashDetail {
+    let plan = plan(guard, &proposal.paths);
+    let items = plan
+        .planned
+        .into_iter()
+        .map(|p| match p {
+            Planned::Entry { raw, path } => describe_entry(raw, &path, cap),
+            Planned::Unresolved { raw, error } => bare(
+                raw,
+                match error {
+                    SandboxError::Unresolvable(_) => TrashItemKind::Missing,
+                    _ => TrashItemKind::Outside,
+                },
+            ),
+        })
+        .collect();
     TrashDetail {
         reason: proposal.reason,
         items,
     }
 }
 
-fn describe_one(guard: &PathGuard, raw: String, cap: u64) -> TrashItem {
-    let bare = |kind| TrashItem {
-        path: raw.clone(),
+fn bare(raw: String, kind: TrashItemKind) -> TrashItem {
+    TrashItem {
+        path: raw,
         kind,
         bytes: None,
         items: None,
         capped: false,
-    };
-    // resolve_entry, not resolve: delete_path trashes the ENTRY (a link is
-    // moved, never its target), so the card describes the same thing.
-    let resolved = match guard.resolve_entry(&raw) {
-        Ok(p) => p,
-        Err(SandboxError::Unresolvable(_)) => return bare(TrashItemKind::Missing),
-        Err(_) => return bare(TrashItemKind::Outside),
-    };
-    let Ok(meta) = std::fs::symlink_metadata(&resolved) else {
-        // It was there when resolve_entry looked and is gone now.
-        return bare(TrashItemKind::Missing);
+    }
+}
+
+fn describe_entry(raw: String, path: &Path, cap: u64) -> TrashItem {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        // It was there when the plan resolved it and is gone now.
+        return bare(raw, TrashItemKind::Missing);
     };
     if meta.file_type().is_symlink() {
-        return bare(TrashItemKind::Link);
+        return bare(raw, TrashItemKind::Link);
     }
     if meta.is_dir() {
-        let walk = walk(&resolved, cap);
-        return TrashItem {
-            path: raw,
-            kind: TrashItemKind::Folder,
-            bytes: Some(walk.bytes),
-            items: Some(walk.items),
-            capped: walk.capped,
+        return match walk(path, cap) {
+            Some(walk) => TrashItem {
+                path: raw,
+                kind: TrashItemKind::Folder,
+                bytes: Some(walk.bytes),
+                items: Some(walk.items),
+                capped: walk.capped,
+            },
+            // Unlistable: the card must not call it empty.
+            None => bare(raw, TrashItemKind::Folder),
         };
     }
     TrashItem {
@@ -158,41 +263,35 @@ struct Walk {
 /// Count a folder's entries and sum its file bytes without following
 /// links and without descending into a linked folder — the Trash move
 /// takes the link, not what it points at — stopping at `cap` entries.
-fn walk(dir: &Path, cap: u64) -> Walk {
+/// `None` when the folder itself cannot be listed: its contents are
+/// unknown, which is not the same as empty. A subfolder that cannot be
+/// listed still counts as one entry (its parent listed it); what it holds
+/// stays uncounted.
+fn walk(dir: &Path, cap: u64) -> Option<Walk> {
+    std::fs::read_dir(dir).ok()?;
     let mut out = Walk {
         items: 0,
         bytes: 0,
         capped: false,
     };
-    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        // A folder that cannot be listed still counts as itself (it was
-        // counted when its parent listed it); its contents stay unknown.
-        let Ok(entries) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if out.items >= cap {
-                out.capped = true;
-                return out;
-            }
-            out.items += 1;
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            // DirEntry::metadata does not follow symlinks, so a linked
-            // folder reads as a symlink here and is not descended into.
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                stack.push(entry.path());
-            } else {
-                out.bytes += meta.len();
-            }
+    for entry in walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .min_depth(1)
+        .into_iter()
+        .flatten()
+    {
+        if out.items >= cap {
+            out.capped = true;
+            return Some(out);
+        }
+        out.items += 1;
+        if entry.file_type().is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            out.bytes += meta.len();
         }
     }
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -227,6 +326,13 @@ mod tests {
             paths,
             reason: reason.map(String::from),
         }
+    }
+
+    fn names(d: &TrashDetail) -> Vec<&str> {
+        d.items
+            .iter()
+            .map(|i| i.path.rsplit('/').next().unwrap())
+            .collect()
     }
 
     #[test]
@@ -272,6 +378,28 @@ mod tests {
         assert_eq!(d.items[0].kind, TrashItemKind::Folder);
         assert_eq!(d.items[0].items, Some(0));
         assert_eq!(d.items[0].bytes, Some(0));
+    }
+
+    /// Reviewer reproduction (2026-08-21): a folder the app cannot list
+    /// read as "folder · empty" — the inverse of the truth. Unknown is
+    /// reported as unknown.
+    #[test]
+    fn an_unlistable_folder_reports_unknown_contents_not_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = fx();
+        let dir = f.grant.path().join("locked");
+        std::fs::create_dir(&dir).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(dir.join(n), "0123456789").unwrap();
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "locked")], None));
+        // Restore before asserting so a failure still cleans up.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(d.items[0].kind, TrashItemKind::Folder);
+        assert_eq!(d.items[0].items, None, "unknown, not zero");
+        assert_eq!(d.items[0].bytes, None);
+        assert!(!d.items[0].capped);
     }
 
     #[test]
@@ -354,28 +482,58 @@ mod tests {
         );
     }
 
+    /// Reviewer reproduction (2026-08-21): the list, the title and the
+    /// tool each deduped on a different key. Now there is one plan: a
+    /// repeat — verbatim or as a textual variant — is one row, and an
+    /// entry inside a proposed folder is folded into the folder.
     #[test]
-    fn order_is_kept_and_a_repeated_path_appears_once() {
+    fn repeats_variants_and_nested_entries_fold_into_one_plan() {
         let f = fx();
         std::fs::write(f.grant.path().join("a.txt"), "a").unwrap();
         std::fs::write(f.grant.path().join("b.txt"), "bb").unwrap();
-        let d = describe(
-            &f.guard,
-            proposal(
-                vec![
-                    raw(&f.grant, "b.txt"),
-                    raw(&f.grant, "a.txt"),
-                    raw(&f.grant, "b.txt"),
-                ],
-                None,
-            ),
+        let drafts = f.grant.path().join("drafts");
+        std::fs::create_dir(&drafts).unwrap();
+        std::fs::write(drafts.join("old.md"), "old").unwrap();
+        let variant = f
+            .grant
+            .path()
+            .join(".")
+            .join("a.txt")
+            .to_string_lossy()
+            .into_owned();
+        let raws = vec![
+            raw(&f.grant, "b.txt"),
+            raw(&f.grant, "a.txt"),
+            raw(&f.grant, "b.txt"),
+            variant.clone(),
+            raw(&f.grant, "drafts"),
+            raw(&f.grant, "drafts/old.md"),
+        ];
+
+        let p = plan(&f.guard, &raws);
+        let kept: Vec<&str> = p.planned.iter().map(|x| x.raw()).collect();
+        assert_eq!(
+            kept,
+            vec![
+                raw(&f.grant, "b.txt"),
+                raw(&f.grant, "a.txt"),
+                raw(&f.grant, "drafts")
+            ]
         );
-        let names: Vec<&str> = d
-            .items
-            .iter()
-            .map(|i| i.path.rsplit('/').next().unwrap())
-            .collect();
-        assert_eq!(names, vec!["b.txt", "a.txt"]);
+        assert_eq!(
+            p.folded,
+            vec![
+                raw(&f.grant, "b.txt"),
+                variant,
+                raw(&f.grant, "drafts/old.md")
+            ]
+        );
+
+        // The card reads the same plan.
+        let d = describe(&f.guard, proposal(raws, None));
+        assert_eq!(names(&d), vec!["b.txt", "a.txt", "drafts"]);
+        assert_eq!(d.items[2].kind, TrashItemKind::Folder);
+        assert_eq!(d.items[2].items, Some(1));
     }
 
     #[test]

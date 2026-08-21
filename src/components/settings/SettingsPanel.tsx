@@ -28,6 +28,7 @@ import {
   SegmentedControl,
 } from "@/components/ui/primitives";
 import "./SettingsPanel.css";
+import { formatBytes } from "@/lib/formatBytes";
 
 export type Pane = "models" | "folders" | "profiles" | "appearance";
 
@@ -576,12 +577,6 @@ function FoldersPane() {
 }
 
 /** "12 KB", "3.4 MB" — coarse on purpose; this is a reassurance figure. */
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 /** "3:42 PM" today, "Aug 9" this year, "Aug 9, 2025" beyond. */
 function formatWhen(ms: number): string {
   const then = new Date(ms);

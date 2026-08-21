@@ -166,12 +166,20 @@ pub trait Trasher: Send + Sync {
 pub struct SystemTrasher;
 
 impl Trasher for SystemTrasher {
+    #[cfg(target_os = "macos")]
     fn trash(&self, path: &Path) -> Result<(), String> {
         use trash::TrashContext;
         use trash::macos::{DeleteMethod, TrashContextExtMacos};
         let mut ctx = TrashContext::default();
         ctx.set_delete_method(DeleteMethod::NsFileManager);
         ctx.delete(path).map_err(|e| e.to_string())
+    }
+
+    /// Other platforms keep the crate's default; the product ships on
+    /// macOS, this only keeps the crate compiling elsewhere.
+    #[cfg(not(target_os = "macos"))]
+    fn trash(&self, path: &Path) -> Result<(), String> {
+        trash::delete(path).map_err(|e| e.to_string())
     }
 }
 

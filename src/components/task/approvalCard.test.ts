@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { defaultFocus, describeTrashItem, formatBytes } from "./approvalCard";
+import {
+  defaultFocus,
+  describeTrashItem,
+  shouldTakeFocus,
+} from "./approvalCard";
 import type { TrashItem } from "@/ipc/types";
 
 describe("defaultFocus", () => {
@@ -30,16 +34,34 @@ describe("defaultFocus", () => {
   });
 });
 
-describe("formatBytes", () => {
-  it("reads as a person would", () => {
-    expect(formatBytes(0)).toBe("0 B");
-    expect(formatBytes(1023)).toBe("1023 B");
-    expect(formatBytes(1024)).toBe("1.0 KB");
-    expect(formatBytes(1536)).toBe("1.5 KB");
-    expect(formatBytes(12 * 1024)).toBe("12 KB");
-    expect(formatBytes(1.2 * 1024 * 1024)).toBe("1.2 MB");
-    expect(formatBytes(3 * 1024 ** 3)).toBe("3.0 GB");
-    expect(formatBytes(2 * 1024 ** 4)).toBe("2.0 TB");
+describe("shouldTakeFocus", () => {
+  // Duck-typed: the rule reads tagName/value/isContentEditable, so it can
+  // be tested without a DOM and applied to whatever the browser hands back.
+  const el = (over: {
+    tagName: string;
+    value?: string;
+    isContentEditable?: boolean;
+  }) => over as unknown as Element;
+
+  it("takes focus when nothing, or a non-text control, holds it", () => {
+    expect(shouldTakeFocus(null)).toBe(true);
+    expect(shouldTakeFocus(el({ tagName: "BODY" }))).toBe(true);
+    expect(shouldTakeFocus(el({ tagName: "BUTTON" }))).toBe(true);
+  });
+
+  it("takes focus from an empty text field — the send-then-card path", () => {
+    expect(shouldTakeFocus(el({ tagName: "TEXTAREA", value: "" }))).toBe(true);
+    expect(shouldTakeFocus(el({ tagName: "INPUT", value: "" }))).toBe(true);
+  });
+
+  it("leaves a text field someone is writing in alone", () => {
+    expect(shouldTakeFocus(el({ tagName: "TEXTAREA", value: "draft" }))).toBe(
+      false,
+    );
+    expect(shouldTakeFocus(el({ tagName: "INPUT", value: "q" }))).toBe(false);
+    expect(
+      shouldTakeFocus(el({ tagName: "DIV", isContentEditable: true })),
+    ).toBe(false);
   });
 });
 
@@ -71,6 +93,12 @@ describe("describeTrashItem", () => {
     );
   });
 
+  it("says a folder it could not list is unknown, not empty", () => {
+    expect(describeTrashItem(item({ kind: "folder" }))).toBe(
+      "folder · contents couldn't be read",
+    );
+  });
+
   it("reads a capped walk as a floor and drops the byte figure", () => {
     expect(
       describeTrashItem(
@@ -81,7 +109,7 @@ describe("describeTrashItem", () => {
 
   it("names links, missing and outside entries plainly", () => {
     expect(describeTrashItem(item({ kind: "link" }))).toBe(
-      "link · the link moves, what it points to stays",
+      "link · target stays",
     );
     expect(describeTrashItem(item({ kind: "missing" }))).toBe("not found");
     expect(describeTrashItem(item({ kind: "outside" }))).toBe(

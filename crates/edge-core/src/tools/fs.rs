@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
-use crate::tools::trash::TrashProposal;
+use crate::sandbox::{PathGuard, SandboxError};
+use crate::tools::trash::{self, TrashProposal};
 use crate::tools::{
     ExecOpts, Tool, ToolCtx, ToolError, display_name, opt_bool, opt_str, opt_u64, req_str,
 };
@@ -821,17 +822,19 @@ impl Tool for MovePath {
         }
     }
     /// The displaced destination is what an overwriting move sends to the
-    /// Trash; the card itemises it like any deletion. No reason: the tool
-    /// has no such argument.
-    fn trash_proposal(&self, args: &Value) -> Option<TrashProposal> {
-        if !opt_bool(args, "overwrite", false) {
-            return None;
-        }
-        Some(TrashProposal {
-            paths: opt_str(args, "destination")
-                .map(String::from)
-                .into_iter()
-                .collect(),
+    /// Trash — the same path `mutation_targets` backs up — and only when
+    /// something is there: a destination that does not exist yet is not
+    /// replaced, and a card listing it as "not found" under "it moves to
+    /// the Trash" read as a broken call (review of 2026-08-21). No reason:
+    /// the tool has no such argument.
+    fn trash_proposal(&self, args: &Value, guard: &PathGuard) -> Option<TrashProposal> {
+        let paths: Vec<String> = self
+            .mutation_targets(args)
+            .into_iter()
+            .filter(|dest| guard.resolve_entry(dest).is_ok())
+            .collect();
+        (!paths.is_empty()).then_some(TrashProposal {
+            paths,
             reason: None,
         })
     }
@@ -878,8 +881,21 @@ impl Tool for MovePath {
         } else {
             ctx.guard.resolve_entry(source_raw)?
         };
-        let dest = ctx.guard.resolve(dest_raw)?;
-        if dest.exists() && !overwrite {
+        // The destination is replaced as an ENTRY: a link there is what
+        // the move displaces, never its target — POSIX rename semantics,
+        // and what the card says. resolve_entry needs the entry to exist;
+        // a fresh name resolves as a path to create. (Review of
+        // 2026-08-21: resolving through the link trashed the TARGET while
+        // the card promised the link would move.)
+        let dest = match ctx.guard.resolve_entry(dest_raw) {
+            Ok(existing) => existing,
+            Err(SandboxError::Unresolvable(_)) => ctx.guard.resolve(dest_raw)?,
+            Err(e) => return Err(e.into()),
+        };
+        // symlink_metadata, not exists(): a dangling link at the
+        // destination is still an entry the move would replace.
+        let dest_exists = std::fs::symlink_metadata(&dest).is_ok();
+        if dest_exists && !overwrite {
             return Err(ToolError::Failed(format!(
                 "{} already exists — set overwrite=true to replace it",
                 display_name(dest_raw)
@@ -892,7 +908,7 @@ impl Tool for MovePath {
         // Replacing an existing destination destroys its contents. Route the
         // old file to the Trash first so the engine keeps its promise that
         // nothing it does is unrecoverable.
-        let replaced = if dest.exists() {
+        let replaced = if dest_exists {
             ctx.trasher.trash(&dest).map_err(|e| {
                 ToolError::Failed(format!(
                     "could not move the existing {} to the Trash: {e}",
@@ -989,19 +1005,29 @@ impl Tool for DeletePath {
         }
     }
     fn arg_paths(&self, args: &Value) -> Vec<String> {
-        args.get("paths")
+        // The same path named twice is one entry — for the title as much
+        // as for the gate and the list.
+        let mut out: Vec<String> = Vec::new();
+        for p in args
+            .get("paths")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(Value::as_str)
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !out.iter().any(|q| q == p) {
+                out.push(p.to_string());
+            }
+        }
+        out
     }
-    fn trash_proposal(&self, args: &Value) -> Option<TrashProposal> {
-        Some(TrashProposal {
-            paths: self.arg_paths(args),
+    fn trash_proposal(&self, args: &Value, _guard: &PathGuard) -> Option<TrashProposal> {
+        let paths = self.arg_paths(args);
+        // Nothing proposed (malformed arguments) is nothing to itemise:
+        // the card keeps its plain path list instead of showing an empty
+        // one, and execute refuses the call.
+        (!paths.is_empty()).then(|| TrashProposal {
+            paths,
             reason: opt_str(args, "reason")
                 .map(str::trim)
                 .filter(|r| !r.is_empty())
@@ -1028,20 +1054,20 @@ impl Tool for DeletePath {
                 "'paths' (non-empty array) is required".into(),
             ));
         }
-        // Resolve everything first — refuse the whole batch if any path is
-        // outside the grants, rather than partially trashing.
-        let mut resolved: Vec<std::path::PathBuf> = Vec::with_capacity(raws.len());
-        for raw in &raws {
-            let p = ctx.guard.resolve_entry(raw)?;
-            // The same entry named twice is one deletion. Trashing it a
-            // second time would fail — it is already gone — and turn a
-            // harmless repeat into a half-done batch.
-            if !resolved.contains(&p) {
-                resolved.push(p);
+        // One plan, shared with the card (see trash::plan): repeats and
+        // entries inside a proposed folder fold away, and anything the
+        // sandbox cannot resolve refuses the whole batch before anything
+        // moves, rather than partially trashing.
+        let plan = trash::plan(&ctx.guard, &raws);
+        let mut entries: Vec<std::path::PathBuf> = Vec::with_capacity(plan.planned.len());
+        for p in plan.planned {
+            match p {
+                trash::Planned::Entry { path, .. } => entries.push(path),
+                trash::Planned::Unresolved { error, .. } => return Err(error.into()),
             }
         }
         let mut trashed: Vec<String> = Vec::new();
-        for p in &resolved {
+        for p in &entries {
             if let Err(e) = ctx.trasher.trash(p) {
                 // Honest about a half-done batch. What is already in the
                 // Trash stays there (it is recoverable), and the model has
@@ -1062,9 +1088,16 @@ impl Tool for DeletePath {
             }
             trashed.push(p.to_string_lossy().into_owned());
         }
-        Ok(
-            json!({"trashed": trashed, "note": "Items were moved to the Trash and can be restored."}),
-        )
+        let mut out = json!({"trashed": trashed, "note": "Items were moved to the Trash and can be restored."});
+        if !plan.folded.is_empty() {
+            // Named again, or inside a folder that moved: in the Trash
+            // with it — not a failure, not something to retry.
+            out["folded"] = json!(plan.folded);
+            out["note"] = json!(
+                "Items were moved to the Trash and can be restored. Paths under `folded` named an entry already listed, or one inside a folder that moved: they went with it."
+            );
+        }
+        Ok(out)
     }
 }
 
@@ -1759,15 +1792,141 @@ mod tests {
         )
         .await
         .unwrap();
+        let variant = f
+            .grant
+            .path()
+            .join(".")
+            .join("x.txt")
+            .to_string_lossy()
+            .into_owned();
         let out = run(
             &DeletePath,
             &f,
-            json!({"paths": [p(&f, "x.txt"), p(&f, "x.txt")]}),
+            json!({"paths": [p(&f, "x.txt"), p(&f, "x.txt"), variant]}),
         )
         .await
         .unwrap();
         assert_eq!(out["trashed"].as_array().unwrap().len(), 1, "{out}");
+        // The verbatim repeat never reaches the plan (arg_paths folds it,
+        // so title, list and tool all count one); the textual variant is
+        // folded by the plan and reported.
+        assert_eq!(out["folded"].as_array().unwrap().len(), 1, "{out}");
         assert!(!f.grant.path().join("x.txt").exists());
+        // The title counts the same way.
+        assert_eq!(
+            DeletePath.summarize(&json!({"paths": [p(&f, "x.txt"), p(&f, "x.txt")]})),
+            "Move x.txt to Trash"
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-21): a batch naming a folder and an
+    /// entry inside it trashed the folder, then failed on the vanished
+    /// child and reported a half-done batch — although everything the
+    /// user approved was already in the Trash.
+    #[tokio::test]
+    async fn delete_folds_an_entry_inside_a_folder_of_the_same_batch() {
+        let f = fx();
+        let drafts = f.grant.path().join("drafts");
+        std::fs::create_dir(&drafts).unwrap();
+        std::fs::write(drafts.join("old.md"), "old").unwrap();
+        let out = run(
+            &DeletePath,
+            &f,
+            json!({"paths": [p(&f, "drafts"), p(&f, "drafts/old.md")]}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["trashed"].as_array().unwrap().len(), 1, "{out}");
+        assert_eq!(out["folded"], json!([p(&f, "drafts/old.md")]), "{out}");
+        assert!(
+            out["note"].as_str().unwrap().contains("went with it"),
+            "{out}"
+        );
+        assert!(!drafts.exists());
+        assert!(
+            f._graveyard.path().join("drafts").join("old.md").exists(),
+            "the child is in the Trash inside its folder"
+        );
+    }
+
+    /// Nothing proposed is nothing to itemise: a malformed delete call and
+    /// an overwriting move onto a destination that is not there both get
+    /// no Trash list (the card keeps its plain path list).
+    #[tokio::test]
+    async fn trash_proposals_are_none_when_nothing_would_move() {
+        let f = fx();
+        assert!(
+            DeletePath
+                .trash_proposal(&json!({"path": p(&f, "x.txt")}), &f.ctx.guard)
+                .is_none()
+        );
+        assert!(
+            DeletePath
+                .trash_proposal(&json!({"paths": []}), &f.ctx.guard)
+                .is_none()
+        );
+        let onto_new =
+            json!({"source": p(&f, "a.md"), "destination": p(&f, "new.md"), "overwrite": true});
+        assert!(MovePath.trash_proposal(&onto_new, &f.ctx.guard).is_none());
+        std::fs::write(f.grant.path().join("new.md"), "there").unwrap();
+        assert_eq!(
+            MovePath
+                .trash_proposal(&onto_new, &f.ctx.guard)
+                .unwrap()
+                .paths,
+            vec![p(&f, "new.md")]
+        );
+    }
+
+    /// Reviewer reproduction (2026-08-21): the card said "the link moves,
+    /// what it points to stays" while execute resolved the destination
+    /// through the link and trashed the TARGET. The destination is an
+    /// entry: the link is displaced, its target untouched.
+    #[tokio::test]
+    async fn overwriting_move_onto_a_symlink_replaces_the_link_not_its_target() {
+        use std::os::unix::fs::symlink;
+        let f = fx();
+        std::fs::write(f.grant.path().join("target.txt"), "TARGET").unwrap();
+        std::fs::write(f.grant.path().join("src.txt"), "SOURCE").unwrap();
+        symlink(
+            f.grant.path().join("target.txt"),
+            f.grant.path().join("link.txt"),
+        )
+        .unwrap();
+        let args = json!({"source": p(&f, "src.txt"), "destination": p(&f, "link.txt"), "overwrite": true});
+        let detail = crate::tools::trash::describe(
+            &f.ctx.guard,
+            MovePath.trash_proposal(&args, &f.ctx.guard).unwrap(),
+        );
+        assert_eq!(
+            detail.items[0].kind,
+            crate::tools::trash::TrashItemKind::Link
+        );
+
+        let out = run(&MovePath, &f, args).await.unwrap();
+        assert_eq!(out["replaced_existing"], json!(true), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(f.grant.path().join("target.txt")).unwrap(),
+            "TARGET",
+            "the link's target is untouched"
+        );
+        let md = std::fs::symlink_metadata(f.grant.path().join("link.txt")).unwrap();
+        assert!(
+            !md.file_type().is_symlink(),
+            "the link's path now holds the moved file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.grant.path().join("link.txt")).unwrap(),
+            "SOURCE"
+        );
+        let trashed_link = f._graveyard.path().join("link.txt");
+        assert!(
+            std::fs::symlink_metadata(&trashed_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "what went to the Trash is the link itself"
+        );
     }
 
     /// A trasher that refuses one name: the Trash move failing part-way

@@ -11,12 +11,14 @@ export type TrashItem = {
 path: string, kind: TrashItemKind, 
 /**
  * A file's size; a folder's total file bytes (a lower bound when
- * `capped`). Absent for links, missing and outside entries.
+ * `capped`). Absent for links, missing and outside entries, and for a
+ * folder that could not be listed.
  */
 bytes?: number, 
 /**
  * Folders only: entries inside, counted recursively — files, folders
- * and links alike (a lower bound when `capped`).
+ * and links alike (a lower bound when `capped`). Absent on a folder
+ * that could not be listed: unknown is not zero.
  */
 items?: number, 
 /**

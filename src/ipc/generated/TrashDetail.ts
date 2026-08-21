@@ -10,6 +10,7 @@ export type TrashDetail = {
  */
 reason?: string, 
 /**
- * In the order the model named them; a path named twice appears once.
+ * In the order the model named them, one row per entry that would
+ * move — see [`plan`] for what is folded away.
  */
 items: Array<TrashItem>, };

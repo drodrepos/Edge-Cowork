@@ -75,10 +75,12 @@
   overflow-wrap: anywhere;
 }
 
-/* A deletion's item list: the path, and beside it what the entry is and
-   how big. The size column is the blast-radius signal, so it never wraps
-   away; a long path wraps instead. */
-.ec-card__paths--trash li {
+/* The path list: the path, and — for entries bound for the Trash — what
+   the entry is and how big beside it. The size column is the blast-radius
+   signal, so it keeps its width for the short labels it usually carries;
+   a long path wraps first, and a long label may wrap rather than crush
+   the path in a narrow pane. */
+.ec-card__paths li {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -89,10 +91,13 @@
   overflow-wrap: anywhere;
 }
 .ec-card__meta {
-  flex-shrink: 0;
+  /* Never squeezed by the path (a short label stays on one line); only a
+     label wider than the cap wraps. */
+  flex: 0 0 auto;
+  max-width: 45%;
   font-size: 11px;
   color: var(--text-tertiary);
-  white-space: nowrap;
+  text-align: right;
 }
 
 /* The model's one line on why it is asking to delete — its words, quoted,
