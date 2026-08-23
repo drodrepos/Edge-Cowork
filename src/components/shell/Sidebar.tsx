@@ -12,7 +12,7 @@ import {
 import * as api from "@/ipc/commands";
 import type { SessionMeta } from "@/ipc/types";
 import { holdSessionList, useAppStore } from "@/stores/appStore";
-import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
+import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
 import "./Sidebar.css";
 
 export function Sidebar({
@@ -55,6 +55,10 @@ export function Sidebar({
       (!profileFilter || s.profile_id === profileFilter) &&
       (!needle || s.title.toLowerCase().includes(needle)),
   );
+  // For the branch glyphs: does a row's parent still exist? A Set, not a
+  // per-row scan of the list — the sidebar re-renders on every store
+  // update, and a scan inside the map made that quadratic.
+  const sessionIds = new Set(sessions.map((s) => s.id));
   const activeProfile = profiles.find((p) => p.id === activeProfileId);
   const profileName = (id: string) =>
     profiles.find((p) => p.id === id)?.name ?? "Unknown";
@@ -180,8 +184,7 @@ export function Sidebar({
             // Bound outside the JSX so the click handler keeps the
             // narrowing.
             const parentId = session.parent_session_id ?? null;
-            const parentExists =
-              parentId != null && sessions.some((s) => s.id === parentId);
+            const parentExists = parentId != null && sessionIds.has(parentId);
             return (
               <div
                 key={session.id}
@@ -242,7 +245,7 @@ export function Sidebar({
                       className="ec-session__branch ec-session__branch--gone"
                       title="Branched from a task that was deleted"
                     >
-                      <GitBranch size={12} strokeWidth={1.75} />
+                      <Icon as={GitBranch} size={12} />
                     </span>
                   )
                 ) : null}

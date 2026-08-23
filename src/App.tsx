@@ -75,16 +75,24 @@ export default function App() {
     return () => media.removeEventListener("change", paint);
   }, [settings?.appearance]);
 
-  // Open a task and make sure it can actually be seen: close Settings, and
-  // clear both filters — either can hide the target row (the search box by
-  // title, the profile filter by owner). Every path that lands the user on
-  // a task they asked for by name goes through here: a new task, a fresh
-  // branch, and the branch links back to a parent.
+  // Open a task and make sure it can actually be seen. Every path that
+  // lands the user on a task they asked for by name goes through here: a
+  // new task, a fresh branch, and the branch links back to a parent. The
+  // synchronous steps run before the transcript read, or the old view
+  // (and Settings) sits on screen for the duration of a long log. The
+  // search filter always clears (it can hide anything by title); the
+  // profile filter only falls when it actually hides the target — a
+  // branch and its parent share a profile, so following a branch link
+  // never resets it.
   const revealTask = async (id: string) => {
-    await openSession(id);
     closeSettings();
     clearSearch.current?.();
-    setProfileFilter(null);
+    const { sessions, profileFilter } = useAppStore.getState();
+    const target = sessions.find((s) => s.id === id);
+    if (profileFilter && target && target.profile_id !== profileFilter) {
+      setProfileFilter(null);
+    }
+    await openSession(id);
   };
 
   const newTask = async () => {

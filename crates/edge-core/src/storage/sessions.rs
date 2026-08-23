@@ -91,7 +91,7 @@ pub enum StorageError {
     NotFound(String),
     #[error("entry {0} not found in session")]
     EntryNotFound(String),
-    #[error("that turn is still waiting on its actions")]
+    #[error("turn {0} is still waiting on its actions")]
     BranchUnsettled(String),
 }
 
@@ -730,12 +730,19 @@ impl SessionStore {
     /// session that records its parent. If the branch point is an assistant
     /// entry with tool calls, the bookkeeping entries that belong to those
     /// calls (tool results, approval request/decision) are carried along so
-    /// the copied log replays to a valid wire history. A turn whose calls
-    /// lack a recorded outcome — a parked card, a still-running action — is
+    /// the copied log replays to a valid wire history. A cut whose copy
+    /// would wake up waiting — a parked card, a call without a result — is
     /// refused ([`StorageError::BranchUnsettled`]): only completed turns
-    /// are branch points. The parent's log gains a `branch_created` event
-    /// recording the cut (best-effort — the child is already complete when
-    /// it is written).
+    /// are branch points. Records of the parent's other cuts are NOT
+    /// copied; the backup units the copied approvals reference ARE. The
+    /// parent's log gains a `branch_created` event recording the cut
+    /// (best-effort — the child is already complete when it is written).
+    ///
+    /// The copied decisions include `remember: true` ones, and the child's
+    /// runtime re-arms its "always allow" rules from them — deliberate
+    /// (user ruling, 2026-08-23): a branch pivots from the cut onwards and
+    /// does not re-litigate decisions made before it, the same principle
+    /// as the copied `session_grants` below.
     pub fn branch(
         &self,
         parent_id: &str,
@@ -773,40 +780,37 @@ impl SessionStore {
             .position(|e| e.id() == Some(entry_id))
             .ok_or_else(|| StorageError::EntryNotFound(entry_id.to_string()))?;
 
-        let mut copied: Vec<usize> = (0..=cut).collect();
+        // The prefix, minus records of the parent's OTHER cuts: a sibling's
+        // branch_created inside the child would claim a branch that never
+        // happened there (first Opus review round).
+        let mut copied: Vec<usize> = (0..=cut)
+            .filter(|&i| {
+                !matches!(&entries[i], SessionEntry::Event { kind, .. } if kind == "branch_created")
+            })
+            .collect();
 
         // Carry trailing bookkeeping tied to the branch-point entry's calls.
         if let SessionEntry::Assistant { tool_calls, .. } = &entries[cut] {
             let call_ids: Vec<&str> = tool_calls.iter().map(|c| c.id.as_str()).collect();
             if !call_ids.is_empty() {
-                // Which of the cut's calls have a recorded outcome. Scoped
-                // to the carried window, not the whole log — models reuse
-                // call ids, and a later turn's result must not vouch for
-                // this one.
-                let mut settled: Vec<&str> = Vec::new();
                 for (offset, e) in entries[cut + 1..].iter().enumerate() {
                     let belongs = match e {
-                        SessionEntry::Tool { call_id, .. } => {
-                            let ours = call_ids.contains(&call_id.as_str());
-                            if ours {
-                                settled.push(call_id.as_str());
-                            }
-                            ours
-                        }
+                        SessionEntry::Tool { call_id, .. } => call_ids.contains(&call_id.as_str()),
                         SessionEntry::ApprovalRequest { call_id, .. } => {
                             call_ids.contains(&call_id.as_str())
                         }
                         SessionEntry::ApprovalDecision { .. } => true, // follows its request
-                        // Events are the parent's own history (an earlier
-                        // branch cut, a rename), not the calls' bookkeeping:
-                        // not carried, but not a barrier either. Branching at
-                        // a parked card writes branch_created between the
-                        // request and its eventual decision, and treating
-                        // that as the end of the bookkeeping would strand
-                        // the decision outside every later branch — whose
-                        // child would then re-present an answered card and
-                        // re-run its call on approval.
-                        SessionEntry::Event { .. } => continue,
+                        // Neither an event nor a queued user message ends
+                        // the turn's bookkeeping window. An event is the
+                        // parent's own history (a branch cut elsewhere,
+                        // written while this turn sat parked); a user
+                        // message typed while the card was up is the
+                        // parent's NEXT exchange. Both are read past and
+                        // neither is carried — the window ends at the next
+                        // assistant turn, which is also what keeps a later
+                        // turn's reused call id from claiming this one's
+                        // bookkeeping.
+                        SessionEntry::Event { .. } | SessionEntry::User { .. } => continue,
                         _ => false,
                     };
                     if belongs {
@@ -815,17 +819,25 @@ impl SessionStore {
                         break;
                     }
                 }
-                // A turn is a branch point only once every action it
-                // announced has an outcome on record. Cutting at a turn
-                // whose card is still open would put the SAME undecided
-                // action live in two sessions over the same folders —
-                // deciding it in one falsifies the card still showing in
-                // the other (live run of 2026-08-23). Refused before
-                // anything is created.
-                if call_ids.iter().any(|id| !settled.contains(id)) {
-                    return Err(StorageError::BranchUnsettled(entry_id.to_string()));
-                }
             }
+        }
+
+        // Only completed turns are branch points: a cut whose copy would
+        // wake up waiting — an open card, a decided-but-unexecuted call, a
+        // call with no result — would put the SAME undecided action live
+        // in two sessions over the same folders, and deciding it in one
+        // falsifies the card still showing in the other (live run of
+        // 2026-08-23). The judge is replay() over exactly the entries the
+        // child would hold — the ONE definition of what a log wakes up as
+        // — not a parallel re-derivation here: the first version of this
+        // check re-derived it and had three holes (a queued user message
+        // read as a barrier, duplicate call ids vouching for each other,
+        // and user-entry cuts skipping the check entirely; first Opus
+        // review round). Refused before anything is created.
+        let child_entries: Vec<SessionEntry> = copied.iter().map(|&i| entries[i].clone()).collect();
+        let woken = crate::storage::replay::replay(&child_entries);
+        if woken.pending.is_some() || !woken.unresolved_calls.is_empty() {
+            return Err(StorageError::BranchUnsettled(entry_id.to_string()));
         }
 
         let meta = SessionMeta {
@@ -862,6 +874,42 @@ impl SessionStore {
         }
         fs::write(self.log_path(&meta.id), buf)?;
 
+        // The backups the copied history references ride along (user
+        // ruling, 2026-08-23: a branch keeps what its past promised — the
+        // same principle as the copied session_grants and remembered
+        // approvals). Hard links where the filesystem allows, so the disk
+        // cost is near zero and deleting the parent cannot take the
+        // child's restore copies with it. Best-effort like the cut record
+        // below: a unit the retention GC already removed is simply not
+        // there to carry.
+        let parent_backups = self.root.session_dir(parent_id).join("backups");
+        let child_backups = self.root.session_dir(&meta.id).join("backups");
+        let mut seen_units: Vec<&str> = Vec::new();
+        for e in &child_entries {
+            if let SessionEntry::ApprovalRequest {
+                backup_id: Some(id),
+                ..
+            } = e
+            {
+                if seen_units.contains(&id.as_str()) {
+                    continue;
+                }
+                seen_units.push(id);
+                let src = parent_backups.join(id);
+                if !src.exists() {
+                    continue;
+                }
+                if let Err(err) = link_tree(&src, &child_backups.join(id)) {
+                    tracing::warn!(
+                        session = %meta.id,
+                        backup = %id,
+                        error = %err,
+                        "branch created, but a referenced backup could not be carried"
+                    );
+                }
+            }
+        }
+
         // The parent's own record of the cut — the log is the record of
         // what happened, and a branch happened here. Best-effort: the
         // child is complete at this point, and failing the whole call for
@@ -889,6 +937,33 @@ impl SessionStore {
         Self::clamp_stamp(&mut meta);
         Ok(meta)
     }
+}
+
+/// Mirror `src` into `dest` for the branch's backup carry: files hard-link
+/// where the filesystem allows (falling back to a copy), directories
+/// recurse, and symlinks are recreated as links — a backup tree preserves
+/// links as links, and materializing one would change what a restore
+/// restores.
+fn link_tree(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dest)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            link_tree(&entry.path(), &dest.join(entry.file_name()))?;
+        }
+        return Ok(());
+    }
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        return std::os::unix::fs::symlink(fs::read_link(src)?, dest);
+        #[cfg(not(unix))]
+        return Err(std::io::Error::other("symlink carry is unix-only"));
+    }
+    fs::hard_link(src, dest).or_else(|_| fs::copy(src, dest).map(|_| ()))
 }
 
 #[cfg(test)]
@@ -1728,6 +1803,238 @@ mod tests {
         }
         let child = s.branch(&parent.id, "a1", "b").unwrap();
         assert_eq!(s.entries(&child.id).unwrap().len(), 5);
+    }
+
+    /// A queued user message logged while a card was parked sits between
+    /// the turn and its bookkeeping. It is the parent's next exchange, not
+    /// the turn's bookkeeping — and not a barrier: the settled turn must
+    /// still branch, without the queued message riding along (first Opus
+    /// review round, 2026-08-23).
+    #[test]
+    fn a_queued_message_neither_blocks_the_branch_nor_rides_along() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        // u1, a1(call_1), apr1 — the user types while the card is up —
+        // then the decision and result land.
+        let mut entries = sample_entries();
+        entries.insert(
+            3,
+            SessionEntry::User {
+                id: "u2".into(),
+                ts: 5,
+                content: "also check the drafts".into(),
+                queued: true,
+            },
+        );
+        for e in entries.into_iter().take(6) {
+            s.append(&parent.id, &e).unwrap();
+        }
+
+        let child = s.branch(&parent.id, "a1", "b").unwrap();
+        let copied = s.entries(&child.id).unwrap();
+        assert_eq!(
+            copied.len(),
+            5,
+            "u1, a1, request, decision, result: {copied:?}"
+        );
+        assert!(
+            !copied
+                .iter()
+                .any(|e| matches!(e, SessionEntry::User { id, .. } if id == "u2")),
+            "the queued message belongs to the parent's next exchange"
+        );
+    }
+
+    /// Two calls in one turn wearing the same id (models reuse ids) with
+    /// only one recorded result: NOT settled. One result must not vouch
+    /// for both calls, or the child re-dispatches the unexecuted one.
+    #[test]
+    fn one_result_does_not_settle_two_calls_wearing_the_same_id() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        s.append(&parent.id, &sample_entries()[0]).unwrap();
+        s.append(
+            &parent.id,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "call_1".into(),
+                        name: "list_dir".into(),
+                        arguments: json!({"path": "/g/a"}),
+                    },
+                    ToolCall {
+                        id: "call_1".into(),
+                        name: "list_dir".into(),
+                        arguments: json!({"path": "/g/b"}),
+                    },
+                ],
+                model: "mock-model".into(),
+                usage: None,
+                stop: Some(StopReason::ToolCalls),
+                interrupted: false,
+            },
+        )
+        .unwrap();
+        // One result for the two announced calls.
+        s.append(&parent.id, &sample_entries()[4]).unwrap();
+
+        assert!(matches!(
+            s.branch(&parent.id, "a1", "b"),
+            Err(StorageError::BranchUnsettled(_))
+        ));
+    }
+
+    /// The settled rule holds for EVERY cut, not just assistant cuts: a
+    /// user entry logged while a card is open must not branch either —
+    /// the child would end on the same undecided card.
+    #[test]
+    fn a_cut_at_a_user_entry_inside_an_open_turn_is_refused() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries().into_iter().take(3) {
+            s.append(&parent.id, &e).unwrap();
+        }
+        s.append(
+            &parent.id,
+            &SessionEntry::User {
+                id: "u2".into(),
+                ts: 5,
+                content: "hold on".into(),
+                queued: true,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            s.branch(&parent.id, "u2", "b"),
+            Err(StorageError::BranchUnsettled(_))
+        ));
+        // An ordinary user cut — nothing open before it — still branches.
+        assert!(s.branch(&parent.id, "u1", "b").is_ok());
+    }
+
+    /// A child's log holds ITS history alone: records of the parent's
+    /// other cuts (branch_created events before this cut) are not copied.
+    /// A sibling's cut record inside the child would claim a branch that
+    /// never happened there.
+    #[test]
+    fn a_siblings_cut_record_is_not_copied_into_a_later_branch() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries().into_iter().take(6) {
+            s.append(&parent.id, &e).unwrap();
+        }
+        let first = s.branch(&parent.id, "a2", "first").unwrap();
+        // The parent works on past the cut record.
+        s.append(
+            &parent.id,
+            &SessionEntry::User {
+                id: "u9".into(),
+                ts: 9,
+                content: "keep going".into(),
+                queued: false,
+            },
+        )
+        .unwrap();
+        s.append(
+            &parent.id,
+            &SessionEntry::Assistant {
+                id: "a9".into(),
+                ts: 10,
+                content: Some("Done.".into()),
+                tool_calls: vec![],
+                model: "mock-model".into(),
+                usage: None,
+                stop: None,
+                interrupted: false,
+            },
+        )
+        .unwrap();
+
+        let second = s.branch(&parent.id, "a9", "second").unwrap();
+        assert!(
+            !s.entries(&second.id)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SessionEntry::Event { .. })),
+            "no sibling cut records in the child"
+        );
+        // The parent still records both cuts, in order.
+        let cuts: Vec<serde_json::Value> = s
+            .entries(&parent.id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                SessionEntry::Event { kind, data, .. } if kind == "branch_created" => Some(data),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(cuts[0]["child_id"], first.id.as_str());
+        assert_eq!(cuts[1]["child_id"], second.id.as_str());
+    }
+
+    /// The backups the copied history references ride along: each
+    /// backup_id named by a copied approval gets its unit linked into the
+    /// child's backups folder, so "Show file backups" on a branch shows
+    /// what its transcript promises and deleting the parent cannot
+    /// destroy the child's restore copies (user ruling, 2026-08-23). A
+    /// unit the retention GC already removed is skipped, not fatal.
+    #[test]
+    fn a_branch_carries_the_backups_its_history_references() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        let unit = s
+            .data_root()
+            .session_dir(&parent.id)
+            .join("backups")
+            .join("b-1");
+        std::fs::create_dir_all(unit.join("docs")).unwrap();
+        std::fs::write(unit.join("docs").join("notes.md"), "original").unwrap();
+
+        let mut entries = sample_entries();
+        if let SessionEntry::ApprovalRequest { backup_id, .. } = &mut entries[2] {
+            *backup_id = Some("b-1".into());
+        }
+        for e in entries.into_iter().take(6) {
+            s.append(&parent.id, &e).unwrap();
+        }
+
+        let child = s.branch(&parent.id, "a2", "b").unwrap();
+        let carried = s
+            .data_root()
+            .session_dir(&child.id)
+            .join("backups")
+            .join("b-1")
+            .join("docs")
+            .join("notes.md");
+        assert_eq!(std::fs::read_to_string(&carried).unwrap(), "original");
+
+        // A referenced unit that no longer exists on disk: still branches.
+        let sparse = s
+            .create("sparse", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        let mut entries = sample_entries();
+        if let SessionEntry::ApprovalRequest { backup_id, .. } = &mut entries[2] {
+            *backup_id = Some("long-gone".into());
+        }
+        for e in entries.into_iter().take(6) {
+            s.append(&sparse.id, &e).unwrap();
+        }
+        assert!(s.branch(&sparse.id, "a2", "b").is_ok());
     }
 
     #[test]

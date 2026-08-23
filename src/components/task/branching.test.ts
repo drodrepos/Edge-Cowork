@@ -1,24 +1,27 @@
 import { describe, expect, it } from "vitest";
-import { canBranchFrom, defaultBranchTitle } from "./branching";
+import { defaultBranchTitle, isBranchPoint } from "./branching";
 
-describe("canBranchFrom", () => {
-  it("allows a turn with no actions", () => {
-    expect(canBranchFrom(undefined)).toBe(true);
-    expect(canBranchFrom([])).toBe(true);
+describe("isBranchPoint", () => {
+  it("allows a completed text reply", () => {
+    expect(isBranchPoint({ text: "Done — one file found." })).toBe(true);
+    expect(isBranchPoint({ text: "Done.", actions: [] })).toBe(true);
   });
 
-  it("allows a turn whose actions all have outcomes, whatever they are", () => {
-    expect(
-      canBranchFrom([
-        { status: "ok" },
-        { status: "denied" },
-        { status: "error" },
-      ]),
-    ).toBe(true);
+  it("refuses an action turn, settled or not — the exchange is mid-step", () => {
+    expect(isBranchPoint({ text: "", actions: [{ status: "ok" }] })).toBe(
+      false,
+    );
+    expect(isBranchPoint({ text: "Looking…", actions: [{}] })).toBe(false);
   });
 
-  it("refuses a turn with an open card or a still-running action", () => {
-    expect(canBranchFrom([{ status: "ok" }, {}])).toBe(false);
+  it("refuses a reply cut off mid-stream", () => {
+    expect(isBranchPoint({ text: "Half a thou", interrupted: true })).toBe(
+      false,
+    );
+  });
+
+  it("refuses an empty turn", () => {
+    expect(isBranchPoint({ text: "" })).toBe(false);
   });
 });
 

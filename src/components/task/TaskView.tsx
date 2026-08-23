@@ -18,10 +18,10 @@ import {
   needsCardReload,
   useTaskStore,
 } from "@/stores/taskStore";
-import { EmptyState, IconButton } from "@/components/ui/primitives";
+import { EmptyState, Icon, IconButton } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
-import { canBranchFrom, defaultBranchTitle } from "./branching";
+import { defaultBranchTitle, isBranchPoint } from "./branching";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import "./TaskView.css";
@@ -222,12 +222,12 @@ export function TaskView({
                 className="ec-task__branched"
                 onClick={() => onRevealTask(parent.id)}
               >
-                <GitBranch size={12} strokeWidth={1.75} />
+                <Icon as={GitBranch} size={12} />
                 Branched from {parent.title}
               </button>
             ) : (
               <p className="ec-task__branched">
-                <GitBranch size={12} strokeWidth={1.75} />
+                <Icon as={GitBranch} size={12} />
                 Branched from a task that was deleted
               </p>
             )
@@ -279,20 +279,22 @@ export function TaskView({
                   ) : null}
                 </div>
                 {/* Copy takes the reply as written — markdown, not the
-                    render — and branch cuts a new task at this turn.
-                    Action rows are the app's own receipts, so no copy for
-                    them, but a settled one can still be a branch point.
-                    A turn with an open card or a running action offers no
-                    branch (canBranchFrom): the engine refuses those cuts,
-                    and the control must not promise what it won't do. */}
-                <div className="ec-msg__tools">
-                  {item.text ? (
+                    render. Branch appears only on a COMPLETED reply
+                    (isBranchPoint): an action turn is mid-exchange, and a
+                    cut there leaves the child hanging on a dangling step
+                    — same shape as the user-message cuts ruled out in the
+                    same live run (2026-08-23). Action rows are the app's
+                    own receipts: no copy, no branch, no tools row. */}
+                {item.text ? (
+                  <div className="ec-msg__tools">
                     <CopyButton text={item.text} label="Copy the reply" />
-                  ) : null}
-                  {canBranchFrom(item.actions) ? (
-                    <BranchButton onClick={() => openBranchDialog(item.key)} />
-                  ) : null}
-                </div>
+                    {isBranchPoint(item) ? (
+                      <BranchButton
+                        onClick={() => openBranchDialog(item.key)}
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
             ),
           )}

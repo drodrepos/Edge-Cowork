@@ -121,15 +121,22 @@ export function SegmentedControl<T extends string>({
 }
 
 /**
- * A modal yes/no for actions that destroy something the app cannot get
- * back. Focus lands on Cancel (first focusable), and Escape or a click
- * outside also cancels — destruction only happens by explicit choice.
+ * A modal decision the app must not make on its own. Focus lands on
+ * Cancel (first focusable) unless the caller takes it elsewhere via
+ * `onOpenAutoFocus`, and Escape or a click outside always cancels.
+ * Destructive callers keep the red default; a creative one (the branch
+ * dialog) overrides `confirmVariant` and slots a field via `children` —
+ * ONE dialog shell, so shell-level changes (dismissal, focus, Escape)
+ * land everywhere at once.
  */
 export function ConfirmDialog({
   open,
   title,
   body,
   confirmLabel,
+  confirmVariant = "danger",
+  children,
+  onOpenAutoFocus,
   onCancel,
   onConfirm,
 }: {
@@ -137,6 +144,11 @@ export function ConfirmDialog({
   title: string;
   body: string;
   confirmLabel: string;
+  confirmVariant?: ButtonVariant;
+  /** Optional content between the body and the actions (a text field). */
+  children?: ReactNode;
+  /** Radix's open-time focus hook, for callers that focus a field. */
+  onOpenAutoFocus?: (event: Event) => void;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
@@ -149,16 +161,17 @@ export function ConfirmDialog({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="ec-dialog__overlay" />
-        <Dialog.Content className="ec-dialog">
+        <Dialog.Content className="ec-dialog" onOpenAutoFocus={onOpenAutoFocus}>
           <Dialog.Title className="ec-dialog__title">{title}</Dialog.Title>
           <Dialog.Description className="ec-dialog__body">
             {body}
           </Dialog.Description>
+          {children}
           <div className="ec-dialog__actions">
             <Button variant="outline" onClick={onCancel}>
               Cancel
             </Button>
-            <Button variant="danger" onClick={onConfirm}>
+            <Button variant={confirmVariant} onClick={onConfirm}>
               {confirmLabel}
             </Button>
           </div>
