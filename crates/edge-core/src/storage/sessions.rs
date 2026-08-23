@@ -874,17 +874,40 @@ impl SessionStore {
         }
         fs::write(self.log_path(&meta.id), buf)?;
 
-        // The backups the copied history references ride along (user
-        // ruling, 2026-08-23: a branch keeps what its past promised — the
-        // same principle as the copied session_grants and remembered
-        // approvals). Hard links where the filesystem allows, so the disk
-        // cost is near zero and deleting the parent cannot take the
-        // child's restore copies with it. Best-effort like the cut record
-        // below: a unit the retention GC already removed is simply not
-        // there to carry.
-        let parent_backups = self.root.session_dir(parent_id).join("backups");
-        let child_backups = self.root.session_dir(&meta.id).join("backups");
+        // The backups the copied history references ride along, and so
+        // does the index that says what those bytes ARE (user ruling,
+        // 2026-08-23: a branch keeps what its past promised — the same
+        // principle as the copied session_grants and remembered
+        // approvals). Without the index, the child's next mutation of an
+        // already-baselined file would mint a fresh "baseline" from
+        // agent-written content, and a proceed-without-backup record would
+        // stop forcing the override card; a carried record naming a unit
+        // that is gone degrades exactly like the already-modeled
+        // backups-cleared state. Units go through the backup module's own
+        // clone_dir — clonefile-instant on APFS, budget-bounded elsewhere
+        // — after the second Opus round showed the first carry's per-file
+        // hard links walking huge shell units one link at a time,
+        // double-counting in Settings, and bumping source ctimes the
+        // legacy GC ages by. Best-effort like the cut record below: a unit
+        // the retention GC already removed is simply not there to carry.
+        let parent_dir = self.root.session_dir(parent_id);
+        let child_dir = self.root.session_dir(&meta.id);
+        let index_src = parent_dir.join("backup-index.json");
+        if index_src.exists()
+            && let Err(err) = fs::copy(&index_src, child_dir.join("backup-index.json"))
+        {
+            tracing::warn!(
+                session = %meta.id,
+                error = %err,
+                "branch created, but the backup index could not be carried"
+            );
+        }
+        let parent_backups = parent_dir.join("backups");
+        let child_backups = child_dir.join("backups");
         let mut seen_units: Vec<&str> = Vec::new();
+        // One byte budget across the whole carry, as for one tree clone;
+        // only the non-clonefile fallback spends it.
+        let mut budget = crate::sandbox::backup::FALLBACK_COPY_CAP;
         for e in &child_entries {
             if let SessionEntry::ApprovalRequest {
                 backup_id: Some(id),
@@ -895,11 +918,33 @@ impl SessionStore {
                     continue;
                 }
                 seen_units.push(id);
+                // The id is DATA from a log line, joined onto two session
+                // paths: only a plain name may pass. "..", a separator, or
+                // an absolute path would walk out of the backups folders —
+                // unchecked, ".." resolved to the parent's whole session
+                // dir and the copy fallback overwrote the child's fresh
+                // meta and log with the parent's (second Opus round).
+                if !is_plain_name(id) {
+                    tracing::warn!(
+                        session = %meta.id,
+                        backup = %id,
+                        "branch created, but a malformed backup id was not carried"
+                    );
+                    continue;
+                }
                 let src = parent_backups.join(id);
                 if !src.exists() {
                     continue;
                 }
-                if let Err(err) = link_tree(&src, &child_backups.join(id)) {
+                let dest = child_backups.join(id);
+                let carried = fs::create_dir_all(&child_backups)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| crate::sandbox::backup::clone_dir(&src, &dest, &mut budget));
+                if let Err(err) = carried {
+                    // No partial residue: a half-carried unit reads as a
+                    // complete snapshot in "Show file backups". clone_tree
+                    // removes its partial tree for the same reason.
+                    let _ = fs::remove_dir_all(&dest);
                     tracing::warn!(
                         session = %meta.id,
                         backup = %id,
@@ -939,31 +984,15 @@ impl SessionStore {
     }
 }
 
-/// Mirror `src` into `dest` for the branch's backup carry: files hard-link
-/// where the filesystem allows (falling back to a copy), directories
-/// recurse, and symlinks are recreated as links — a backup tree preserves
-/// links as links, and materializing one would change what a restore
-/// restores.
-fn link_tree(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        fs::create_dir_all(dest)?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            link_tree(&entry.path(), &dest.join(entry.file_name()))?;
-        }
-        return Ok(());
-    }
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if meta.file_type().is_symlink() {
-        #[cfg(unix)]
-        return std::os::unix::fs::symlink(fs::read_link(src)?, dest);
-        #[cfg(not(unix))]
-        return Err(std::io::Error::other("symlink carry is unix-only"));
-    }
-    fs::hard_link(src, dest).or_else(|_| fs::copy(src, dest).map(|_| ()))
+/// True when `name` is a single plain path component — no separators, no
+/// "..", not absolute. Backup ids are read from log lines and joined onto
+/// session paths; anything else must never reach a join.
+fn is_plain_name(name: &str) -> bool {
+    let mut comps = std::path::Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 #[cfg(test)]
@@ -2035,6 +2064,73 @@ mod tests {
             s.append(&sparse.id, &e).unwrap();
         }
         assert!(s.branch(&sparse.id, "a2", "b").is_ok());
+    }
+
+    /// The record that says what the backup bytes ARE rides along with
+    /// them: the child starts from the parent's backup-index.json, so its
+    /// next mutation of an already-baselined file does not mint a fresh
+    /// "baseline" from agent-written content, and a proceed-without-backup
+    /// record keeps forcing the override card (second Opus round). A
+    /// record naming a unit that was not carried degrades exactly like
+    /// the already-modeled "backups cleared" state.
+    #[test]
+    fn a_branch_carries_the_backup_index_beside_the_units() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        let index = s
+            .data_root()
+            .session_dir(&parent.id)
+            .join("backup-index.json");
+        std::fs::write(&index, r#"{"made":"up"}"#).unwrap();
+        for e in sample_entries().into_iter().take(6) {
+            s.append(&parent.id, &e).unwrap();
+        }
+
+        let child = s.branch(&parent.id, "a2", "b").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                s.data_root()
+                    .session_dir(&child.id)
+                    .join("backup-index.json")
+            )
+            .unwrap(),
+            r#"{"made":"up"}"#
+        );
+    }
+
+    /// A backup_id is DATA from a log line, joined onto two session paths:
+    /// a hostile or corrupted one ("..") must not walk out of the backups
+    /// folders. Unchecked, it resolved to the parent's whole session dir
+    /// and the copy fallback overwrote the child's fresh meta.json and log
+    /// with the parent's (second Opus round).
+    #[test]
+    fn a_hostile_backup_id_cannot_escape_the_backups_folder() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        // A real parent with backups has the folder; "backups/.." then
+        // resolves to the parent's session dir itself.
+        std::fs::create_dir_all(s.data_root().session_dir(&parent.id).join("backups")).unwrap();
+        let mut entries = sample_entries();
+        if let SessionEntry::ApprovalRequest { backup_id, .. } = &mut entries[2] {
+            *backup_id = Some("..".into());
+        }
+        for e in entries.into_iter().take(6) {
+            s.append(&parent.id, &e).unwrap();
+        }
+
+        let child = s.branch(&parent.id, "a2", "b").unwrap();
+        // The child is still ITSELF — its meta was not clobbered by the
+        // parent's own files.
+        let child_meta = s.load_meta(&child.id).unwrap();
+        assert_eq!(child_meta.id, child.id);
+        assert_eq!(
+            child_meta.parent_session_id.as_deref(),
+            Some(parent.id.as_str())
+        );
     }
 
     #[test]

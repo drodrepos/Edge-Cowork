@@ -368,7 +368,16 @@ export function Sidebar({
       <ConfirmDialog
         open={confirmDelete !== null}
         title="Delete this task?"
-        body={`“${confirmDelete?.title ?? ""}” and everything it saved will be removed from this Mac. This can’t be undone.`}
+        // The absolute promise is only made when it is true: a task's
+        // branches carry their own copies of its history and backups, and
+        // those survive this deletion by design (the branch ruling of
+        // 2026-08-23) — so when branches exist, the dialog says so.
+        body={`“${confirmDelete?.title ?? ""}” and everything it saved will be removed from this Mac. This can’t be undone.${
+          confirmDelete != null &&
+          sessions.some((s) => s.parent_session_id === confirmDelete.id)
+            ? " Tasks branched from it keep their own copies of its history and backups."
+            : ""
+        }`}
         confirmLabel="Delete"
         onCancel={() => setConfirmDelete(null)}
         onConfirm={() => {

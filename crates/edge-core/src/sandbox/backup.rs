@@ -594,10 +594,11 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// ever applied to backup files: sessions are never GC'd.
 pub const RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
 
-/// The most a single pre-shell tree clone may copy when `clonefile(2)` is
-/// unavailable (a non-APFS or cross-volume grant). On APFS the clone is
-/// O(1) regardless of size, so this only bounds the fallback path.
-const FALLBACK_COPY_CAP: u64 = 2 * 1024 * 1024 * 1024;
+/// The most a single pre-shell tree clone — or a whole branch carry — may
+/// copy when `clonefile(2)` is unavailable (a non-APFS or cross-volume
+/// grant). On APFS the clone is O(1) regardless of size, so this only
+/// bounds the fallback path.
+pub(crate) const FALLBACK_COPY_CAP: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Delete backups older than `max_age` across every session under
 /// `sessions_dir`, plus expired command-scratch files.
@@ -860,7 +861,9 @@ fn read_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// falling back to a recursive copy across volumes or filesystems. `budget`
 /// is decremented by the bytes the fallback copies and refused past zero, so
 /// the clone can never run unbounded; clonefile ignores it (it is O(1)).
-fn clone_dir(from: &Path, to: &Path, budget: &mut u64) -> Result<(), String> {
+/// `pub(crate)` for the branch carry (`SessionStore::branch`), which clones
+/// referenced backup units into the child through this same path.
+pub(crate) fn clone_dir(from: &Path, to: &Path, budget: &mut u64) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::ffi::OsStrExt;
