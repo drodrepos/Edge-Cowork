@@ -19,6 +19,7 @@ vi.mock("@/ipc/commands", () => ({
   listSessions: vi.fn(),
   deleteSession: vi.fn(),
   createSession: vi.fn(),
+  branchSession: vi.fn(),
   attachFolder: vi.fn(),
   detachFolder: vi.fn(),
   listGrants: vi.fn(),
@@ -165,6 +166,39 @@ describe("list ordering", () => {
     expect(useAppStore.getState().sessions.map((s) => s.title)).toEqual([
       "renamed on disk",
     ]);
+  });
+});
+
+describe("branchSession", () => {
+  it("puts the child at the top of the list and returns it", async () => {
+    const child = {
+      ...meta("B", "a — branch"),
+      parent_session_id: "A",
+      branch_entry_id: "a1",
+    };
+    (api.branchSession as Mock).mockResolvedValue(child);
+    useAppStore.setState({ sessions: [meta("A", "a")] });
+
+    const returned = await useAppStore
+      .getState()
+      .branchSession("A", "a1", "a — branch");
+
+    expect(returned).toEqual(child);
+    expect(api.branchSession).toHaveBeenCalledWith("A", "a1", "a — branch");
+    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual([
+      "B",
+      "A",
+    ]);
+  });
+
+  it("leaves the list alone when the backend refuses", async () => {
+    (api.branchSession as Mock).mockRejectedValue(new Error("entry not found"));
+    useAppStore.setState({ sessions: [meta("A", "a")] });
+
+    await expect(
+      useAppStore.getState().branchSession("A", "nope", "t"),
+    ).rejects.toThrow("entry not found");
+    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual(["A"]);
   });
 });
 

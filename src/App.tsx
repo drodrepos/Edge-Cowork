@@ -75,18 +75,23 @@ export default function App() {
     return () => media.removeEventListener("change", paint);
   }, [settings?.appearance]);
 
+  // Open a task and make sure it can actually be seen: close Settings, and
+  // clear both filters — either can hide the target row (the search box by
+  // title, the profile filter by owner). Every path that lands the user on
+  // a task they asked for by name goes through here: a new task, a fresh
+  // branch, and the branch links back to a parent.
+  const revealTask = async (id: string) => {
+    await openSession(id);
+    closeSettings();
+    clearSearch.current?.();
+    setProfileFilter(null);
+  };
+
   const newTask = async () => {
     try {
       setError(null);
       const session = await createSession();
-      await openSession(session.id);
-      closeSettings();
-      // Both filters have to go, or the task just created is missing from
-      // the list it was added to: the search box hides it by title, and a
-      // profile filter set to anything but the active profile hides it by
-      // owner.
-      clearSearch.current?.();
-      setProfileFilter(null);
+      await revealTask(session.id);
     } catch (e) {
       // Silently swallowing this left the button looking dead: no task, no
       // message, nothing in the sidebar.
@@ -138,6 +143,7 @@ export default function App() {
           closeSettings();
           void openSession(id);
         }}
+        onRevealSession={(id) => void revealTask(id)}
         onNewTask={() => void newTask()}
         // The gear is a toggle: opening and closing from the same corner
         // beats a trip across the window to the X.
@@ -156,6 +162,7 @@ export default function App() {
           inert={showSettings}
           // The chip and the empty-state nudge are both about models.
           onOpenSettings={() => openSettingsAt("models")}
+          onRevealTask={(id) => void revealTask(id)}
         />
         {showSettings ? (
           <SettingsPanel

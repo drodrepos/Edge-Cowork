@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUp, Check, Cloud, Copy, Monitor, Square, X } from "lucide-react";
+import {
+  ArrowUp,
+  Check,
+  Cloud,
+  Copy,
+  GitBranch,
+  Monitor,
+  Square,
+  X,
+} from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
@@ -11,15 +20,21 @@ import {
 } from "@/stores/taskStore";
 import { EmptyState, IconButton } from "@/components/ui/primitives";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
+import { BranchDialog } from "./BranchDialog";
+import { canBranchFrom, defaultBranchTitle } from "./branching";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import "./TaskView.css";
 
 export function TaskView({
   onOpenSettings,
+  onRevealTask,
   inert = false,
 }: {
   onOpenSettings: () => void;
+  /** Opens a task wherever it is, clearing any filter that would hide it
+      — a fresh branch, or the banner's link back to the parent. */
+  onRevealTask: (id: string) => void;
   /** Set while a panel covers this view: its controls must leave the tab
       order rather than accepting keystrokes the user cannot see. */
   inert?: boolean;
@@ -46,6 +61,21 @@ export function TaskView({
   const session = useAppStore((s) =>
     s.sessions.find((meta) => meta.id === sessionId),
   );
+  const branchSession = useAppStore((s) => s.branchSession);
+  const setAppError = useAppStore((s) => s.setError);
+  // The banner's target. Absent when the parent was deleted; the link
+  // then degrades to plain words rather than a dead click.
+  const parent = useAppStore((s) =>
+    s.sessions.find((meta) => meta.id === session?.parent_session_id),
+  );
+  // The pending "Branch from here", bound at click time — the session,
+  // the entry, and the suggested title all belong to the card the user
+  // clicked, not to whatever task is open when they confirm.
+  const [branching, setBranching] = useState<{
+    sessionId: string;
+    entryId: string;
+    suggested: string;
+  } | null>(null);
 
   // Unsent text belongs to the task it was typed in: switching away must
   // neither destroy it nor carry it into another conversation.
@@ -137,6 +167,28 @@ export function TaskView({
     }
   };
 
+  const openBranchDialog = (entryId: string) => {
+    if (!sessionId) return;
+    setBranching({
+      sessionId,
+      entryId,
+      suggested: defaultBranchTitle(session?.title ?? ""),
+    });
+  };
+
+  const confirmBranch = async (title: string) => {
+    const cut = branching;
+    setBranching(null);
+    if (!cut) return;
+    try {
+      const child = await branchSession(cut.sessionId, cut.entryId, title);
+      onRevealTask(child.id);
+    } catch (e) {
+      // The dialog is gone by now, so the failure surfaces app-wide.
+      setAppError(`Could not branch this task: ${e}`);
+    }
+  };
+
   if (!sessionId) {
     return (
       <section className="ec-task" inert={inert}>
@@ -164,6 +216,23 @@ export function TaskView({
             items.length === 0 && !streaming ? " ec-task__column--empty" : ""
           }`}
         >
+          {session?.parent_session_id ? (
+            parent ? (
+              <button
+                className="ec-task__branched"
+                onClick={() => onRevealTask(parent.id)}
+              >
+                <GitBranch size={12} strokeWidth={1.75} />
+                Branched from {parent.title}
+              </button>
+            ) : (
+              <p className="ec-task__branched">
+                <GitBranch size={12} strokeWidth={1.75} />
+                Branched from a task that was deleted
+              </p>
+            )
+          ) : null}
+
           {shownItems.length === 0 && !streaming ? (
             <EmptyState title="What should we work on?">
               {model ? null : (
@@ -180,6 +249,11 @@ export function TaskView({
                 <div className="ec-msg ec-msg--user selectable">
                   {item.text}
                 </div>
+                {/* Copy only — no branch on your own messages: cutting at
+                    one would copy it into the child unanswered, so the
+                    only move left is stacking a second message under it.
+                    The useful cut is always the reply above (live run of
+                    2026-08-23). */}
                 <div className="ec-msg__tools">
                   <CopyButton text={item.text} label="Copy your message" />
                 </div>
@@ -204,13 +278,21 @@ export function TaskView({
                     <span className="ec-msg__note">Stopped</span>
                   ) : null}
                 </div>
-                {/* Copies the reply as written — markdown, not the render.
-                    Action rows are the app's own receipts, so no copy. */}
-                {item.text ? (
-                  <div className="ec-msg__tools">
+                {/* Copy takes the reply as written — markdown, not the
+                    render — and branch cuts a new task at this turn.
+                    Action rows are the app's own receipts, so no copy for
+                    them, but a settled one can still be a branch point.
+                    A turn with an open card or a running action offers no
+                    branch (canBranchFrom): the engine refuses those cuts,
+                    and the control must not promise what it won't do. */}
+                <div className="ec-msg__tools">
+                  {item.text ? (
                     <CopyButton text={item.text} label="Copy the reply" />
-                  </div>
-                ) : null}
+                  ) : null}
+                  {canBranchFrom(item.actions) ? (
+                    <BranchButton onClick={() => openBranchDialog(item.key)} />
+                  ) : null}
+                </div>
               </div>
             ),
           )}
@@ -357,7 +439,27 @@ export function TaskView({
           </div>
         </div>
       </div>
+
+      {branching ? (
+        <BranchDialog
+          defaultTitle={branching.suggested}
+          onCancel={() => setBranching(null)}
+          onConfirm={(title) => void confirmBranch(title)}
+        />
+      ) : null}
     </section>
+  );
+}
+
+function BranchButton({ onClick }: { onClick: () => void }) {
+  return (
+    <IconButton
+      icon={GitBranch}
+      iconSize={13}
+      label="Branch from here"
+      className="ec-msg__tool"
+      onClick={onClick}
+    />
   );
 }
 
@@ -409,7 +511,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       iconSize={13}
       label={label}
       title={copied ? "Copied" : "Copy"}
-      className={`ec-msg__copy${copied ? " is-copied" : ""}`}
+      className={`ec-msg__tool ec-msg__copy${copied ? " is-copied" : ""}`}
       onClick={() => void copy()}
     />
   );

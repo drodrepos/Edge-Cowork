@@ -15,7 +15,7 @@ use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, Trasher};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
-    ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, ToolResultStatus,
+    ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, StorageError, ToolResultStatus,
 };
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::trash::{TrashDetail, TrashItemKind};
@@ -6220,5 +6220,100 @@ async fn a_denied_deletion_leaves_the_file_and_carries_the_users_message() {
     assert_eq!(h.tool_status("d1"), ToolResultStatus::Denied);
     let result = h.tool_result("d1");
     assert!(result.contains("Keep it, I still need it"), "{result}");
+    h.assert_no_rejections().await;
+}
+
+/// Branching at a parked deletion card is refused: the child would hold
+/// the SAME undecided action over the same folders, and deciding it in
+/// one session falsifies the card still showing in the other (live run
+/// of 2026-08-23 — approving in the branch moved the file while the
+/// parent's card kept promising to). Only completed turns are branch
+/// points; once the card is answered, the same cut succeeds and the
+/// child carries the decided call.
+#[tokio::test]
+async fn a_parked_turn_cannot_be_branched_until_its_card_is_answered() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "d1",
+                "delete_path",
+                &json!({"paths": [g.join("old.md").to_string_lossy()], "reason": "superseded"}),
+            ),
+            MockTurn::text("Gone."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("old.md"), "0123456789").unwrap();
+
+    h.rt.send_message("remove the old draft").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert!(
+        deletion_card(&h.drain_events()).is_some(),
+        "a card was shown"
+    );
+
+    // Cut at the tool-calling assistant turn — the entry the UI's branch
+    // affordance names.
+    let cut = h
+        .entries()
+        .iter()
+        .rev()
+        .find_map(|e| e.id().map(String::from))
+        .expect("the parked turn has an id");
+    let parent_id = h.session_id.clone();
+
+    // Refused while the card is open, and the refusal leaves no trace.
+    assert!(matches!(
+        h.store.branch(&parent_id, &cut, "second try"),
+        Err(StorageError::BranchUnsettled(_))
+    ));
+    assert_eq!(h.store.list().unwrap().len(), 1, "no child was created");
+    assert!(
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::Event { .. })),
+        "no branch_created event was written"
+    );
+
+    // The card is untouched by the refusal: a rebuilt runtime re-shows
+    // it, and answering it works.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert!(
+        deletion_card(&h.drain_events()).is_some(),
+        "the card is still parked"
+    );
+    assert_eq!(
+        h.user_resolves(None, true).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(h.tool_status("d1"), ToolResultStatus::Ok);
+
+    // Settled now — the same cut branches, and the child carries the
+    // decided call: request, decision, and result, so its history replays
+    // as done rather than re-presenting the card.
+    let child = h.store.branch(&parent_id, &cut, "second try").unwrap();
+    h.session_id = child.id.clone();
+    assert_eq!(h.tool_status("d1"), ToolResultStatus::Ok);
+    let copied = h.entries();
+    assert!(
+        copied
+            .iter()
+            .any(|e| matches!(e, SessionEntry::ApprovalDecision { .. })),
+        "the decision rode along: {copied:?}"
+    );
+    // A runtime rebuilt from the child's log parks nothing.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.resume().await.unwrap(), SessionStatus::Idle);
+    assert!(
+        deletion_card(&h.drain_events()).is_none(),
+        "no card re-appears in the child"
+    );
     h.assert_no_rejections().await;
 }

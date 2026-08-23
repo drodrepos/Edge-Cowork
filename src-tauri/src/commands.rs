@@ -113,6 +113,22 @@ pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResu
     Ok(state.sessions.delete(&session_id)?)
 }
 
+/// Branch: a new session holding the parent's history up to and including
+/// `entry_id`, linked back to it. On a blocking thread for the same reason
+/// as [`get_transcript`] — it reads (and copies) the whole parent log.
+#[tauri::command]
+pub async fn branch_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    entry_id: String,
+    title: String,
+) -> AppResult<SessionMeta> {
+    let sessions = state.sessions.clone();
+    tokio::task::spawn_blocking(move || Ok(sessions.branch(&session_id, &entry_id, &title)?))
+        .await
+        .map_err(join_err)?
+}
+
 /// Read a session's full log. On a blocking thread because transcripts grow
 /// without bound and this runs on every session open — a synchronous command
 /// would do that file read on the main thread.

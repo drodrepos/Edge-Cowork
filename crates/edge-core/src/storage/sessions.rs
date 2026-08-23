@@ -91,6 +91,8 @@ pub enum StorageError {
     NotFound(String),
     #[error("entry {0} not found in session")]
     EntryNotFound(String),
+    #[error("that turn is still waiting on its actions")]
+    BranchUnsettled(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -331,6 +333,13 @@ pub struct SessionStore {
     /// or detaches folders; without this, each writer saves its own stale
     /// copy and silently undoes the other's change.
     meta_lock: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Serializes appends (shared across clones). Two log writers exist
+    /// since branching: the runtime appending mid-run, and `branch()`
+    /// stamping a `branch_created` event into the PARENT's log — which can
+    /// be that very run's. Unserialized, `discard_torn_tail` could read
+    /// the other writer's half-flushed line as a crash artifact and
+    /// truncate it out from under them.
+    log_lock: std::sync::Arc<std::sync::Mutex<()>>,
 }
 
 impl SessionStore {
@@ -338,6 +347,7 @@ impl SessionStore {
         Self {
             root,
             meta_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
+            log_lock: std::sync::Arc::new(std::sync::Mutex::new(())),
         }
     }
 
@@ -495,6 +505,10 @@ impl SessionStore {
     /// onto it would fuse the two into one unparseable line, silently losing
     /// the new entry and eventually making the whole log unreadable.
     pub fn append(&self, id: &str, entry: &SessionEntry) -> Result<(), StorageError> {
+        // One appender at a time (see log_lock). A poisoned lock means a
+        // writer panicked; the log itself is still line-coherent, recover.
+        let lock = std::sync::Arc::clone(&self.log_lock);
+        let _one_writer = lock.lock().unwrap_or_else(|p| p.into_inner());
         self.discard_torn_tail(id)?;
         let mut line = serde_json::to_vec(entry)?;
         line.push(b'\n');
@@ -716,7 +730,12 @@ impl SessionStore {
     /// session that records its parent. If the branch point is an assistant
     /// entry with tool calls, the bookkeeping entries that belong to those
     /// calls (tool results, approval request/decision) are carried along so
-    /// the copied log replays to a valid wire history.
+    /// the copied log replays to a valid wire history. A turn whose calls
+    /// lack a recorded outcome — a parked card, a still-running action — is
+    /// refused ([`StorageError::BranchUnsettled`]): only completed turns
+    /// are branch points. The parent's log gains a `branch_created` event
+    /// recording the cut (best-effort — the child is already complete when
+    /// it is written).
     pub fn branch(
         &self,
         parent_id: &str,
@@ -760,13 +779,34 @@ impl SessionStore {
         if let SessionEntry::Assistant { tool_calls, .. } = &entries[cut] {
             let call_ids: Vec<&str> = tool_calls.iter().map(|c| c.id.as_str()).collect();
             if !call_ids.is_empty() {
+                // Which of the cut's calls have a recorded outcome. Scoped
+                // to the carried window, not the whole log — models reuse
+                // call ids, and a later turn's result must not vouch for
+                // this one.
+                let mut settled: Vec<&str> = Vec::new();
                 for (offset, e) in entries[cut + 1..].iter().enumerate() {
                     let belongs = match e {
-                        SessionEntry::Tool { call_id, .. } => call_ids.contains(&call_id.as_str()),
+                        SessionEntry::Tool { call_id, .. } => {
+                            let ours = call_ids.contains(&call_id.as_str());
+                            if ours {
+                                settled.push(call_id.as_str());
+                            }
+                            ours
+                        }
                         SessionEntry::ApprovalRequest { call_id, .. } => {
                             call_ids.contains(&call_id.as_str())
                         }
                         SessionEntry::ApprovalDecision { .. } => true, // follows its request
+                        // Events are the parent's own history (an earlier
+                        // branch cut, a rename), not the calls' bookkeeping:
+                        // not carried, but not a barrier either. Branching at
+                        // a parked card writes branch_created between the
+                        // request and its eventual decision, and treating
+                        // that as the end of the bookkeeping would strand
+                        // the decision outside every later branch — whose
+                        // child would then re-present an answered card and
+                        // re-run its call on approval.
+                        SessionEntry::Event { .. } => continue,
                         _ => false,
                     };
                     if belongs {
@@ -774,6 +814,16 @@ impl SessionStore {
                     } else {
                         break;
                     }
+                }
+                // A turn is a branch point only once every action it
+                // announced has an outcome on record. Cutting at a turn
+                // whose card is still open would put the SAME undecided
+                // action live in two sessions over the same folders —
+                // deciding it in one falsifies the card still showing in
+                // the other (live run of 2026-08-23). Refused before
+                // anything is created.
+                if call_ids.iter().any(|id| !settled.contains(id)) {
+                    return Err(StorageError::BranchUnsettled(entry_id.to_string()));
                 }
             }
         }
@@ -811,6 +861,28 @@ impl SessionStore {
             buf.push(b'\n');
         }
         fs::write(self.log_path(&meta.id), buf)?;
+
+        // The parent's own record of the cut — the log is the record of
+        // what happened, and a branch happened here. Best-effort: the
+        // child is complete at this point, and failing the whole call for
+        // its bookkeeping would invite a retry that creates a second child.
+        let event = SessionEntry::Event {
+            kind: "branch_created".into(),
+            ts: now_ms(),
+            data: serde_json::json!({
+                "child_id": meta.id,
+                "entry_id": entry_id,
+                "title": title,
+            }),
+        };
+        if let Err(e) = self.append(parent_id, &event) {
+            tracing::warn!(
+                session = parent_id,
+                error = %e,
+                "branch created, but the parent log could not record it"
+            );
+        }
+
         // The disk keeps the raw inherited stamp; the caller, like every
         // reader, sees the clamped view.
         let mut meta = meta;
@@ -1511,8 +1583,151 @@ mod tests {
         assert_eq!(copied.len(), 6);
         assert_eq!(copied.last().unwrap().id(), Some("a2"));
 
-        // Parent untouched.
-        assert_eq!(s.entries(&parent.id).unwrap().len(), 7);
+        // The parent's history is untouched; its log gains exactly one
+        // entry — the record of the cut.
+        let parent_entries = s.entries(&parent.id).unwrap();
+        assert_eq!(parent_entries.len(), 8);
+        assert_eq!(&parent_entries[..7], sample_entries().as_slice());
+        assert!(matches!(
+            parent_entries.last().unwrap(),
+            SessionEntry::Event { kind, .. } if kind == "branch_created"
+        ));
+    }
+
+    /// The cut is recorded where it happened: a `branch_created` event in
+    /// the parent's log naming the child, the entry, and the title. The
+    /// child's own log stays a clean copy — its provenance lives in meta.
+    #[test]
+    fn branching_records_the_cut_in_the_parents_log() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        for e in sample_entries() {
+            s.append(&parent.id, &e).unwrap();
+        }
+        let branch = s.branch(&parent.id, "a2", "second try").unwrap();
+
+        let recorded = s
+            .entries(&parent.id)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                SessionEntry::Event { kind, data, .. } if kind == "branch_created" => Some(data),
+                _ => None,
+            })
+            .expect("the parent log records the cut");
+        assert_eq!(recorded["child_id"], branch.id.as_str());
+        assert_eq!(recorded["entry_id"], "a2");
+        assert_eq!(recorded["title"], "second try");
+
+        assert!(
+            !s.entries(&branch.id)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SessionEntry::Event { kind, .. } if kind == "branch_created")),
+            "the child log does not carry the parent's cut record"
+        );
+    }
+
+    /// A branch cut at an EARLIER entry while a later turn sits parked
+    /// writes branch_created between that turn's approval request and its
+    /// eventual decision. A later branch at the turn itself must still
+    /// carry the decision and result — an event is the parent's own
+    /// history, not the end of the calls' bookkeeping — or that child
+    /// would re-present an answered card and re-run its call on approval.
+    #[test]
+    fn an_interleaved_event_does_not_end_the_bookkeeping_carry() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        // The parked prefix: user, tool-calling assistant, its request.
+        for e in sample_entries().into_iter().take(3) {
+            s.append(&parent.id, &e).unwrap();
+        }
+        // A branch cut elsewhere interposed its event while this turn was
+        // parked…
+        s.append(
+            &parent.id,
+            &SessionEntry::Event {
+                kind: "branch_created".into(),
+                ts: 9,
+                data: json!({"child_id": "elsewhere", "entry_id": "u1", "title": "b"}),
+            },
+        )
+        .unwrap();
+        // …and the approval then landed: decision and result AFTER the
+        // event.
+        for e in sample_entries().into_iter().skip(3).take(2) {
+            s.append(&parent.id, &e).unwrap();
+        }
+
+        let child = s.branch(&parent.id, "a1", "resolved child").unwrap();
+        let copied = s.entries(&child.id).unwrap();
+        assert_eq!(
+            copied.len(),
+            5,
+            "u1, a1, request, decision, result — no event: {copied:?}"
+        );
+        assert!(
+            matches!(copied.last().unwrap(), SessionEntry::Tool { call_id, .. } if call_id == "call_1"),
+            "the call's result rode along past the interleaved event"
+        );
+        assert!(
+            copied
+                .iter()
+                .any(|e| matches!(e, SessionEntry::ApprovalDecision { .. })),
+            "the decision rode along too"
+        );
+    }
+
+    /// Only completed turns are branch points: a turn whose card is still
+    /// open (or whose approved call has no result yet) is refused, and the
+    /// refusal leaves no trace — no child, no branch_created event. Two
+    /// sessions holding the SAME undecided action over the same folders
+    /// would falsify each other's cards (live run of 2026-08-23).
+    #[test]
+    fn branch_at_a_turn_with_unsettled_actions_is_refused() {
+        let (_g, s) = store();
+        let parent = s
+            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .unwrap();
+        // u1, a1 (calls call_1), its approval request — card open.
+        for e in sample_entries().into_iter().take(3) {
+            s.append(&parent.id, &e).unwrap();
+        }
+        assert!(matches!(
+            s.branch(&parent.id, "a1", "b"),
+            Err(StorageError::BranchUnsettled(_))
+        ));
+
+        // Decided but not yet executed (the crash window): the outcome is
+        // unknown, so still refused.
+        for e in sample_entries().into_iter().skip(3).take(1) {
+            s.append(&parent.id, &e).unwrap();
+        }
+        assert!(matches!(
+            s.branch(&parent.id, "a1", "b"),
+            Err(StorageError::BranchUnsettled(_))
+        ));
+
+        // The refusals left nothing behind.
+        assert_eq!(s.list().unwrap().len(), 1, "no child was created");
+        assert!(
+            !s.entries(&parent.id)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SessionEntry::Event { .. })),
+            "no branch_created event was written"
+        );
+
+        // The result lands; the same cut now branches.
+        for e in sample_entries().into_iter().skip(4).take(1) {
+            s.append(&parent.id, &e).unwrap();
+        }
+        let child = s.branch(&parent.id, "a1", "b").unwrap();
+        assert_eq!(s.entries(&child.id).unwrap().len(), 5);
     }
 
     #[test]

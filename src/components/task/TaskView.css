@@ -95,21 +95,23 @@
    rather than removing one: tearing an animation off mid-flight is what
    left WebKit holding stale fully-visible pixels.
 
-   Sizing/colors ride on .ec-icon-btn (CopyButton renders IconButton); only
-   the smaller box, the quieter idle color, and the reveal states live here. */
-.ec-msg__copy {
+   Sizing/colors ride on .ec-icon-btn (every tools-row control renders
+   IconButton); only the smaller box, the quieter idle color, and the
+   reveal states live here. .ec-msg__tool is the shared reveal — copy and
+   branch flash and pause as one set. */
+.ec-msg__tool {
   width: 21px;
   height: 21px;
   color: var(--text-tertiary);
   opacity: 0;
-  animation: ec-copy-rest 1ms linear;
+  animation: ec-tool-rest 1ms linear;
 }
-@keyframes ec-copy-rest {
+@keyframes ec-tool-rest {
   to {
     opacity: 0;
   }
 }
-@keyframes ec-copy-flash {
+@keyframes ec-tool-flash {
   0% {
     opacity: 0;
   }
@@ -123,8 +125,8 @@
     opacity: 0;
   }
 }
-.ec-msg-group:hover .ec-msg__copy {
-  animation: ec-copy-flash 1.6s ease;
+.ec-msg-group:hover .ec-msg__tool {
+  animation: ec-tool-flash 1.6s ease;
 }
 /* Aiming at the control, keyboard focus, and the copied check keep it up.
    Pausing — rather than switching animations — means leaving the control
@@ -132,14 +134,29 @@
    and with no flash running (a completed one, or keyboard focus arriving
    cold) the static opacity applies. The .ec-msg__tools prefix lifts these
    to the flash rule's specificity so file order decides. */
-.ec-msg__tools .ec-msg__copy:hover,
-.ec-msg__tools .ec-msg__copy:focus-visible,
-.ec-msg__tools .ec-msg__copy.is-copied {
+.ec-msg__tools .ec-msg__tool:hover,
+.ec-msg__tools .ec-msg__tool:focus-visible,
+.ec-msg__tools .ec-msg__tool.is-copied {
   opacity: 1;
   animation-play-state: paused;
 }
 .ec-msg__copy.is-copied {
   color: var(--text-primary);
+}
+
+/* Where this task came from: the line above a branch's first message,
+   linking back to its parent. Receipt voice — context, not content. */
+.ec-task__branched {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 var(--s4);
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+button.ec-task__branched:hover {
+  color: var(--text-secondary);
+  text-decoration: underline;
 }
 
 .ec-prose > :first-child {

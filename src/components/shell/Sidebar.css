@@ -167,6 +167,24 @@
   user-select: text;
 }
 
+/* The branch marker sits between title and menu: always visible, quiet.
+   It says what the row IS (a cut from another task), so it never hides
+   behind hover the way the actions menu does. */
+.ec-session__branch {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+button.ec-session__branch:hover {
+  color: var(--text-secondary);
+}
+/* The parent is gone: still a branch, no longer a link. */
+.ec-session__branch--gone {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  opacity: 0.6;
+}
+
 .ec-session__menu {
   opacity: 0;
   flex-shrink: 0;

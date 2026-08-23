@@ -34,6 +34,7 @@ pub fn run() {
             commands::create_session,
             commands::rename_session,
             commands::delete_session,
+            commands::branch_session,
             commands::get_transcript,
             commands::send_message,
             commands::run_turn,

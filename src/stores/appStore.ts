@@ -42,6 +42,12 @@ interface AppStore {
   setAppearance: (appearance: Appearance) => Promise<void>;
   refreshSessions: () => Promise<void>;
   createSession: () => Promise<SessionMeta>;
+  /** Cut a new task from a session's history at one of its entries. */
+  branchSession: (
+    sessionId: string,
+    entryId: string,
+    title: string,
+  ) => Promise<SessionMeta>;
   renameSession: (id: string, title: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   setProfileFilter: (profileId: string | null) => void;
@@ -116,6 +122,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
   createSession: async () => {
     const session = await api.createSession();
     listEpoch += 1; // invalidate any scan started before this task existed
+    set({ sessions: [session, ...get().sessions] });
+    return session;
+  },
+
+  branchSession: async (sessionId, entryId, title) => {
+    const session = await api.branchSession(sessionId, entryId, title);
+    listEpoch += 1;
     set({ sessions: [session, ...get().sessions] });
     return session;
   },

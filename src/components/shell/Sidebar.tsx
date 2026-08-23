@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import {
   Check,
+  GitBranch,
   MessageSquarePlus,
   MoreHorizontal,
   Search,
@@ -17,6 +18,7 @@ import "./Sidebar.css";
 export function Sidebar({
   activeSessionId,
   onOpenSession,
+  onRevealSession,
   onNewTask,
   onOpenSettings,
   onManageProfiles,
@@ -24,6 +26,9 @@ export function Sidebar({
 }: {
   activeSessionId: string | null;
   onOpenSession: (id: string) => void;
+  /** Opens a task the current filters might hide — the branch glyph's
+      walk to a parent that a search or profile filter has filtered out. */
+  onRevealSession: (id: string) => void;
   onNewTask: () => void;
   onOpenSettings: () => void;
   /** Opens Settings on the Profiles pane, not wherever it last was. */
@@ -171,112 +176,141 @@ export function Sidebar({
             {sessions.length === 0 ? "No tasks yet." : "No tasks match."}
           </p>
         ) : (
-          visible.map((session) => (
-            <div
-              key={session.id}
-              className={`ec-session${session.id === activeSessionId ? " is-active" : ""}`}
-            >
-              {renamingId === session.id ? (
-                <input
-                  className="ec-session__rename"
-                  // Focus is taken in a layout effect, not with autoFocus:
-                  // the Radix menu restores focus to its trigger *after*
-                  // this input mounts, which blurred it instantly and
-                  // committed the rename before a key could be pressed.
-                  ref={renameRef}
-                  value={draftTitle}
-                  onChange={(e) => setDraftTitle(e.target.value)}
-                  onBlur={() => commitRename(session.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") commitRename(session.id);
-                    if (e.key === "Escape") {
-                      // Claim the key so the window-level handler does not
-                      // also close Settings behind this field.
-                      e.preventDefault();
-                      e.stopPropagation();
-                      cancelRename();
-                    }
-                  }}
-                />
-              ) : (
-                <button
-                  className="ec-session__open"
-                  onClick={() => onOpenSession(session.id)}
-                >
-                  <span className="ec-session__title">{session.title}</span>
-                  {/* Which profile a task belongs to only matters when the
-                      list is mixing them together. */}
-                  {!profileFilter && profiles.length > 1 ? (
-                    <span className="ec-session__badge">
-                      {profileName(session.profile_id)}
-                    </span>
-                  ) : null}
-                </button>
-              )}
-
-              <Menu.Root>
-                <Menu.Trigger asChild>
-                  <IconButton
-                    icon={MoreHorizontal}
-                    label={`Actions for ${session.title}`}
-                    className="ec-session__menu"
-                  />
-                </Menu.Trigger>
-                <Menu.Portal>
-                  <Menu.Content
-                    className="ec-menu"
-                    align="end"
-                    sideOffset={4}
-                    // Suppress Radix's trigger-refocus only when an item was
-                    // chosen — those paths move focus deliberately (the
-                    // rename input, the confirm dialog) and the restore would
-                    // yank it back. Dismissing with Escape or a click outside
-                    // still returns focus to the trigger, so keyboard users
-                    // do not get dropped to the top of the document.
-                    onCloseAutoFocus={(e) => {
-                      if (!selectedRef.current) return;
-                      selectedRef.current = false;
-                      e.preventDefault();
+          visible.map((session) => {
+            // Bound outside the JSX so the click handler keeps the
+            // narrowing.
+            const parentId = session.parent_session_id ?? null;
+            const parentExists =
+              parentId != null && sessions.some((s) => s.id === parentId);
+            return (
+              <div
+                key={session.id}
+                className={`ec-session${session.id === activeSessionId ? " is-active" : ""}`}
+              >
+                {renamingId === session.id ? (
+                  <input
+                    className="ec-session__rename"
+                    // Focus is taken in a layout effect, not with autoFocus:
+                    // the Radix menu restores focus to its trigger *after*
+                    // this input mounts, which blurred it instantly and
+                    // committed the rename before a key could be pressed.
+                    ref={renameRef}
+                    value={draftTitle}
+                    onChange={(e) => setDraftTitle(e.target.value)}
+                    onBlur={() => commitRename(session.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitRename(session.id);
+                      if (e.key === "Escape") {
+                        // Claim the key so the window-level handler does not
+                        // also close Settings behind this field.
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancelRename();
+                      }
                     }}
+                  />
+                ) : (
+                  <button
+                    className="ec-session__open"
+                    onClick={() => onOpenSession(session.id)}
                   >
-                    <Menu.Item
-                      className="ec-menu__item"
-                      onSelect={() => {
-                        selectedRef.current = true;
-                        setRenamingId(session.id);
-                        setDraftTitle(session.title);
+                    <span className="ec-session__title">{session.title}</span>
+                    {/* Which profile a task belongs to only matters when the
+                      list is mixing them together. */}
+                    {!profileFilter && profiles.length > 1 ? (
+                      <span className="ec-session__badge">
+                        {profileName(session.profile_id)}
+                      </span>
+                    ) : null}
+                  </button>
+                )}
+
+                {/* The branch marker: this task was cut from another. Always
+                  visible — it says what the row IS, unlike the hover-only
+                  actions menu — and clicking it walks to the parent. */}
+                {parentId != null ? (
+                  parentExists ? (
+                    <IconButton
+                      icon={GitBranch}
+                      iconSize={12}
+                      label="Open the task this was branched from"
+                      className="ec-session__branch"
+                      onClick={() => onRevealSession(parentId)}
+                    />
+                  ) : (
+                    <span
+                      className="ec-session__branch ec-session__branch--gone"
+                      title="Branched from a task that was deleted"
+                    >
+                      <GitBranch size={12} strokeWidth={1.75} />
+                    </span>
+                  )
+                ) : null}
+
+                <Menu.Root>
+                  <Menu.Trigger asChild>
+                    <IconButton
+                      icon={MoreHorizontal}
+                      label={`Actions for ${session.title}`}
+                      className="ec-session__menu"
+                    />
+                  </Menu.Trigger>
+                  <Menu.Portal>
+                    <Menu.Content
+                      className="ec-menu"
+                      align="end"
+                      sideOffset={4}
+                      // Suppress Radix's trigger-refocus only when an item was
+                      // chosen — those paths move focus deliberately (the
+                      // rename input, the confirm dialog) and the restore would
+                      // yank it back. Dismissing with Escape or a click outside
+                      // still returns focus to the trigger, so keyboard users
+                      // do not get dropped to the top of the document.
+                      onCloseAutoFocus={(e) => {
+                        if (!selectedRef.current) return;
+                        selectedRef.current = false;
+                        e.preventDefault();
                       }}
                     >
-                      Rename
-                    </Menu.Item>
-                    <Menu.Item
-                      className="ec-menu__item"
-                      onSelect={() => {
-                        selectedRef.current = true;
-                        // Restore is Finder-level by design: copy the file
-                        // back out of the folder this opens. A failure must
-                        // say so — a silent no-op reads as "backups gone".
-                        void api
-                          .revealBackups(session.id)
-                          .catch((e) => setError(String(e)));
-                      }}
-                    >
-                      Show file backups
-                    </Menu.Item>
-                    <Menu.Item
-                      className="ec-menu__item is-danger"
-                      onSelect={() => {
-                        selectedRef.current = true;
-                        setConfirmDelete(session);
-                      }}
-                    >
-                      Delete…
-                    </Menu.Item>
-                  </Menu.Content>
-                </Menu.Portal>
-              </Menu.Root>
-            </div>
-          ))
+                      <Menu.Item
+                        className="ec-menu__item"
+                        onSelect={() => {
+                          selectedRef.current = true;
+                          setRenamingId(session.id);
+                          setDraftTitle(session.title);
+                        }}
+                      >
+                        Rename
+                      </Menu.Item>
+                      <Menu.Item
+                        className="ec-menu__item"
+                        onSelect={() => {
+                          selectedRef.current = true;
+                          // Restore is Finder-level by design: copy the file
+                          // back out of the folder this opens. A failure must
+                          // say so — a silent no-op reads as "backups gone".
+                          void api
+                            .revealBackups(session.id)
+                            .catch((e) => setError(String(e)));
+                        }}
+                      >
+                        Show file backups
+                      </Menu.Item>
+                      <Menu.Item
+                        className="ec-menu__item is-danger"
+                        onSelect={() => {
+                          selectedRef.current = true;
+                          setConfirmDelete(session);
+                        }}
+                      >
+                        Delete…
+                      </Menu.Item>
+                    </Menu.Content>
+                  </Menu.Portal>
+                </Menu.Root>
+              </div>
+            );
+          })
         )}
       </nav>
 

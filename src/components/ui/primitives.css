@@ -163,6 +163,13 @@ textarea.ec-input {
 .ec-dialog__danger {
   color: var(--danger);
 }
+/* A dialog's one text field (the branch title), full width above the
+   actions. */
+.ec-dialog__input {
+  display: block;
+  width: 100%;
+  margin: 0 0 var(--s4);
+}
 .ec-dialog__actions {
   display: flex;
   justify-content: flex-end;

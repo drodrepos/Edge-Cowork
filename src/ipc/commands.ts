@@ -40,6 +40,12 @@ export const renameSession = (sessionId: string, title: string) =>
 export const deleteSession = (sessionId: string) =>
   invoke<void>("delete_session", { sessionId });
 
+export const branchSession = (
+  sessionId: string,
+  entryId: string,
+  title: string,
+) => invoke<SessionMeta>("branch_session", { sessionId, entryId, title });
+
 export const getTranscript = (sessionId: string) =>
   invoke<SessionEntry[]>("get_transcript", { sessionId });
 
