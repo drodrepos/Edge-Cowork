@@ -14,7 +14,7 @@ use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::profiles::Profile;
-use edge_core::storage::projects::{self, Project};
+use edge_core::storage::projects::{self, DamagedProject, Project, ProjectsListing};
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
 use edge_core::tools::interaction::AskUserArgs;
@@ -48,15 +48,24 @@ fn validate_working_folder(state: &State<'_, AppState>, path: &str) -> AppResult
             "“{path}” isn't a folder — only folders can be working folders."
         )));
     }
-    let data_root =
-        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
-    if canonical.starts_with(&data_root) || data_root.starts_with(&canonical) {
+    if overlaps_data_root(state, &canonical)? {
         return Err(AppError::Message(format!(
             "“{path}” contains Edge Cowork's own data, so it can't be a working folder. \
              Choose a more specific folder."
         )));
     }
     Ok(canonical.to_string_lossy().into_owned())
+}
+
+/// Whether `canonical` contains, or is inside, the app's own data root.
+/// Checked when a folder is granted AND at every run (`build_runtime`):
+/// a grant that was fine when it was made can contain the data root
+/// later — the dev data dir moved under a granted repo, say — and nothing
+/// else re-checks stored grants (fix-round review).
+fn overlaps_data_root(state: &State<'_, AppState>, canonical: &std::path::Path) -> AppResult<bool> {
+    let data_root =
+        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
+    Ok(canonical.starts_with(&data_root) || data_root.starts_with(canonical))
 }
 
 /// Everything the frontend needs on first paint, in one round trip.
@@ -66,6 +75,9 @@ pub struct Bootstrap {
     pub settings: AppSettings,
     pub profiles: Vec<Profile>,
     pub projects: Vec<Project>,
+    /// Project folders whose file could not be read — shown so they can
+    /// be removed, never silently skipped.
+    pub damaged_projects: Vec<DamagedProject>,
     pub sessions: Vec<SessionMeta>,
     /// Persistent folder grants, most recently used first.
     pub grants: Vec<GrantRecord>,
@@ -75,10 +87,12 @@ pub struct Bootstrap {
 
 #[tauri::command]
 pub fn get_bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
+    let listing = projects::scan(&state.root)?;
     Ok(Bootstrap {
         settings: state.settings()?,
         profiles: state.profiles()?,
-        projects: projects::list(&state.root)?,
+        projects: listing.projects,
+        damaged_projects: listing.damaged,
         sessions: state.sessions.list()?,
         grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
@@ -133,9 +147,14 @@ pub fn create_session(
             let project = projects::get(&state.root, id)?;
             for folder in &project.grants {
                 if !std::path::Path::new(folder).is_dir() {
+                    // Both exits are named: fix the project, or step out
+                    // of it — with a project window open, the sidebar's
+                    // New task creates in that project too (user ruling),
+                    // so this must not read as a wall (fix-round review).
                     return Err(AppError::Message(format!(
                         "A folder in the “{}” project no longer exists: {folder}. \
-                         Fix the project's folders (its Edit button) before starting new tasks in it.",
+                         Fix the project's folders (its Edit button) before starting new tasks in it, \
+                         or close the project window to start a task outside it.",
                         project.name
                     )));
                 }
@@ -417,6 +436,16 @@ fn build_runtime(
                  Restore it, or remove it from the task's folders."
             )));
         }
+        // Re-checked at every run, not only at grant time: the boundary
+        // this sandbox is made of must never be inside it.
+        let canonical = std::fs::canonicalize(folder)
+            .map_err(|e| AppError::Message(format!("“{folder}” can't be used: {e}")))?;
+        if overlaps_data_root(state, &canonical)? {
+            return Err(AppError::Message(format!(
+                "A working folder for this task contains Edge Cowork's own data: {folder}. \
+                 Remove it from the task's folders — and from its project, if it came from one."
+            )));
+        }
     }
     let guard = PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
         .map_err(|e| AppError::Message(e.to_string()))?;
@@ -436,6 +465,31 @@ fn build_runtime(
         trasher: Arc::new(SystemTrasher),
         backup,
         tmp_dir,
+    };
+
+    // Same rule as the profile: the session's own project. A DELETED
+    // project simply stops contributing (its delete dialog said so); a
+    // project whose file cannot be READ is different — running without
+    // its standing instructions would silently drop rules like "never
+    // touch X", so that run refuses by name (fix-round review).
+    let project_instructions = match meta.project_id.as_deref() {
+        None => String::new(),
+        Some(id) => match projects::get(&state.root, id) {
+            Ok(project) => project.effective_instructions(),
+            Err(sessions::StorageError::NotFound(_)) => String::new(),
+            Err(e) => {
+                // Plain remedy first, file path for anyone repairing it,
+                // parser detail last (live run, 2026-08-23: the detail
+                // led, and "the project's file" named nothing).
+                let file = state.root.project_dir(id).join("project.json");
+                return Err(AppError::Message(format!(
+                    "This task's project can't be read, so its instructions can't be applied. \
+                     It appears in the sidebar's Projects list as an unreadable project — remove it there \
+                     to keep working (its tasks stay), or repair its file: {} ({e}).",
+                    file.display()
+                )));
+            }
+        },
     };
 
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -459,14 +513,7 @@ fn build_runtime(
                 .find(|p| p.id == meta.profile_id)
                 .map(|p| p.effective_instructions())
                 .unwrap_or_default(),
-            // Same rule for the project — and a deleted project simply
-            // stops contributing (the delete dialog says so).
-            project_instructions: meta
-                .project_id
-                .as_deref()
-                .and_then(|id| projects::get(&state.root, id).ok())
-                .map(|p| p.effective_instructions())
-                .unwrap_or_default(),
+            project_instructions,
         },
         events,
     )?)
@@ -480,7 +527,10 @@ fn build_runtime(
 /// rules as attaching a folder to a task, and stored canonical — the
 /// project's folders become new tasks' sandboxes verbatim.
 #[tauri::command]
-pub fn save_project(state: State<'_, AppState>, mut project: Project) -> AppResult<Vec<Project>> {
+pub fn save_project(
+    state: State<'_, AppState>,
+    mut project: Project,
+) -> AppResult<ProjectsListing> {
     // Folders already stored on the project pass through verbatim — they
     // were vetted when they were added, and re-vetting them here let a
     // temporarily unmounted volume block an unrelated rename (unit
@@ -502,7 +552,7 @@ pub fn save_project(state: State<'_, AppState>, mut project: Project) -> AppResu
     }
     project.grants = grants;
     projects::save(&state.root, &project)?;
-    Ok(projects::list(&state.root)?)
+    Ok(projects::scan(&state.root)?)
 }
 
 /// Delete a project. Its tasks stay — history intact, their `project_id`
@@ -510,9 +560,15 @@ pub fn save_project(state: State<'_, AppState>, mut project: Project) -> AppResu
 /// project's instructions. The UI's dialog states exactly that (user
 /// ruling, 2026-08-23).
 #[tauri::command]
-pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<Vec<Project>> {
+pub fn delete_project(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> AppResult<ProjectsListing> {
+    // Works for a damaged project too — the id gate and the directory
+    // are all deletion needs, so the sidebar's "unreadable project" row
+    // can remove it.
     projects::delete(&state.root, &project_id)?;
-    Ok(projects::list(&state.root)?)
+    Ok(projects::scan(&state.root)?)
 }
 
 // ------------------------------------------------------------- profiles

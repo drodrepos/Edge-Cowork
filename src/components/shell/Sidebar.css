@@ -104,6 +104,21 @@
 .ec-projects__new:hover {
   color: var(--text-primary);
 }
+
+/* A project whose file cannot be read: named for what it is, in the
+   quiet voice, with its Remove always visible — the row exists to be
+   acted on. */
+.ec-projects__damaged .ec-session__title {
+  color: var(--text-tertiary);
+  font-style: italic;
+}
+.ec-projects__remove {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+.ec-projects__remove:hover {
+  color: var(--danger);
+}
 /* These sit on the desk permanently — secondary, not tertiary. */
 .ec-sidebar__caption {
   font-size: 11px;

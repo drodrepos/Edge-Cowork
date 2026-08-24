@@ -158,14 +158,24 @@ export function Sidebar({
           <Search size={13} strokeWidth={1.75} />
           <input
             value={query}
-            placeholder="Search tasks"
+            placeholder="Search tasks and projects"
             onChange={(e) => setQuery(e.target.value)}
-            aria-label="Search tasks"
+            onKeyDown={(e) => {
+              // Escape clears a search the conventional way and claims
+              // the key — unclaimed, it closes an open project window
+              // instead (fix-round review). An empty field lets it
+              // fall through.
+              if (e.key === "Escape" && query) {
+                e.preventDefault();
+                setQuery("");
+              }
+            }}
+            aria-label="Search tasks and projects"
           />
         </div>
       ) : null}
 
-      <ProjectsSection onOpenProject={onOpenProject} />
+      <ProjectsSection onOpenProject={onOpenProject} query={query} />
 
       <div className="ec-sidebar__section">
         <span className="ec-sidebar__caption">Recents</span>

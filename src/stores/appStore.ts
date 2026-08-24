@@ -11,6 +11,7 @@ import { useTaskStore } from "@/stores/taskStore";
 import type {
   Appearance,
   AppSettings,
+  DamagedProject,
   GrantRecord,
   ModelConfig,
   PermissionMode,
@@ -32,6 +33,9 @@ interface AppStore {
   settings: AppSettings | null;
   profiles: Profile[];
   projects: Project[];
+  /** Project folders whose file could not be read: shown in the sidebar
+      with a Remove control, never silently skipped. */
+  damagedProjects: DamagedProject[];
   sessions: SessionMeta[];
   /** Persistent folder grants, most recently used first. */
   grants: GrantRecord[];
@@ -83,6 +87,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   settings: null,
   profiles: [],
   projects: [],
+  damagedProjects: [],
   sessions: [],
   grants: [],
   activeProfileId: "",
@@ -98,6 +103,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       settings: data.settings,
       profiles: data.profiles,
       projects: data.projects,
+      damagedProjects: data.damagedProjects,
       sessions: data.sessions,
       grants: data.grants,
       activeProfileId: data.activeProfileId,
@@ -138,15 +144,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
     return session;
   },
 
-  saveProject: async (project) =>
-    set({ projects: await api.saveProject(project) }),
+  saveProject: async (project) => {
+    const listing = await api.saveProject(project);
+    set({ projects: listing.projects, damagedProjects: listing.damaged });
+  },
 
   deleteProject: async (projectId) => {
-    const projects = await api.deleteProject(projectId);
+    const listing = await api.deleteProject(projectId);
     // A window showing a deleted project would be a view of nothing; the
     // main area falls back to the open task.
     set({
-      projects,
+      projects: listing.projects,
+      damagedProjects: listing.damaged,
       openProjectId:
         get().openProjectId === projectId ? null : get().openProjectId,
     });

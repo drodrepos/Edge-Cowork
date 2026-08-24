@@ -461,6 +461,7 @@ impl SessionStore {
     /// touch, destroying on disk the evidence the v1.0 flip's refusal
     /// will need (tenth round).
     fn load_meta_raw(&self, id: &str) -> Result<SessionMeta, StorageError> {
+        Self::checked_id(id)?;
         let path = self.meta_path(id);
         let bytes = fs::read(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
         Ok(serde_json::from_slice(&bytes)?)
@@ -494,10 +495,20 @@ impl SessionStore {
         let mut out = Vec::new();
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            if entry.file_type()?.is_dir()
-                && let Ok(meta) = self.load_meta(&entry.file_name().to_string_lossy())
-            {
-                out.push(meta);
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            // A damaged session must not take the sidebar (or boot) down
+            // with it: skipped here, with a warning, and loud the moment
+            // it is opened — load_meta reports the real error then. Same
+            // rule as projects::list.
+            match self.load_meta(&id) {
+                Ok(meta) => out.push(meta),
+                Err(StorageError::NotFound(_) | StorageError::InvalidId(_)) => {}
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "skipping a session whose meta cannot be read");
+                }
             }
         }
         out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
@@ -511,6 +522,7 @@ impl SessionStore {
     /// onto it would fuse the two into one unparseable line, silently losing
     /// the new entry and eventually making the whole log unreadable.
     pub fn append(&self, id: &str, entry: &SessionEntry) -> Result<(), StorageError> {
+        Self::checked_id(id)?;
         // One appender at a time (see log_lock). A poisoned lock means a
         // writer panicked; the log itself is still line-coherent, recover.
         let lock = std::sync::Arc::clone(&self.log_lock);
@@ -567,6 +579,7 @@ impl SessionStore {
     /// move — delete it and start over — destroys a log that was never
     /// lost (thirteenth round).
     fn read_log_raw(&self, id: &str) -> Result<String, StorageError> {
+        Self::checked_id(id)?;
         fs::read_to_string(self.log_path(id)).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => StorageError::NotFound(id.to_string()),
             _ => StorageError::Io(e),
@@ -722,8 +735,23 @@ impl SessionStore {
         })
     }
 
+    /// Session ids are DATA — every command takes one over IPC and joins
+    /// it onto the data root — so each entry point gates them through the
+    /// shared plain-name rule before any path is formed. Unchecked,
+    /// delete("..") removed the whole data root and reported success
+    /// (fix-round review: the third id kind to repeat the hole the shared
+    /// gate exists to stop).
+    fn checked_id(id: &str) -> Result<(), StorageError> {
+        if crate::storage::is_plain_name(id) {
+            Ok(())
+        } else {
+            Err(StorageError::InvalidId(id.to_string()))
+        }
+    }
+
     /// Delete the session directory from disk (the sidebar delete).
     pub fn delete(&self, id: &str) -> Result<(), StorageError> {
+        Self::checked_id(id)?;
         let dir = self.root.session_dir(id);
         if !dir.exists() {
             return Err(StorageError::NotFound(id.to_string()));
@@ -1707,6 +1735,41 @@ mod tests {
         // And the log stays readable as more entries arrive.
         s.append(&meta.id, &sample_entries()[5]).unwrap();
         assert_eq!(s.entries(&meta.id).unwrap().len(), 4);
+    }
+
+    /// A session id is DATA — every command takes one over IPC and it is
+    /// joined onto the data root. A hostile or corrupted ".." must not
+    /// walk out of sessions/: unchecked, delete("..") removed the whole
+    /// data root and returned Ok (fix-round review — the third id kind
+    /// to repeat the hole the shared gate exists to stop).
+    #[test]
+    fn a_hostile_session_id_cannot_escape_the_sessions_folder() {
+        let (_g, s) = store();
+        std::fs::write(s.data_root().root().join("settings.json"), "{}").unwrap();
+        let m = s
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+
+        assert!(s.delete("..").is_err());
+        assert!(
+            s.data_root().root().join("settings.json").exists(),
+            "the data root survived the hostile delete"
+        );
+        assert!(s.load_meta(&m.id).is_ok(), "other sessions survived");
+        assert!(s.load_meta("..").is_err());
+        assert!(s.entries("../x").is_err());
+        assert!(s.append("..", &sample_entries()[0]).is_err());
+        assert!(
+            !s.data_root().root().join("session.jsonl").exists(),
+            "nothing was written outside sessions/"
+        );
     }
 
     /// The seed grants a task is created with reach its meta on disk — a

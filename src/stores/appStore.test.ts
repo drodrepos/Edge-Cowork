@@ -69,6 +69,7 @@ beforeEach(() => {
     ready: true,
     sessions: [],
     projects: [],
+    damagedProjects: [],
     openProjectId: null,
   });
 });
@@ -191,7 +192,10 @@ describe("projects", () => {
   });
 
   it("closes the project window only when its own project is deleted", async () => {
-    (api.deleteProject as Mock).mockResolvedValue([]);
+    (api.deleteProject as Mock).mockResolvedValue({
+      projects: [],
+      damaged: [],
+    });
     useAppStore.setState({ openProjectId: "proj-1" });
     await useAppStore.getState().deleteProject("proj-1");
     expect(useAppStore.getState().openProjectId).toBeNull();

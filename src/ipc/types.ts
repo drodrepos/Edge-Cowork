@@ -25,8 +25,10 @@ export type { ModelConfig } from "./generated/ModelConfig";
 export type { ModelKind } from "./generated/ModelKind";
 export type { PermissionMode } from "./generated/PermissionMode";
 export type { PlanStep } from "./generated/PlanStep";
+export type { DamagedProject } from "./generated/DamagedProject";
 export type { Profile } from "./generated/Profile";
 export type { Project } from "./generated/Project";
+export type { ProjectsListing } from "./generated/ProjectsListing";
 export type { RiskTier } from "./generated/RiskTier";
 export type { SearchConfig } from "./generated/SearchConfig";
 export type { SearchMode } from "./generated/SearchMode";
@@ -43,6 +45,7 @@ export type { TrashItemKind } from "./generated/TrashItemKind";
 export type { Usage } from "./generated/Usage";
 
 import type { AppSettings } from "./generated/AppSettings";
+import type { DamagedProject } from "./generated/DamagedProject";
 import type { GrantRecord } from "./generated/GrantRecord";
 import type { Profile } from "./generated/Profile";
 import type { Project } from "./generated/Project";
@@ -55,6 +58,9 @@ export interface Bootstrap {
   settings: AppSettings;
   profiles: Profile[];
   projects: Project[];
+  /** Project folders whose file could not be read — shown so they can be
+      removed, never silently skipped. */
+  damagedProjects: DamagedProject[];
   sessions: SessionMeta[];
   /** Persistent folder grants, most recently used first. */
   grants: GrantRecord[];

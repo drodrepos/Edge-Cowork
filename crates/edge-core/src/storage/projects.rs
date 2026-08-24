@@ -66,39 +66,82 @@ impl Project {
     }
 }
 
-/// Every project, sorted by name (case-insensitive) — the sidebar's order.
-pub fn list(root: &DataRoot) -> Result<Vec<Project>, StorageError> {
+/// A project directory whose file could not be read. Listed — not
+/// silently skipped — so the sidebar can show it and offer removal: a
+/// project that just vanished took its instructions out of every task's
+/// runs with nothing on screen to act on (live run, 2026-08-23).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub struct DamagedProject {
+    pub id: String,
+    /// The read or parse error, for the row's tooltip.
+    pub error: String,
+}
+
+/// What a scan of the projects folder found: the readable projects, and
+/// the ones it could not read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub struct ProjectsListing {
+    /// Sorted by name (case-insensitive) — the sidebar's order.
+    pub projects: Vec<Project>,
+    pub damaged: Vec<DamagedProject>,
+}
+
+/// Scan the projects folder. A damaged project never takes the app down
+/// with it: the scan runs at boot, and propagating turned one truncated
+/// file into an unrecoverable "could not start" screen with no way in to
+/// delete it (fix-round review). Damaged entries are returned beside the
+/// readable ones so the UI can show and remove them; the loud moment is
+/// the one that DEPENDS on the file — get() reports damaged as damaged
+/// (never "missing"), so a run in that project's tasks refuses by name. A
+/// directory WITHOUT a project.json — a creation remnant, or a name the
+/// id gate refuses — is not a project and is passed over quietly.
+pub fn scan(root: &DataRoot) -> Result<ProjectsListing, StorageError> {
     let dir = root.projects_dir();
     let entries = match fs::read_dir(&dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ProjectsListing {
+                projects: Vec::new(),
+                damaged: Vec::new(),
+            });
+        }
         Err(e) => Err(e)?,
     };
-    let mut out = Vec::new();
+    let mut projects = Vec::new();
+    let mut damaged = Vec::new();
     for entry in entries {
         let entry = entry?;
         if !entry.file_type()?.is_dir() {
             continue;
         }
-        // A damaged project must be SEEN, not skipped — a project that
-        // silently vanishes takes its instructions out of every task's
-        // runs with no error anywhere (profiles::load propagates for the
-        // same reason). Only a directory WITHOUT a project.json — a
-        // creation remnant, or a name the id gate refuses — is not a
-        // project and is passed over.
-        match get(root, &entry.file_name().to_string_lossy()) {
-            Ok(project) => out.push(project),
+        let id = entry.file_name().to_string_lossy().into_owned();
+        match get(root, &id) {
+            Ok(project) => projects.push(project),
             Err(StorageError::NotFound(_) | StorageError::InvalidId(_)) => {}
-            Err(e) => return Err(e),
+            Err(e) => {
+                tracing::warn!(project = %id, error = %e, "a project's file cannot be read");
+                damaged.push(DamagedProject {
+                    id,
+                    error: e.to_string(),
+                });
+            }
         }
     }
-    out.sort_by(|a, b| {
+    projects.sort_by(|a, b| {
         a.name
             .to_lowercase()
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(out)
+    damaged.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(ProjectsListing { projects, damaged })
+}
+
+/// The readable projects only, name-sorted.
+pub fn list(root: &DataRoot) -> Result<Vec<Project>, StorageError> {
+    Ok(scan(root)?.projects)
 }
 
 /// A project id is DATA (it arrives over IPC and gets joined onto the
@@ -212,14 +255,16 @@ mod tests {
         assert!(!root.root().join("evil").exists());
     }
 
-    /// One damaged project must be SEEN, not skipped: list propagates the
-    /// parse error (profiles::load's rule — a vanished project silently
-    /// drops its instructions from every task's runs). A directory without
-    /// a project.json — a creation remnant — is not a project and is
-    /// passed over; and damaged is not "missing", so get must not call it
-    /// NotFound.
+    /// A damaged project must never take the app down with it: list skips
+    /// it (with a warning) so every other project and the whole boot still
+    /// load — propagating turned one truncated file into an unrecoverable
+    /// "could not start" screen with no way in to delete it (fix-round
+    /// review). The loud moment is the one that DEPENDS on the file: get
+    /// reports damaged as damaged, never as "missing", so a run in that
+    /// project's tasks can refuse by name. A directory without a
+    /// project.json — a creation remnant — is not a project either.
     #[test]
-    fn a_damaged_project_errors_loudly_and_a_stray_dir_is_skipped() {
+    fn a_damaged_project_is_skipped_from_the_list_but_reads_as_damaged() {
         let tmp = TempDir::new().unwrap();
         let root = DataRoot::at(tmp.path().into());
         let ok = Project::new("ok");
@@ -230,7 +275,13 @@ mod tests {
         let bad = root.project_dir("bad");
         std::fs::create_dir_all(&bad).unwrap();
         std::fs::write(bad.join("project.json"), "{broken").unwrap();
-        assert!(list(&root).is_err(), "corruption surfaces, never vanishes");
+        let listed = scan(&root).unwrap();
+        assert_eq!(listed.projects, vec![ok], "the damaged one is not fatal");
+        // …and it is SEEN: listed as damaged with its error, so the UI can
+        // show and remove it.
+        assert_eq!(listed.damaged.len(), 1);
+        assert_eq!(listed.damaged[0].id, "bad");
+        assert!(listed.damaged[0].error.contains("json"));
         assert!(get(&root, "bad").is_err());
         assert!(
             !matches!(get(&root, "bad"), Err(StorageError::NotFound(_))),

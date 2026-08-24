@@ -37,6 +37,7 @@ export function ProjectView({
   const deleteProject = useAppStore((s) => s.deleteProject);
   const setError = useAppStore((s) => s.setError);
   const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
@@ -51,6 +52,8 @@ export function ProjectView({
   });
 
   const save = async (draft: Project) => {
+    if (saving) return;
+    setSaving(true);
     try {
       await saveProject(draft);
       // Close only on success: closing first threw the whole edited
@@ -59,6 +62,8 @@ export function ProjectView({
       setSaveError(null);
     } catch (e) {
       setSaveError(String(e));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -117,9 +122,12 @@ export function ProjectView({
           {project.grants.length > 0 ? (
             <ul className="ec-project-view__folders">
               {project.grants.map((path) => (
-                <li key={path} title={path}>
+                <li key={path}>
                   <Icon as={Folder} size={13} />
-                  <span>{folderName(path)}</span>
+                  <span className="ec-project-view__folderid">
+                    <span>{folderName(path)}</span>
+                    <span className="ec-project-view__path mono">{path}</span>
+                  </span>
                 </li>
               ))}
             </ul>
@@ -158,6 +166,7 @@ export function ProjectView({
         <ProjectEditor
           project={project}
           error={saveError}
+          busy={saving}
           onCancel={() => {
             setEditing(false);
             setSaveError(null);

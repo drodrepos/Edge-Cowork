@@ -66,6 +66,20 @@
   font-size: 13px;
   color: var(--text-secondary);
 }
+/* Name over path, so two same-named folders read apart and an error
+   that names a path can be matched to its row. */
+.ec-project-view__folderid {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ec-project-view__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
 
 .ec-project-view__new {
   display: flex;

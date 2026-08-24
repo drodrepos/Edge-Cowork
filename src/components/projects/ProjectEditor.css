@@ -24,13 +24,26 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: var(--s2);
   padding: 2px 0 2px 2px;
   font-size: 12.5px;
 }
-.ec-projed__foldername {
+/* Name over path: the path is what an error names and what tells two
+   same-named folders apart. */
+.ec-projed__folderid {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.ec-projed__foldername,
+.ec-projed__folderpath {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ec-projed__folderpath {
+  font-size: 10.5px;
+  color: var(--text-tertiary);
 }
 
 .ec-projed__add {

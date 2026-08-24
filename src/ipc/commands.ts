@@ -18,6 +18,7 @@ import type {
   PermissionMode,
   Profile,
   Project,
+  ProjectsListing,
   SessionEntry,
   SessionMeta,
   SessionStatus,
@@ -47,10 +48,10 @@ export const deleteSession = (sessionId: string) =>
 // -- projects
 
 export const saveProject = (project: Project) =>
-  invoke<Project[]>("save_project", { project });
+  invoke<ProjectsListing>("save_project", { project });
 
 export const deleteProject = (projectId: string) =>
-  invoke<Project[]>("delete_project", { projectId });
+  invoke<ProjectsListing>("delete_project", { projectId });
 
 export const branchSession = (
   sessionId: string,

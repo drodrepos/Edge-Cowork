@@ -2,28 +2,46 @@
  * The sidebar's Projects block: the list and the new-project button. A
  * row opens the project's window in the main area — management (edit,
  * delete) lives there, not in a row menu — and + creates a project and
- * opens its window.
+ * opens its window. A project whose file cannot be read is listed too,
+ * as "Unreadable project" with a Remove control: skipped silently, it
+ * took its instructions out of every task's runs with nothing on screen
+ * to act on (live run, 2026-08-23).
  */
 
 import { useState } from "react";
-import { Plus } from "lucide-react";
-import type { Project } from "@/ipc/types";
+import { Plus, X } from "lucide-react";
+import type { DamagedProject, Project } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
-import { IconButton } from "@/components/ui/primitives";
+import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
 import { ProjectEditor } from "./ProjectEditor";
 
 export function ProjectsSection({
   onOpenProject,
+  query,
 }: {
   onOpenProject: (id: string) => void;
+  /** The sidebar's search text — it sits above both lists, so it
+      filters both (user feedback, 2026-08-23). */
+  query: string;
 }) {
   const projects = useAppStore((s) => s.projects);
+  const damaged = useAppStore((s) => s.damagedProjects);
   const openProjectId = useAppStore((s) => s.openProjectId);
   const saveProject = useAppStore((s) => s.saveProject);
+  const deleteProject = useAppStore((s) => s.deleteProject);
+  const setError = useAppStore((s) => s.setError);
   const [creating, setCreating] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<DamagedProject | null>(null);
+  const needle = query.trim().toLowerCase();
+  const shown = needle
+    ? projects.filter((p) => p.name.toLowerCase().includes(needle))
+    : projects;
 
   const create = async (draft: Project) => {
+    if (saving) return;
+    setSaving(true);
     try {
       await saveProject(draft);
       // Close only on success: closing first threw the whole typed draft
@@ -35,6 +53,17 @@ export function ProjectsSection({
       onOpenProject(draft.id);
     } catch (e) {
       setSaveError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const remove = async (target: DamagedProject) => {
+    setRemoving(null);
+    try {
+      await deleteProject(target.id);
+    } catch (e) {
+      setError(`Could not remove the project: ${e}`);
     }
   };
 
@@ -52,7 +81,7 @@ export function ProjectsSection({
       </div>
 
       <nav className="ec-projects">
-        {projects.map((project) => (
+        {shown.map((project) => (
           <div
             key={project.id}
             className={`ec-session${openProjectId === project.id ? " is-active" : ""}`}
@@ -66,12 +95,35 @@ export function ProjectsSection({
             </button>
           </div>
         ))}
+        {/* Unreadable projects have no name to match, so they sit out a
+            search; otherwise they are always shown. */}
+        {!needle
+          ? damaged.map((d) => (
+              <div
+                key={d.id}
+                className="ec-session ec-projects__damaged"
+                title={`${d.id}\n${d.error}`}
+              >
+                <span className="ec-session__open">
+                  <span className="ec-session__title">Unreadable project</span>
+                </span>
+                <IconButton
+                  icon={X}
+                  iconSize={12}
+                  label="Remove this unreadable project"
+                  className="ec-projects__remove"
+                  onClick={() => setRemoving(d)}
+                />
+              </div>
+            ))
+          : null}
       </nav>
 
       {creating ? (
         <ProjectEditor
           project={null}
           error={saveError}
+          busy={saving}
           onCancel={() => {
             setCreating(false);
             setSaveError(null);
@@ -79,6 +131,22 @@ export function ProjectsSection({
           onSave={(draft) => void create(draft)}
         />
       ) : null}
+
+      <ConfirmDialog
+        open={removing !== null}
+        title="Remove this unreadable project?"
+        body={
+          removing
+            ? `Its settings file can't be read (${removing.error}). Removing it keeps its tasks in your history — they just leave the project. To repair it instead, fix the file in the app's data folder under projects/${removing.id}.`
+            : ""
+        }
+        confirmLabel="Remove"
+        onCancel={() => setRemoving(null)}
+        onConfirm={() => {
+          const target = removing;
+          if (target) void remove(target);
+        }}
+      />
     </>
   );
 }

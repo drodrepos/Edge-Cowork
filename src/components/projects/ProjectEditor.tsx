@@ -25,6 +25,7 @@ const MAX_INSTRUCTION_BYTES = 4000;
 export function ProjectEditor({
   project,
   error = null,
+  busy = false,
   onCancel,
   onSave,
 }: {
@@ -32,6 +33,9 @@ export function ProjectEditor({
   project: Project | null;
   /** A save failure, shown inline — the dialog stays up with the draft. */
   error?: string | null;
+  /** True while a save is in flight: confirm is disabled, so a repeated
+      Enter cannot submit twice (fix-round review). */
+  busy?: boolean;
   onCancel: () => void;
   onSave: (draft: Project) => void;
 }) {
@@ -39,13 +43,20 @@ export function ProjectEditor({
   const [instructions, setInstructions] = useState(project?.instructions ?? "");
   const [grants, setGrants] = useState<string[]>(project?.grants ?? []);
   const [pickError, setPickError] = useState<string | null>(null);
+  // One id for the life of this dialog: a retry after a refused save
+  // (or a double Enter) then upserts the same project instead of minting
+  // a twin (fix-round review).
+  const [draftId] = useState(() => project?.id ?? crypto.randomUUID());
   const nameRef = useRef<HTMLInputElement>(null);
   const instructionBytes = new TextEncoder().encode(instructions).length;
 
   const submit = () => {
-    if (!name.trim()) return;
+    if (!name.trim() || busy) return;
+    // The newest message wins the inline slot: a save error replaces a
+    // stale picker error, and vice versa.
+    setPickError(null);
     onSave({
-      id: project?.id ?? crypto.randomUUID(),
+      id: draftId,
       name: name.trim(),
       instructions,
       grants,
@@ -70,6 +81,8 @@ export function ProjectEditor({
     );
   };
 
+  const shown = pickError ?? error;
+
   return (
     <ConfirmDialog
       open
@@ -77,7 +90,7 @@ export function ProjectEditor({
       body="A project groups related tasks: they start with its folders and its instructions join their runs."
       confirmLabel={project ? "Save" : "Create"}
       confirmVariant="filled"
-      confirmDisabled={!name.trim()}
+      confirmDisabled={!name.trim() || busy}
       onOpenAutoFocus={(e) => {
         // Focus the name; on an existing project, select it for replacing.
         e.preventDefault();
@@ -118,8 +131,15 @@ export function ProjectEditor({
 
         <div className="ec-projed__folders">
           {grants.map((path) => (
-            <div key={path} className="ec-projed__folder" title={path}>
-              <span className="ec-projed__foldername">{folderName(path)}</span>
+            <div key={path} className="ec-projed__folder">
+              {/* Name AND path: two folders can share a name, and an
+                  error names the path (fix-round review). */}
+              <span className="ec-projed__folderid">
+                <span className="ec-projed__foldername">
+                  {folderName(path)}
+                </span>
+                <span className="ec-projed__folderpath mono">{path}</span>
+              </span>
               <IconButton
                 icon={X}
                 iconSize={12}
@@ -138,9 +158,7 @@ export function ProjectEditor({
           New tasks in this project can read and change files in these folders.
           Deleting always asks first and goes to the Trash.
         </p>
-        {(error ?? pickError) ? (
-          <p className="ec-projed__error">{error ?? pickError}</p>
-        ) : null}
+        {shown ? <p className="ec-projed__error">{shown}</p> : null}
       </div>
     </ConfirmDialog>
   );
