@@ -215,6 +215,9 @@ export function Sidebar({
                 ) : (
                   <button
                     className="ec-session__open"
+                    // The row ellipsizes long titles (branches append
+                    // "— branch" freely); hover shows the whole thing.
+                    title={session.title}
                     onClick={() => onOpenSession(session.id)}
                   >
                     <span className="ec-session__title">{session.title}</span>
