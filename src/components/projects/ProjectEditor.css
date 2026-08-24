@@ -50,3 +50,11 @@
   line-height: 1.5;
   color: var(--text-tertiary);
 }
+
+/* A save or picker failure, inline — the draft stays on screen with it. */
+.ec-projed__error {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--danger);
+}

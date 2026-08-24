@@ -77,10 +77,19 @@ pub fn list(root: &DataRoot) -> Result<Vec<Project>, StorageError> {
     let mut out = Vec::new();
     for entry in entries {
         let entry = entry?;
-        if entry.file_type()?.is_dir()
-            && let Ok(project) = get(root, &entry.file_name().to_string_lossy())
-        {
-            out.push(project);
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        // A damaged project must be SEEN, not skipped — a project that
+        // silently vanishes takes its instructions out of every task's
+        // runs with no error anywhere (profiles::load propagates for the
+        // same reason). Only a directory WITHOUT a project.json — a
+        // creation remnant, or a name the id gate refuses — is not a
+        // project and is passed over.
+        match get(root, &entry.file_name().to_string_lossy()) {
+            Ok(project) => out.push(project),
+            Err(StorageError::NotFound(_) | StorageError::InvalidId(_)) => {}
+            Err(e) => return Err(e),
         }
     }
     out.sort_by(|a, b| {
@@ -92,14 +101,36 @@ pub fn list(root: &DataRoot) -> Result<Vec<Project>, StorageError> {
     Ok(out)
 }
 
+/// A project id is DATA (it arrives over IPC and gets joined onto the
+/// data root), so every entry point checks it is a single plain path
+/// component. Unchecked, a ".." id resolved `project_dir` to the data
+/// root itself and `delete` removed every session, backup, and setting
+/// in one call (projects-unit review — the class the backup-id guard
+/// already covers, now gated once in `storage::is_plain_name`).
+fn checked_dir(root: &DataRoot, id: &str) -> Result<std::path::PathBuf, StorageError> {
+    if !crate::storage::is_plain_name(id) {
+        return Err(StorageError::InvalidId(id.to_string()));
+    }
+    Ok(root.project_dir(id))
+}
+
 pub fn get(root: &DataRoot, id: &str) -> Result<Project, StorageError> {
-    let path = root.project_dir(id).join("project.json");
-    let bytes = fs::read(&path).map_err(|_| StorageError::NotFound(id.to_string()))?;
+    let path = checked_dir(root, id)?.join("project.json");
+    // Only an absent file means "no such project": reporting EACCES or a
+    // parse failure as NotFound would make a damaged project silently
+    // vanish (the log reader's thirteenth-round rule).
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StorageError::NotFound(id.to_string()));
+        }
+        Err(e) => return Err(StorageError::Io(e)),
+    };
     Ok(serde_json::from_slice(&bytes)?)
 }
 
 pub fn save(root: &DataRoot, project: &Project) -> Result<(), StorageError> {
-    let dir = root.project_dir(&project.id);
+    let dir = checked_dir(root, &project.id)?;
     fs::create_dir_all(&dir)?;
     crate::storage::write_json_atomic(&dir.join("project.json"), project)
 }
@@ -110,7 +141,7 @@ pub fn save(root: &DataRoot, project: &Project) -> Result<(), StorageError> {
 /// sidebar's project list no longer offers it). The UI's delete dialog
 /// states exactly that, per the user's ruling (2026-08-23).
 pub fn delete(root: &DataRoot, id: &str) -> Result<(), StorageError> {
-    let dir = root.project_dir(id);
+    let dir = checked_dir(root, id)?;
     if !dir.exists() {
         return Err(StorageError::NotFound(id.to_string()));
     }
@@ -154,6 +185,57 @@ mod tests {
             delete(&root, &audit.id),
             Err(StorageError::NotFound(_))
         ));
+    }
+
+    /// A project id is DATA joined onto the data root: a hostile or
+    /// corrupted one must not walk out of projects/. Unchecked, ".."
+    /// resolved to the data root itself and delete() removed every
+    /// session, backup, and setting in one call (projects-unit review —
+    /// the same class the backup-id guard already covers).
+    #[test]
+    fn a_hostile_project_id_cannot_escape_the_projects_folder() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::at(tmp.path().into());
+        std::fs::create_dir_all(root.projects_dir()).unwrap();
+        std::fs::write(root.root().join("settings.json"), "{}").unwrap();
+
+        assert!(delete(&root, "..").is_err());
+        assert!(
+            root.root().join("settings.json").exists(),
+            "the data root survived the hostile delete"
+        );
+        assert!(get(&root, "..").is_err());
+
+        let mut evil = Project::new("x");
+        evil.id = "../evil".into();
+        assert!(save(&root, &evil).is_err());
+        assert!(!root.root().join("evil").exists());
+    }
+
+    /// One damaged project must be SEEN, not skipped: list propagates the
+    /// parse error (profiles::load's rule — a vanished project silently
+    /// drops its instructions from every task's runs). A directory without
+    /// a project.json — a creation remnant — is not a project and is
+    /// passed over; and damaged is not "missing", so get must not call it
+    /// NotFound.
+    #[test]
+    fn a_damaged_project_errors_loudly_and_a_stray_dir_is_skipped() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::at(tmp.path().into());
+        let ok = Project::new("ok");
+        save(&root, &ok).unwrap();
+        std::fs::create_dir_all(root.projects_dir().join("stray")).unwrap();
+        assert_eq!(list(&root).unwrap().len(), 1);
+
+        let bad = root.project_dir("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(bad.join("project.json"), "{broken").unwrap();
+        assert!(list(&root).is_err(), "corruption surfaces, never vanishes");
+        assert!(get(&root, "bad").is_err());
+        assert!(
+            !matches!(get(&root, "bad"), Err(StorageError::NotFound(_))),
+            "damaged is not missing"
+        );
     }
 
     #[test]

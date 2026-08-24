@@ -35,6 +35,21 @@ pub fn write_json_atomic<T: serde::Serialize + ?Sized>(
     Ok(())
 }
 
+/// True when `name` is a single plain path component — no separators, no
+/// "..", not absolute. Every id this store reads from data (a log line's
+/// backup id, a command's project id) is joined onto a path under the
+/// data root; anything but a plain name must never reach a join. This
+/// lives HERE, not per call site: the branching unit guarded backup ids
+/// and the projects unit then repeated the hole for project ids — one
+/// shared gate, or the next id kind repeats it again.
+pub(crate) fn is_plain_name(name: &str) -> bool {
+    let mut comps = std::path::Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 /// Milliseconds since the Unix epoch.
 pub fn now_ms() -> u64 {
     SystemTime::now()

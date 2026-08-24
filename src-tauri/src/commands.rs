@@ -38,21 +38,23 @@ fn join_err(e: tokio::task::JoinError) -> AppError {
 /// it, would let the model rewrite grants.json, settings.json, or the
 /// session logs — the files this boundary is made of.
 fn validate_working_folder(state: &State<'_, AppState>, path: &str) -> AppResult<String> {
+    // Every refusal names the folder it refuses: the caller may be
+    // validating a list, and "that folder" with no name sent the user
+    // hunting (unit review).
     let canonical = std::fs::canonicalize(path)
-        .map_err(|e| AppError::Message(format!("That folder can't be used: {e}")))?;
+        .map_err(|e| AppError::Message(format!("“{path}” can't be used: {e}")))?;
     if !canonical.is_dir() {
-        return Err(AppError::Message(
-            "Only folders can be working folders.".into(),
-        ));
+        return Err(AppError::Message(format!(
+            "“{path}” isn't a folder — only folders can be working folders."
+        )));
     }
     let data_root =
         std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
     if canonical.starts_with(&data_root) || data_root.starts_with(&canonical) {
-        return Err(AppError::Message(
-            "That folder contains Edge Cowork's own data, so it can't be a working folder. \
+        return Err(AppError::Message(format!(
+            "“{path}” contains Edge Cowork's own data, so it can't be a working folder. \
              Choose a more specific folder."
-                .into(),
-        ));
+        )));
     }
     Ok(canonical.to_string_lossy().into_owned())
 }
@@ -121,12 +123,25 @@ pub fn create_session(
         .active_model()
         .map(|m| m.label.clone())
         .unwrap_or_else(|| "(no model configured)".to_string());
-    // A task born in a project starts with the project's folders, seeded
-    // verbatim: a folder that has vanished since it was added fails loudly
-    // by name on the first run (build_runtime's rule) rather than being
-    // silently dropped from the sandbox the project promised.
+    // A task born in a project starts with the project's folders. A
+    // folder that has vanished since it was added fails HERE, blaming the
+    // project and naming where to fix it — the first-run failure blamed
+    // the task's folders, so every next task in the project broke
+    // identically with nothing pointing at the source (unit review).
     let seed_grants = match project_id.as_deref() {
-        Some(id) => projects::get(&state.root, id)?.grants,
+        Some(id) => {
+            let project = projects::get(&state.root, id)?;
+            for folder in &project.grants {
+                if !std::path::Path::new(folder).is_dir() {
+                    return Err(AppError::Message(format!(
+                        "A folder in the “{}” project no longer exists: {folder}. \
+                         Fix the project's folders (its Edit button) before starting new tasks in it.",
+                        project.name
+                    )));
+                }
+            }
+            project.grants
+        }
         None => Vec::new(),
     };
     Ok(state.sessions.create(
@@ -466,9 +481,21 @@ fn build_runtime(
 /// project's folders become new tasks' sandboxes verbatim.
 #[tauri::command]
 pub fn save_project(state: State<'_, AppState>, mut project: Project) -> AppResult<Vec<Project>> {
+    // Folders already stored on the project pass through verbatim — they
+    // were vetted when they were added, and re-vetting them here let a
+    // temporarily unmounted volume block an unrelated rename (unit
+    // review). Only paths NEW to the project are vetted, with the same
+    // rules as attaching a folder to a task, and stored canonical.
+    let existing = projects::get(&state.root, &project.id)
+        .map(|p| p.grants)
+        .unwrap_or_default();
     let mut grants: Vec<String> = Vec::new();
     for path in &project.grants {
-        let canonical = validate_working_folder(&state, path)?;
+        let canonical = if existing.contains(path) {
+            path.clone()
+        } else {
+            validate_working_folder(&state, path)?
+        };
         if !grants.contains(&canonical) {
             grants.push(canonical);
         }

@@ -2,6 +2,15 @@
    .ec-task__drag, .ec-task__scroll, .ec-task__column) so the two views
    share one layout; only the project content styles live here. */
 
+/* An OVERLAY over the always-mounted chat, the Settings pattern (which
+   sits above at z-index 30): replacing TaskView destroyed its unsent
+   composer drafts and unmounted a live run's controls (unit review). */
+.ec-project-view {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+}
+
 .ec-project-view__head {
   display: flex;
   align-items: center;

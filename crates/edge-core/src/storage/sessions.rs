@@ -93,6 +93,8 @@ pub enum StorageError {
     EntryNotFound(String),
     #[error("turn {0} is still waiting on its actions")]
     BranchUnsettled(String),
+    #[error("{0} is not a valid id")]
+    InvalidId(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -928,7 +930,7 @@ impl SessionStore {
                 // unchecked, ".." resolved to the parent's whole session
                 // dir and the copy fallback overwrote the child's fresh
                 // meta and log with the parent's (second Opus round).
-                if !is_plain_name(id) {
+                if !crate::storage::is_plain_name(id) {
                     tracing::warn!(
                         session = %meta.id,
                         backup = %id,
@@ -986,17 +988,6 @@ impl SessionStore {
         Self::clamp_stamp(&mut meta);
         Ok(meta)
     }
-}
-
-/// True when `name` is a single plain path component — no separators, no
-/// "..", not absolute. Backup ids are read from log lines and joined onto
-/// session paths; anything else must never reach a join.
-fn is_plain_name(name: &str) -> bool {
-    let mut comps = std::path::Path::new(name).components();
-    matches!(
-        (comps.next(), comps.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    )
 }
 
 #[cfg(test)]
@@ -1716,6 +1707,29 @@ mod tests {
         // And the log stays readable as more entries arrive.
         s.append(&meta.id, &sample_entries()[5]).unwrap();
         assert_eq!(s.entries(&meta.id).unwrap().len(), 4);
+    }
+
+    /// The seed grants a task is created with reach its meta on disk — a
+    /// task born in a project starts with the project's folders. Asserted
+    /// here so the parameter cannot silently revert to an empty vec while
+    /// every test stays green (projects-unit review).
+    #[test]
+    fn create_seeds_the_session_grants() {
+        let (_g, s) = store();
+        let m = s
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                Some("proj-1".into()),
+                vec!["/g/reports".into(), "/g/data".into()],
+            )
+            .unwrap();
+        assert_eq!(m.session_grants, ["/g/reports", "/g/data"]);
+        assert_eq!(m.project_id.as_deref(), Some("proj-1"));
+        let loaded = s.load_meta(&m.id).unwrap();
+        assert_eq!(loaded.session_grants, ["/g/reports", "/g/data"]);
     }
 
     #[test]

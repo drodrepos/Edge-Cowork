@@ -3,8 +3,10 @@
  * folders its tasks start with. Folder membership IS the standing
  * permission — every new task in the project opens with these folders —
  * so the list carries the grant dialog's plain warning once, instead of
- * a per-folder ceremony. The backend re-vets every path on save with the
- * same rules as attaching a folder to a task.
+ * a per-folder ceremony. The backend vets each newly added path on save
+ * with the same rules as attaching a folder to a task, and a save
+ * failure keeps the dialog up with the draft, error inline — closing
+ * first threw away everything typed (unit review).
  */
 
 import { useRef, useState } from "react";
@@ -15,30 +17,54 @@ import { folderName } from "@/components/task/FolderChip";
 import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
 import "./ProjectEditor.css";
 
-/** Mirrors the backend cap (`projects::MAX_INSTRUCTIONS`); stated in the
-    hint rather than silently enforced. */
-const MAX_INSTRUCTIONS = 4000;
+/** Mirrors the backend cap (`projects::MAX_INSTRUCTIONS`) — which is
+    BYTES, so the hint measures bytes too: counting UTF-16 units let
+    non-ASCII instructions be trimmed with no hint shown (unit review). */
+const MAX_INSTRUCTION_BYTES = 4000;
 
 export function ProjectEditor({
   project,
+  error = null,
   onCancel,
   onSave,
 }: {
   /** The project being edited, or null to create a new one. */
   project: Project | null;
+  /** A save failure, shown inline — the dialog stays up with the draft. */
+  error?: string | null;
   onCancel: () => void;
   onSave: (draft: Project) => void;
 }) {
   const [name, setName] = useState(project?.name ?? "");
   const [instructions, setInstructions] = useState(project?.instructions ?? "");
   const [grants, setGrants] = useState<string[]>(project?.grants ?? []);
+  const [pickError, setPickError] = useState<string | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const instructionBytes = new TextEncoder().encode(instructions).length;
+
+  const submit = () => {
+    if (!name.trim()) return;
+    onSave({
+      id: project?.id ?? crypto.randomUUID(),
+      name: name.trim(),
+      instructions,
+      grants,
+      created_at: project?.created_at ?? Date.now(),
+    });
+  };
 
   const addFolder = async () => {
-    const picked = await open({ directory: true, multiple: false }).catch(
-      () => null,
-    );
+    let picked: string | string[] | null;
+    try {
+      picked = await open({ directory: true, multiple: false });
+    } catch (e) {
+      // A dialog failure with no feedback would make the button look
+      // simply dead (FolderChip's rule).
+      setPickError(String(e));
+      return;
+    }
     if (typeof picked !== "string") return;
+    setPickError(null);
     setGrants((current) =>
       current.includes(picked) ? current : [...current, picked],
     );
@@ -59,15 +85,7 @@ export function ProjectEditor({
         nameRef.current?.select();
       }}
       onCancel={onCancel}
-      onConfirm={() =>
-        onSave({
-          id: project?.id ?? crypto.randomUUID(),
-          name: name.trim(),
-          instructions,
-          grants,
-          created_at: project?.created_at ?? Date.now(),
-        })
-      }
+      onConfirm={submit}
     >
       <div className="ec-projed">
         <input
@@ -77,6 +95,12 @@ export function ProjectEditor({
           placeholder="Name"
           value={name}
           onChange={(e) => setName(e.target.value)}
+          onKeyDown={(e) => {
+            // Enter creates from the name field (IME-guarded), as the
+            // branch dialog does; Enter in the instructions textarea
+            // stays a newline.
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) submit();
+          }}
         />
         <textarea
           className="ec-input ec-projed__instructions"
@@ -85,10 +109,10 @@ export function ProjectEditor({
           value={instructions}
           onChange={(e) => setInstructions(e.target.value)}
         />
-        {instructions.length > MAX_INSTRUCTIONS ? (
+        {instructionBytes > MAX_INSTRUCTION_BYTES ? (
           <p className="ec-projed__hint">
-            Instructions past {MAX_INSTRUCTIONS.toLocaleString("en-US")}{" "}
-            characters are trimmed, with a visible marker.
+            Instructions this long are trimmed for the model, with a visible
+            marker.
           </p>
         ) : null}
 
@@ -114,6 +138,9 @@ export function ProjectEditor({
           New tasks in this project can read and change files in these folders.
           Deleting always asks first and goes to the Trash.
         </p>
+        {(error ?? pickError) ? (
+          <p className="ec-projed__error">{error ?? pickError}</p>
+        ) : null}
       </div>
     </ConfirmDialog>
   );

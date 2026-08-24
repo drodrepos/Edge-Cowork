@@ -86,9 +86,16 @@
 
 /* The Projects block sits above Recents; its rows reuse the session row
    styles, and the block keeps a gap before the next caption. Empty is
-   fine — the + button is the affordance. */
+   fine — the + button is the affordance. It scrolls past a screenful and
+   never grows past 40% of the sidebar: as an unshrinkable flex item, a
+   long list crushed Recents to zero height and spilled unclickable rows
+   past the window edge (unit review). */
 .ec-projects {
   margin-bottom: var(--s3);
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 40%;
+  overflow-y: auto;
 }
 .ec-projects__new {
   flex-shrink: 0;

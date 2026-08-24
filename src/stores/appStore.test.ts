@@ -62,7 +62,15 @@ beforeEach(() => {
   // otherwise block every later one.
   resetSessionListScheduler();
   useTaskStore.getState().clear();
-  useAppStore.setState({ ready: true, sessions: [] });
+  // Every field a case can dirty gets reset, or describe-block order
+  // decides what later cases see (the projects block leaked
+  // openProjectId into everything after it — unit review).
+  useAppStore.setState({
+    ready: true,
+    sessions: [],
+    projects: [],
+    openProjectId: null,
+  });
 });
 
 describe("sidebar freshness", () => {

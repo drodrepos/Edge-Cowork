@@ -37,6 +37,7 @@ export function ProjectView({
   const deleteProject = useAppStore((s) => s.deleteProject);
   const setError = useAppStore((s) => s.setError);
   const [editing, setEditing] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   // Deleted out from under the window (the store clears openProjectId in
@@ -50,11 +51,14 @@ export function ProjectView({
   });
 
   const save = async (draft: Project) => {
-    setEditing(false);
     try {
       await saveProject(draft);
+      // Close only on success: closing first threw the whole edited
+      // draft away whenever the backend refused (unit review).
+      setEditing(false);
+      setSaveError(null);
     } catch (e) {
-      setError(`Could not save the project: ${e}`);
+      setSaveError(String(e));
     }
   };
 
@@ -153,7 +157,11 @@ export function ProjectView({
       {editing ? (
         <ProjectEditor
           project={project}
-          onCancel={() => setEditing(false)}
+          error={saveError}
+          onCancel={() => {
+            setEditing(false);
+            setSaveError(null);
+          }}
           onSave={(draft) => void save(draft)}
         />
       ) : null}

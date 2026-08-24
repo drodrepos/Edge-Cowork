@@ -20,18 +20,21 @@ export function ProjectsSection({
   const projects = useAppStore((s) => s.projects);
   const openProjectId = useAppStore((s) => s.openProjectId);
   const saveProject = useAppStore((s) => s.saveProject);
-  const setError = useAppStore((s) => s.setError);
   const [creating, setCreating] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const create = async (draft: Project) => {
-    setCreating(false);
     try {
       await saveProject(draft);
+      // Close only on success: closing first threw the whole typed draft
+      // away whenever the backend refused (unit review).
+      setCreating(false);
+      setSaveError(null);
       // A just-made project opens straight away — its window is where
       // the first task starts.
       onOpenProject(draft.id);
     } catch (e) {
-      setError(`Could not save the project: ${e}`);
+      setSaveError(String(e));
     }
   };
 
@@ -68,7 +71,11 @@ export function ProjectsSection({
       {creating ? (
         <ProjectEditor
           project={null}
-          onCancel={() => setCreating(false)}
+          error={saveError}
+          onCancel={() => {
+            setCreating(false);
+            setSaveError(null);
+          }}
           onSave={(draft) => void create(draft)}
         />
       ) : null}

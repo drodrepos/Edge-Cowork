@@ -56,13 +56,19 @@ export default function App() {
       if (e.key === "Escape" && !e.defaultPrevented) {
         // An open editor claims Escape first, wherever focus happens to be.
         if (dismissTopLayer()) return;
-        setShowSettings(false);
-        setSettingsPane("models");
+        // One layer per press: Settings sits above the project window,
+        // which sits above the chat.
+        if (showSettings) {
+          setShowSettings(false);
+          setSettingsPane("models");
+          return;
+        }
+        useAppStore.getState().setOpenProject(null);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [showSettings]);
 
   // Follow the appearance setting, resolving "system" against the OS.
   useEffect(() => {
@@ -106,12 +112,16 @@ export default function App() {
     setOpenProject(id);
   };
 
-  // The sidebar's New task is always a plain task; project-scoped
-  // creation lives in the project window (newTaskIn).
+  // The screen context wins (user ruling, 2026-08-23): while a project
+  // window is open, the sidebar's New task creates in that project — two
+  // same-looking buttons must not mean different things — and at all
+  // other times it is a plain, unaffiliated task.
   const newTask = async () => {
     try {
       setError(null);
-      const session = await createSession();
+      const session = await createSession(
+        useAppStore.getState().openProjectId ?? undefined,
+      );
       await revealTask(session.id);
     } catch (e) {
       // Silently swallowing this left the button looking dead: no task, no
@@ -193,6 +203,17 @@ export default function App() {
             order and the accessibility tree — otherwise Tab walks into a
             composer the user cannot see and keystrokes land there. The
             sidebar stays reachable on purpose, so this is not a modal. */}
+        {/* The project window OVERLAYS an always-mounted TaskView — the
+            Settings pattern — never replaces it: unmounting the chat
+            destroyed its unsent composer drafts and took a live run's
+            Stop and cards out of the tree (unit review). */}
+        <TaskView
+          inert={showSettings || openProjectId != null}
+          // The chip and the empty-state nudge are both about models.
+          onOpenSettings={() => openSettingsAt("models")}
+          onRevealTask={(id) => void revealTask(id)}
+          onOpenProject={openProjectView}
+        />
         {openProjectId ? (
           <ProjectView
             projectId={openProjectId}
@@ -200,15 +221,7 @@ export default function App() {
             onOpenTask={(id) => void revealTask(id)}
             onNewTaskInProject={() => void newTaskIn(openProjectId)}
           />
-        ) : (
-          <TaskView
-            inert={showSettings}
-            // The chip and the empty-state nudge are both about models.
-            onOpenSettings={() => openSettingsAt("models")}
-            onRevealTask={(id) => void revealTask(id)}
-            onOpenProject={openProjectView}
-          />
-        )}
+        ) : null}
         {showSettings ? (
           <SettingsPanel
             pane={settingsPane}
