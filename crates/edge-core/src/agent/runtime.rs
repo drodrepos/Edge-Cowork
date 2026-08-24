@@ -49,6 +49,9 @@ pub struct RuntimeConfig {
     /// Custom instructions from the session's profile, already capped by
     /// [`crate::storage::profiles::Profile::effective_instructions`].
     pub profile_instructions: String,
+    /// The session's project instructions, already capped — empty when the
+    /// task is in no project or the project was deleted.
+    pub project_instructions: String,
 }
 
 #[derive(Debug, Clone)]
@@ -548,6 +551,7 @@ impl SessionRuntime {
                 .collect(),
             permission_mode: self.gate.mode(),
             profile_instructions: &self.config.profile_instructions,
+            project_instructions: &self.config.project_instructions,
         });
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(replayed.messages.clone());

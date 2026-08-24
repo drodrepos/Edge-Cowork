@@ -45,6 +45,14 @@ impl DataRoot {
         self.0.join("index.sqlite")
     }
 
+    pub fn projects_dir(&self) -> PathBuf {
+        self.0.join("projects")
+    }
+
+    pub fn project_dir(&self, id: &str) -> PathBuf {
+        self.projects_dir().join(id)
+    }
+
     pub fn skills_dir(&self) -> PathBuf {
         self.0.join("skills")
     }

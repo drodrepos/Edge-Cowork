@@ -370,6 +370,10 @@ impl SessionStore {
         permission_mode: PermissionMode,
         model_label: &str,
         project_id: Option<String>,
+        // A task born in a project starts with the project's folders — a
+        // snapshot taken here, so later edits to the project never move a
+        // sandbox boundary under an existing transcript.
+        session_grants: Vec<String>,
     ) -> Result<SessionMeta, StorageError> {
         let meta = SessionMeta {
             id: new_id(),
@@ -383,7 +387,7 @@ impl SessionStore {
             status: SessionStatus::Idle,
             permission_mode,
             model_label: model_label.to_string(),
-            session_grants: Vec::new(),
+            session_grants,
             created_at: now_ms(),
             updated_at: now_ms(),
         };
@@ -1036,7 +1040,14 @@ mod tests {
     fn sessions_are_stamped_and_old_metas_read_as_preversioned() {
         let (_tmp, store) = store();
         let meta = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         assert_eq!(meta.format_version, SESSION_FORMAT_VERSION);
         assert_eq!(
@@ -1079,7 +1090,14 @@ mod tests {
     fn a_future_stamp_reads_as_preversioned() {
         let (_tmp, store) = store();
         let meta = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
 
         // Hand the on-disk meta a stamp from a newer dev build; every
@@ -1103,7 +1121,14 @@ mod tests {
     fn a_branch_keeps_newer_entry_bytes_verbatim() {
         let (_tmp, store) = store();
         let parent = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         // A newer build wrote this entry: it carries a field this build's
         // schema does not know.
@@ -1132,7 +1157,14 @@ mod tests {
     fn branching_a_logless_session_says_not_found() {
         let (_tmp, store) = store();
         let parent = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         std::fs::remove_file(store.log_path(&parent.id)).unwrap();
         assert!(matches!(
@@ -1172,7 +1204,14 @@ mod tests {
     fn an_unreadable_log_is_not_reported_as_a_missing_session() {
         let (_tmp, store) = store();
         let s = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         // Present, non-empty, and unreadable as a file.
         let log = store.log_path(&s.id);
@@ -1200,7 +1239,14 @@ mod tests {
     fn an_update_never_launders_a_newer_stamp() {
         let (_tmp, store) = store();
         let meta = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         stamp_on_disk(&store, &meta.id, SESSION_FORMAT_VERSION + 1);
 
@@ -1237,7 +1283,14 @@ mod tests {
     fn a_branch_carries_its_parents_format_stamp() {
         let (_tmp, store) = store();
         let parent = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         store
             .append(
@@ -1270,7 +1323,14 @@ mod tests {
     fn concurrent_meta_updates_do_not_lose_writes() {
         let (_tmp, store) = store();
         let meta = store
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
 
         let attacher = {
@@ -1451,6 +1511,7 @@ mod tests {
                 PermissionMode::AskEveryTime,
                 "mock-model",
                 None,
+                Vec::new(),
             )
             .unwrap();
         for content in ["first", "second", "third"] {
@@ -1506,6 +1567,7 @@ mod tests {
                 PermissionMode::AskEveryTime,
                 "mock-model",
                 None,
+                Vec::new(),
             )
             .unwrap();
         s.append(
@@ -1545,6 +1607,7 @@ mod tests {
                 PermissionMode::AskEveryTime,
                 "mock-model",
                 None,
+                Vec::new(),
             )
             .unwrap();
         for e in sample_entries() {
@@ -1581,7 +1644,14 @@ mod tests {
     fn torn_final_line_is_dropped_but_middle_corruption_errors() {
         let (_g, s) = store();
         let meta = s
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries().into_iter().take(2) {
             s.append(&meta.id, &e).unwrap();
@@ -1611,7 +1681,14 @@ mod tests {
     fn append_after_a_torn_line_does_not_fuse_entries() {
         let (_g, s) = store();
         let meta = s
-            .create("t", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries().into_iter().take(2) {
             s.append(&meta.id, &e).unwrap();
@@ -1645,10 +1722,24 @@ mod tests {
     fn create_list_rename_delete() {
         let (_g, s) = store();
         let m1 = s
-            .create("first", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "first",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let _m2 = s
-            .create("second", "p", PermissionMode::AskToMakeChanges, "m", None)
+            .create(
+                "second",
+                "p",
+                PermissionMode::AskToMakeChanges,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         assert_eq!(s.list().unwrap().len(), 2);
 
@@ -1669,7 +1760,14 @@ mod tests {
     fn branch_at_text_response_copies_prefix_and_links_parent() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries() {
             s.append(&parent.id, &e).unwrap();
@@ -1705,7 +1803,14 @@ mod tests {
     fn branching_records_the_cut_in_the_parents_log() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries() {
             s.append(&parent.id, &e).unwrap();
@@ -1744,7 +1849,14 @@ mod tests {
     fn an_interleaved_event_does_not_end_the_bookkeeping_carry() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         // The parked prefix: user, tool-calling assistant, its request.
         for e in sample_entries().into_iter().take(3) {
@@ -1795,7 +1907,14 @@ mod tests {
     fn branch_at_a_turn_with_unsettled_actions_is_refused() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         // u1, a1 (calls call_1), its approval request — card open.
         for e in sample_entries().into_iter().take(3) {
@@ -1843,7 +1962,14 @@ mod tests {
     fn a_queued_message_neither_blocks_the_branch_nor_rides_along() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         // u1, a1(call_1), apr1 — the user types while the card is up —
         // then the decision and result land.
@@ -1883,7 +2009,14 @@ mod tests {
     fn one_result_does_not_settle_two_calls_wearing_the_same_id() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         s.append(&parent.id, &sample_entries()[0]).unwrap();
         s.append(
@@ -1927,7 +2060,14 @@ mod tests {
     fn a_cut_at_a_user_entry_inside_an_open_turn_is_refused() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries().into_iter().take(3) {
             s.append(&parent.id, &e).unwrap();
@@ -1959,7 +2099,14 @@ mod tests {
     fn a_siblings_cut_record_is_not_copied_into_a_later_branch() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries().into_iter().take(6) {
             s.append(&parent.id, &e).unwrap();
@@ -2024,7 +2171,14 @@ mod tests {
     fn a_branch_carries_the_backups_its_history_references() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let unit = s
             .data_root()
@@ -2054,7 +2208,14 @@ mod tests {
 
         // A referenced unit that no longer exists on disk: still branches.
         let sparse = s
-            .create("sparse", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "sparse",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let mut entries = sample_entries();
         if let SessionEntry::ApprovalRequest { backup_id, .. } = &mut entries[2] {
@@ -2077,7 +2238,14 @@ mod tests {
     fn a_branch_carries_the_backup_index_beside_the_units() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let index = s
             .data_root()
@@ -2109,7 +2277,14 @@ mod tests {
     fn a_hostile_backup_id_cannot_escape_the_backups_folder() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         // A real parent with backups has the folder; "backups/.." then
         // resolves to the parent's session dir itself.
@@ -2137,7 +2312,14 @@ mod tests {
     fn branch_at_tool_calling_response_carries_call_bookkeeping() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         for e in sample_entries() {
             s.append(&parent.id, &e).unwrap();
@@ -2157,7 +2339,14 @@ mod tests {
     fn branch_at_unknown_entry_errors() {
         let (_g, s) = store();
         let parent = s
-            .create("parent", "p", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         assert!(matches!(
             s.branch(&parent.id, "nope", "b"),
@@ -2173,7 +2362,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = SessionStore::new(DataRoot::at(tmp.path().into()));
         let meta = store
-            .create(DEFAULT_TITLE, "p1", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                DEFAULT_TITLE,
+                "p1",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         assert!(meta.auto_titled);
 
@@ -2202,7 +2398,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let store = SessionStore::new(DataRoot::at(tmp.path().into()));
         let meta = store
-            .create(DEFAULT_TITLE, "p1", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                DEFAULT_TITLE,
+                "p1",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
 
         store

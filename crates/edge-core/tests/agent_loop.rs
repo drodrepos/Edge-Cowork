@@ -63,7 +63,14 @@ impl Harness {
         let server = MockServer::start(turns).await;
         let store = SessionStore::new(DataRoot::at(data.path().into()));
         let meta = store
-            .create("test task", "profile-1", mode, "mock-model", None)
+            .create(
+                "test task",
+                "profile-1",
+                mode,
+                "mock-model",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
 
@@ -86,6 +93,7 @@ impl Harness {
                 model: "mock-model".into(),
                 temperature: None,
                 profile_instructions: String::new(),
+                project_instructions: String::new(),
             },
             tx,
         );
@@ -144,6 +152,7 @@ impl Harness {
                 model: "mock-model".into(),
                 temperature: None,
                 profile_instructions: instructions.to_string(),
+                project_instructions: String::new(),
             },
             tx,
         )
@@ -1323,6 +1332,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             PermissionMode::AskToMakeChanges,
             "mock-model",
             None,
+            Vec::new(),
         )
         .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -1347,6 +1357,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             model: "mock-model".into(),
             temperature: None,
             profile_instructions: String::new(),
+            project_instructions: String::new(),
         },
         tx,
     );
@@ -5858,7 +5869,14 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
     .await;
     let store = SessionStore::new(DataRoot::at(data.path().into()));
     let meta = store
-        .create("t", "p", PermissionMode::AskToMakeChanges, "m", None)
+        .create(
+            "t",
+            "p",
+            PermissionMode::AskToMakeChanges,
+            "m",
+            None,
+            Vec::new(),
+        )
         .unwrap();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut rt = SessionRuntime::new(
@@ -5880,6 +5898,7 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             model: "mock-model".into(),
             temperature: None,
             profile_instructions: String::new(),
+            project_instructions: String::new(),
         },
         tx,
     );

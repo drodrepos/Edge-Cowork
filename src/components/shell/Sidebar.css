@@ -83,6 +83,20 @@
   gap: var(--s2);
   padding: 0 6px var(--s1);
 }
+
+/* The Projects block sits above Recents; its rows reuse the session row
+   styles, and the block keeps a gap before the next caption. Empty is
+   fine — the + button is the affordance. */
+.ec-projects {
+  margin-bottom: var(--s3);
+}
+.ec-projects__new {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+}
+.ec-projects__new:hover {
+  color: var(--text-primary);
+}
 /* These sit on the desk permanently — secondary, not tertiary. */
 .ec-sidebar__caption {
   font-size: 11px;

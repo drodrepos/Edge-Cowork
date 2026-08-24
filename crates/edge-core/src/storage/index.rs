@@ -149,10 +149,24 @@ mod tests {
         let mut index = SessionIndex::open(&root.index_path()).unwrap();
 
         let m1 = store
-            .create("alpha", "personal", PermissionMode::AskEveryTime, "m", None)
+            .create(
+                "alpha",
+                "personal",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let m2 = store
-            .create("beta", "work", PermissionMode::AskToMakeChanges, "m", None)
+            .create(
+                "beta",
+                "work",
+                PermissionMode::AskToMakeChanges,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         index.upsert(&m1).unwrap();
         index.upsert(&m2).unwrap();

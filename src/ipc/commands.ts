@@ -17,6 +17,7 @@ import type {
   ModelConfig,
   PermissionMode,
   Profile,
+  Project,
   SessionEntry,
   SessionMeta,
   SessionStatus,
@@ -31,14 +32,25 @@ export const setAppearance = (appearance: Appearance) =>
 
 export const listSessions = () => invoke<SessionMeta[]>("list_sessions");
 
-export const createSession = (title?: string) =>
-  invoke<SessionMeta>("create_session", { title: title ?? null });
+export const createSession = (title?: string, projectId?: string) =>
+  invoke<SessionMeta>("create_session", {
+    title: title ?? null,
+    projectId: projectId ?? null,
+  });
 
 export const renameSession = (sessionId: string, title: string) =>
   invoke<SessionMeta>("rename_session", { sessionId, title });
 
 export const deleteSession = (sessionId: string) =>
   invoke<void>("delete_session", { sessionId });
+
+// -- projects
+
+export const saveProject = (project: Project) =>
+  invoke<Project[]>("save_project", { project });
+
+export const deleteProject = (projectId: string) =>
+  invoke<Project[]>("delete_project", { projectId });
 
 export const branchSession = (
   sessionId: string,

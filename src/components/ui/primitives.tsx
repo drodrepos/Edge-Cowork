@@ -135,6 +135,7 @@ export function ConfirmDialog({
   body,
   confirmLabel,
   confirmVariant = "danger",
+  confirmDisabled = false,
   children,
   onOpenAutoFocus,
   onCancel,
@@ -145,6 +146,8 @@ export function ConfirmDialog({
   body: string;
   confirmLabel: string;
   confirmVariant?: ButtonVariant;
+  /** Disables confirm while the content is not yet valid (an empty name). */
+  confirmDisabled?: boolean;
   /** Optional content between the body and the actions (a text field). */
   children?: ReactNode;
   /** Radix's open-time focus hook, for callers that focus a field. */
@@ -171,7 +174,11 @@ export function ConfirmDialog({
             <Button variant="outline" onClick={onCancel}>
               Cancel
             </Button>
-            <Button variant={confirmVariant} onClick={onConfirm}>
+            <Button
+              variant={confirmVariant}
+              disabled={confirmDisabled}
+              onClick={onConfirm}
+            >
               {confirmLabel}
             </Button>
           </div>

@@ -26,6 +26,7 @@ export type { ModelKind } from "./generated/ModelKind";
 export type { PermissionMode } from "./generated/PermissionMode";
 export type { PlanStep } from "./generated/PlanStep";
 export type { Profile } from "./generated/Profile";
+export type { Project } from "./generated/Project";
 export type { RiskTier } from "./generated/RiskTier";
 export type { SearchConfig } from "./generated/SearchConfig";
 export type { SearchMode } from "./generated/SearchMode";
@@ -44,6 +45,7 @@ export type { Usage } from "./generated/Usage";
 import type { AppSettings } from "./generated/AppSettings";
 import type { GrantRecord } from "./generated/GrantRecord";
 import type { Profile } from "./generated/Profile";
+import type { Project } from "./generated/Project";
 import type { RiskTier } from "./generated/RiskTier";
 import type { SessionMeta } from "./generated/SessionMeta";
 import type { TrashDetail } from "./generated/TrashDetail";
@@ -52,6 +54,7 @@ import type { TrashDetail } from "./generated/TrashDetail";
 export interface Bootstrap {
   settings: AppSettings;
   profiles: Profile[];
+  projects: Project[];
   sessions: SessionMeta[];
   /** Persistent folder grants, most recently used first. */
   grants: GrantRecord[];

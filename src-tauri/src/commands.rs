@@ -14,6 +14,7 @@ use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::profiles::Profile;
+use edge_core::storage::projects::{self, Project};
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
 use edge_core::tools::interaction::AskUserArgs;
@@ -31,12 +32,38 @@ fn join_err(e: tokio::task::JoinError) -> AppError {
     AppError::Message(format!("background task failed: {e}"))
 }
 
+/// Canonicalize and vet a path for use as a working folder — a task's or a
+/// project's, one rule. The app's own data root can never be in scope,
+/// from either direction: a grant inside it, or an ancestor that contains
+/// it, would let the model rewrite grants.json, settings.json, or the
+/// session logs — the files this boundary is made of.
+fn validate_working_folder(state: &State<'_, AppState>, path: &str) -> AppResult<String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| AppError::Message(format!("That folder can't be used: {e}")))?;
+    if !canonical.is_dir() {
+        return Err(AppError::Message(
+            "Only folders can be working folders.".into(),
+        ));
+    }
+    let data_root =
+        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
+    if canonical.starts_with(&data_root) || data_root.starts_with(&canonical) {
+        return Err(AppError::Message(
+            "That folder contains Edge Cowork's own data, so it can't be a working folder. \
+             Choose a more specific folder."
+                .into(),
+        ));
+    }
+    Ok(canonical.to_string_lossy().into_owned())
+}
+
 /// Everything the frontend needs on first paint, in one round trip.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
     pub settings: AppSettings,
     pub profiles: Vec<Profile>,
+    pub projects: Vec<Project>,
     pub sessions: Vec<SessionMeta>,
     /// Persistent folder grants, most recently used first.
     pub grants: Vec<GrantRecord>,
@@ -49,6 +76,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
     Ok(Bootstrap {
         settings: state.settings()?,
         profiles: state.profiles()?,
+        projects: projects::list(&state.root)?,
         sessions: state.sessions.list()?,
         grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
@@ -83,18 +111,31 @@ pub async fn list_sessions(state: State<'_, AppState>) -> AppResult<Vec<SessionM
 }
 
 #[tauri::command]
-pub fn create_session(state: State<'_, AppState>, title: Option<String>) -> AppResult<SessionMeta> {
+pub fn create_session(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    project_id: Option<String>,
+) -> AppResult<SessionMeta> {
     let settings = state.settings()?;
     let model_label = settings
         .active_model()
         .map(|m| m.label.clone())
         .unwrap_or_else(|| "(no model configured)".to_string());
+    // A task born in a project starts with the project's folders, seeded
+    // verbatim: a folder that has vanished since it was added fails loudly
+    // by name on the first run (build_runtime's rule) rather than being
+    // silently dropped from the sandbox the project promised.
+    let seed_grants = match project_id.as_deref() {
+        Some(id) => projects::get(&state.root, id)?.grants,
+        None => Vec::new(),
+    };
     Ok(state.sessions.create(
         title.as_deref().unwrap_or(sessions::DEFAULT_TITLE),
         &state.active_profile_id()?,
         settings.last_permission_mode,
         &model_label,
-        None,
+        project_id,
+        seed_grants,
     )?)
 }
 
@@ -403,12 +444,51 @@ fn build_runtime(
                 .find(|p| p.id == meta.profile_id)
                 .map(|p| p.effective_instructions())
                 .unwrap_or_default(),
+            // Same rule for the project — and a deleted project simply
+            // stops contributing (the delete dialog says so).
+            project_instructions: meta
+                .project_id
+                .as_deref()
+                .and_then(|id| projects::get(&state.root, id).ok())
+                .map(|p| p.effective_instructions())
+                .unwrap_or_default(),
         },
         events,
     )?)
 }
 
 // --------------------------------------------------------------- profiles
+
+// ------------------------------------------------------------- projects
+
+/// Create or update a project. Folder paths are vetted here with the same
+/// rules as attaching a folder to a task, and stored canonical — the
+/// project's folders become new tasks' sandboxes verbatim.
+#[tauri::command]
+pub fn save_project(state: State<'_, AppState>, mut project: Project) -> AppResult<Vec<Project>> {
+    let mut grants: Vec<String> = Vec::new();
+    for path in &project.grants {
+        let canonical = validate_working_folder(&state, path)?;
+        if !grants.contains(&canonical) {
+            grants.push(canonical);
+        }
+    }
+    project.grants = grants;
+    projects::save(&state.root, &project)?;
+    Ok(projects::list(&state.root)?)
+}
+
+/// Delete a project. Its tasks stay — history intact, their `project_id`
+/// simply stops resolving — and their future runs no longer receive the
+/// project's instructions. The UI's dialog states exactly that (user
+/// ruling, 2026-08-23).
+#[tauri::command]
+pub fn delete_project(state: State<'_, AppState>, project_id: String) -> AppResult<Vec<Project>> {
+    projects::delete(&state.root, &project_id)?;
+    Ok(projects::list(&state.root)?)
+}
+
+// ------------------------------------------------------------- profiles
 
 #[tauri::command]
 pub fn list_profiles(state: State<'_, AppState>) -> AppResult<Vec<Profile>> {
@@ -579,27 +659,7 @@ pub fn attach_folder(
     path: String,
     persist: bool,
 ) -> AppResult<AttachOutcome> {
-    let canonical = std::fs::canonicalize(&path)
-        .map_err(|e| AppError::Message(format!("That folder can't be used: {e}")))?;
-    if !canonical.is_dir() {
-        return Err(AppError::Message(
-            "Only folders can be attached to a task.".into(),
-        ));
-    }
-    // The app's own data root can never be in scope, from either direction:
-    // a grant inside it, or an ancestor that contains it, would let the
-    // model rewrite grants.json, settings.json, or the session logs — the
-    // files this boundary is made of.
-    let data_root =
-        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
-    if canonical.starts_with(&data_root) || data_root.starts_with(&canonical) {
-        return Err(AppError::Message(
-            "That folder contains Edge Cowork's own data, so it can't be a working folder. \
-             Choose a more specific folder."
-                .into(),
-        ));
-    }
-    let canonical = canonical.to_string_lossy().into_owned();
+    let canonical = validate_working_folder(&state, &path)?;
 
     // Session must exist before anything is persisted anywhere.
     state.sessions.load_meta(&session_id)?;

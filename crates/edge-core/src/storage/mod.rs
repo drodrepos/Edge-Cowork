@@ -9,6 +9,7 @@ pub mod grants;
 pub mod index;
 pub mod paths;
 pub mod profiles;
+pub mod projects;
 pub mod replay;
 pub mod sessions;
 pub mod settings;

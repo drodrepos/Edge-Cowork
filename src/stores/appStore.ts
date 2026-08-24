@@ -15,6 +15,7 @@ import type {
   ModelConfig,
   PermissionMode,
   Profile,
+  Project,
   SessionMeta,
 } from "@/ipc/types";
 
@@ -30,18 +31,25 @@ interface AppStore {
   appVersion: string;
   settings: AppSettings | null;
   profiles: Profile[];
+  projects: Project[];
   sessions: SessionMeta[];
   /** Persistent folder grants, most recently used first. */
   grants: GrantRecord[];
   activeProfileId: string;
   /** Sidebar filter: null shows every profile's sessions. */
   profileFilter: string | null;
+  /** Sidebar filter: the selected project, or null for all tasks. */
+  projectFilter: string | null;
   error: string | null;
 
   bootstrap: () => Promise<void>;
   setAppearance: (appearance: Appearance) => Promise<void>;
   refreshSessions: () => Promise<void>;
-  createSession: () => Promise<SessionMeta>;
+  /** New task, in a project when one is given (its folders seed the task). */
+  createSession: (projectId?: string) => Promise<SessionMeta>;
+  saveProject: (project: Project) => Promise<void>;
+  deleteProject: (projectId: string) => Promise<void>;
+  setProjectFilter: (projectId: string | null) => void;
   /** Cut a new task from a session's history at one of its entries. */
   branchSession: (
     sessionId: string,
@@ -73,10 +81,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
   appVersion: "",
   settings: null,
   profiles: [],
+  projects: [],
   sessions: [],
   grants: [],
   activeProfileId: "",
   profileFilter: null,
+  projectFilter: null,
   error: null,
 
   bootstrap: async () => {
@@ -86,6 +96,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       appVersion: data.appVersion,
       settings: data.settings,
       profiles: data.profiles,
+      projects: data.projects,
       sessions: data.sessions,
       grants: data.grants,
       activeProfileId: data.activeProfileId,
@@ -119,12 +130,28 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ sessions });
   },
 
-  createSession: async () => {
-    const session = await api.createSession();
+  createSession: async (projectId) => {
+    const session = await api.createSession(undefined, projectId);
     listEpoch += 1; // invalidate any scan started before this task existed
     set({ sessions: [session, ...get().sessions] });
     return session;
   },
+
+  saveProject: async (project) =>
+    set({ projects: await api.saveProject(project) }),
+
+  deleteProject: async (projectId) => {
+    const projects = await api.deleteProject(projectId);
+    // A filter pointing at a deleted project would show an empty list
+    // with no way to see why.
+    set({
+      projects,
+      projectFilter:
+        get().projectFilter === projectId ? null : get().projectFilter,
+    });
+  },
+
+  setProjectFilter: (projectId) => set({ projectFilter: projectId }),
 
   branchSession: async (sessionId, entryId, title) => {
     const session = await api.branchSession(sessionId, entryId, title);
@@ -285,6 +312,23 @@ export function resetSessionListScheduler() {
   refreshing = false;
   trailing = false;
   held = false;
+}
+
+/**
+ * The sidebar's one visibility rule: profile filter, project filter, and
+ * title search all AND together. Pure, so it can be tested without a DOM.
+ */
+export function filterSessions(
+  sessions: SessionMeta[],
+  filters: { profile: string | null; project: string | null; query: string },
+): SessionMeta[] {
+  const needle = filters.query.trim().toLowerCase();
+  return sessions.filter(
+    (s) =>
+      (!filters.profile || s.profile_id === filters.profile) &&
+      (!filters.project || s.project_id === filters.project) &&
+      (!needle || s.title.toLowerCase().includes(needle)),
+  );
 }
 
 /** The model new tasks will use, if one is configured. */

@@ -11,8 +11,13 @@ import {
 } from "lucide-react";
 import * as api from "@/ipc/commands";
 import type { SessionMeta } from "@/ipc/types";
-import { holdSessionList, useAppStore } from "@/stores/appStore";
+import {
+  filterSessions,
+  holdSessionList,
+  useAppStore,
+} from "@/stores/appStore";
 import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
+import { ProjectsSection } from "@/components/projects/ProjectsSection";
 import "./Sidebar.css";
 
 export function Sidebar({
@@ -36,7 +41,8 @@ export function Sidebar({
   /** Lets the app clear the filter when it opens a task the filter hides. */
   registerClearSearch?: (clear: () => void) => void;
 }) {
-  const { sessions, profiles, profileFilter, activeProfileId } = useAppStore();
+  const { sessions, profiles, profileFilter, projectFilter, activeProfileId } =
+    useAppStore();
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
   const setActiveProfile = useAppStore((s) => s.setActiveProfile);
   const renameSession = useAppStore((s) => s.renameSession);
@@ -49,12 +55,11 @@ export function Sidebar({
   // one sidebar action that goes through a confirm dialog.
   const [confirmDelete, setConfirmDelete] = useState<SessionMeta | null>(null);
 
-  const needle = query.trim().toLowerCase();
-  const visible = sessions.filter(
-    (s) =>
-      (!profileFilter || s.profile_id === profileFilter) &&
-      (!needle || s.title.toLowerCase().includes(needle)),
-  );
+  const visible = filterSessions(sessions, {
+    profile: profileFilter,
+    project: projectFilter,
+    query,
+  });
   // For the branch glyphs: does a row's parent still exist? A Set, not a
   // per-row scan of the list — the sidebar re-renders on every store
   // update, and a scan inside the map made that quadratic.
@@ -154,6 +159,8 @@ export function Sidebar({
           />
         </div>
       ) : null}
+
+      <ProjectsSection />
 
       <div className="ec-sidebar__section">
         <span className="ec-sidebar__caption">Recents</span>

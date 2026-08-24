@@ -98,7 +98,11 @@ export default function App() {
   const newTask = async () => {
     try {
       setError(null);
-      const session = await createSession();
+      // With a project selected in the sidebar, the new task is born into
+      // it — the project's folders seed the task's sandbox.
+      const session = await createSession(
+        useAppStore.getState().projectFilter ?? undefined,
+      );
       await revealTask(session.id);
     } catch (e) {
       // Silently swallowing this left the button looking dead: no task, no

@@ -41,6 +41,8 @@ pub fn run() {
             commands::resolve_approval,
             commands::answer_question,
             commands::stop_task,
+            commands::save_project,
+            commands::delete_project,
             commands::list_profiles,
             commands::save_profile,
             commands::delete_profile,

@@ -1206,7 +1206,14 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = SessionStore::new(crate::storage::paths::DataRoot::at(tmp.path().into()));
         let meta = store
-            .create("t", "p", PermissionMode::AskToMakeChanges, "m", None)
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskToMakeChanges,
+                "m",
+                None,
+                Vec::new(),
+            )
             .unwrap();
         let entries = vec![
             user("u1", "write it"),

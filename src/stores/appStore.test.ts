@@ -20,6 +20,8 @@ vi.mock("@/ipc/commands", () => ({
   deleteSession: vi.fn(),
   createSession: vi.fn(),
   branchSession: vi.fn(),
+  saveProject: vi.fn(),
+  deleteProject: vi.fn(),
   attachFolder: vi.fn(),
   detachFolder: vi.fn(),
   listGrants: vi.fn(),
@@ -29,6 +31,7 @@ vi.mock("@/ipc/commands", () => ({
 
 import * as api from "@/ipc/commands";
 import {
+  filterSessions,
   holdSessionList,
   resetSessionListScheduler,
   useAppStore,
@@ -166,6 +169,51 @@ describe("list ordering", () => {
     expect(useAppStore.getState().sessions.map((s) => s.title)).toEqual([
       "renamed on disk",
     ]);
+  });
+});
+
+describe("projects", () => {
+  it("creates a task inside the given project", async () => {
+    (api.createSession as Mock).mockResolvedValue({
+      ...meta("A", "t"),
+      project_id: "proj-1",
+    });
+    await useAppStore.getState().createSession("proj-1");
+    expect(api.createSession).toHaveBeenCalledWith(undefined, "proj-1");
+  });
+
+  it("clears the project filter only when its own project is deleted", async () => {
+    (api.deleteProject as Mock).mockResolvedValue([]);
+    useAppStore.setState({ projectFilter: "proj-1" });
+    await useAppStore.getState().deleteProject("proj-1");
+    expect(useAppStore.getState().projectFilter).toBeNull();
+
+    useAppStore.setState({ projectFilter: "proj-2" });
+    await useAppStore.getState().deleteProject("proj-9");
+    expect(useAppStore.getState().projectFilter).toBe("proj-2");
+  });
+});
+
+describe("filterSessions", () => {
+  const rows = [
+    { ...meta("A", "Trip planning"), profile_id: "p1", project_id: "prj" },
+    { ...meta("B", "Quarterly report"), profile_id: "p2" },
+  ];
+
+  it("ANDs profile, project, and search together", () => {
+    const ids = (f: Parameters<typeof filterSessions>[1]): string[] =>
+      filterSessions(rows, f).map((s) => s.id);
+
+    expect(ids({ profile: null, project: null, query: "" })).toEqual([
+      "A",
+      "B",
+    ]);
+    expect(ids({ profile: "p1", project: null, query: "" })).toEqual(["A"]);
+    expect(ids({ profile: null, project: "prj", query: "" })).toEqual(["A"]);
+    expect(ids({ profile: null, project: null, query: "  QUARTER " })).toEqual([
+      "B",
+    ]);
+    expect(ids({ profile: "p2", project: "prj", query: "" })).toEqual([]);
   });
 });
 
