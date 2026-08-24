@@ -38,8 +38,9 @@ interface AppStore {
   activeProfileId: string;
   /** Sidebar filter: null shows every profile's sessions. */
   profileFilter: string | null;
-  /** Sidebar filter: the selected project, or null for all tasks. */
-  projectFilter: string | null;
+  /** The project whose window fills the main area, or null when a task
+      (or nothing) is open there instead. */
+  openProjectId: string | null;
   error: string | null;
 
   bootstrap: () => Promise<void>;
@@ -49,7 +50,7 @@ interface AppStore {
   createSession: (projectId?: string) => Promise<SessionMeta>;
   saveProject: (project: Project) => Promise<void>;
   deleteProject: (projectId: string) => Promise<void>;
-  setProjectFilter: (projectId: string | null) => void;
+  setOpenProject: (projectId: string | null) => void;
   /** Cut a new task from a session's history at one of its entries. */
   branchSession: (
     sessionId: string,
@@ -86,7 +87,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   grants: [],
   activeProfileId: "",
   profileFilter: null,
-  projectFilter: null,
+  openProjectId: null,
   error: null,
 
   bootstrap: async () => {
@@ -142,16 +143,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   deleteProject: async (projectId) => {
     const projects = await api.deleteProject(projectId);
-    // A filter pointing at a deleted project would show an empty list
-    // with no way to see why.
+    // A window showing a deleted project would be a view of nothing; the
+    // main area falls back to the open task.
     set({
       projects,
-      projectFilter:
-        get().projectFilter === projectId ? null : get().projectFilter,
+      openProjectId:
+        get().openProjectId === projectId ? null : get().openProjectId,
     });
   },
 
-  setProjectFilter: (projectId) => set({ projectFilter: projectId }),
+  setOpenProject: (projectId) => set({ openProjectId: projectId }),
 
   branchSession: async (sessionId, entryId, title) => {
     const session = await api.branchSession(sessionId, entryId, title);

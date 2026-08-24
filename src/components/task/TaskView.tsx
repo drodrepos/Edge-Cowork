@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import * as Menu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowUp,
   Check,
@@ -6,6 +7,7 @@ import {
   Copy,
   GitBranch,
   Monitor,
+  MoreHorizontal,
   Square,
   X,
 } from "lucide-react";
@@ -18,7 +20,13 @@ import {
   needsCardReload,
   useTaskStore,
 } from "@/stores/taskStore";
-import { EmptyState, Icon, IconButton } from "@/components/ui/primitives";
+import {
+  ConfirmDialog,
+  EmptyState,
+  Icon,
+  IconButton,
+} from "@/components/ui/primitives";
+import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
@@ -29,12 +37,16 @@ import "./TaskView.css";
 export function TaskView({
   onOpenSettings,
   onRevealTask,
+  onOpenProject,
   inert = false,
 }: {
   onOpenSettings: () => void;
   /** Opens a task wherever it is, clearing any filter that would hide it
       — a fresh branch, or the banner's link back to the parent. */
   onRevealTask: (id: string) => void;
+  /** The header breadcrumb's link: fills the main area with the task's
+      project window. */
+  onOpenProject: (id: string) => void;
   /** Set while a panel covers this view: its controls must leave the tab
       order rather than accepting keystrokes the user cannot see. */
   inert?: boolean;
@@ -62,7 +74,15 @@ export function TaskView({
     s.sessions.find((meta) => meta.id === sessionId),
   );
   const branchSession = useAppStore((s) => s.branchSession);
+  const renameSession = useAppStore((s) => s.renameSession);
+  const deleteSession = useAppStore((s) => s.deleteSession);
+  const sessions = useAppStore((s) => s.sessions);
   const setAppError = useAppStore((s) => s.setError);
+  /** The breadcrumb's target — absent when the task is in no project (or
+      the project was deleted; the crumb then simply doesn't render). */
+  const taskProject = useAppStore((s) =>
+    s.projects.find((p) => p.id === session?.project_id),
+  );
   // The banner's target. Absent when the parent was deleted; the link
   // then degrades to plain words rather than a dead click.
   const parent = useAppStore((s) =>
@@ -167,6 +187,52 @@ export function TaskView({
     }
   };
 
+  // The header's rename — the sidebar row's twin. Focus is taken a frame
+  // after the input mounts (the WKWebView autoFocus rule), the draft is
+  // cleared BEFORE leaving rename mode on cancel so the blur that follows
+  // cannot commit it, and the menu's close-time focus restore is
+  // suppressed only when an item was chosen (same Radix dance as the
+  // sidebar).
+  const [renamingTitle, setRenamingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState("");
+  const [confirmDeleteTask, setConfirmDeleteTask] = useState(false);
+  const titleRef = useRef<HTMLInputElement>(null);
+  const headMenuChose = useRef(false);
+  useEffect(() => {
+    if (!renamingTitle) return;
+    const id = requestAnimationFrame(() => {
+      titleRef.current?.focus();
+      titleRef.current?.select();
+    });
+    return () => cancelAnimationFrame(id);
+  }, [renamingTitle]);
+
+  const commitTitle = async () => {
+    const next = titleDraft.trim();
+    setRenamingTitle(false);
+    if (!sessionId || !next || next === session?.title) return;
+    try {
+      await renameSession(sessionId, next);
+    } catch (e) {
+      setAppError(`Could not rename that task: ${e}`);
+    }
+  };
+  const cancelTitle = () => {
+    // Clear the draft first: the blur that follows must not commit it.
+    setTitleDraft("");
+    setRenamingTitle(false);
+  };
+  const removeTask = async () => {
+    setConfirmDeleteTask(false);
+    if (!sessionId) return;
+    try {
+      // Clears the open view too (the store's rule for the open session).
+      await deleteSession(sessionId);
+    } catch (e) {
+      setAppError(`Could not delete that task: ${e}`);
+    }
+  };
+
   const openBranchDialog = (entryId: string) => {
     if (!sessionId) return;
     setBranching({
@@ -199,7 +265,90 @@ export function TaskView({
 
   return (
     <section className="ec-task" inert={inert}>
-      <div className="ec-task__drag" data-tauri-drag-region />
+      {/* The header lives inside the drag strip — Tauri only starts a
+          drag from the element carrying the attribute, so its children
+          stay clickable. It says where this task IS ("Project › name")
+          and carries the sidebar row's own rename/delete. */}
+      <div className="ec-task__drag" data-tauri-drag-region>
+        {session ? (
+          <header className="ec-task__head">
+            {taskProject ? (
+              <button
+                className="ec-task__crumb"
+                title={`Open the ${taskProject.name} project`}
+                onClick={() => onOpenProject(taskProject.id)}
+              >
+                {taskProject.name} ›
+              </button>
+            ) : null}
+            {renamingTitle ? (
+              <input
+                ref={titleRef}
+                className="ec-task__renamefield"
+                value={titleDraft}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => void commitTitle()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void commitTitle();
+                  if (e.key === "Escape") {
+                    // Claim the key so the window-level handler does not
+                    // also close Settings behind this field.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelTitle();
+                  }
+                }}
+              />
+            ) : (
+              <span className="ec-task__name" title={session.title}>
+                {session.title}
+              </span>
+            )}
+            <Menu.Root>
+              <Menu.Trigger asChild>
+                <IconButton
+                  icon={MoreHorizontal}
+                  iconSize={14}
+                  label={`Actions for ${session.title}`}
+                  className="ec-task__headmenu"
+                />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content
+                  className="ec-menu"
+                  align="start"
+                  sideOffset={4}
+                  onCloseAutoFocus={(e) => {
+                    if (!headMenuChose.current) return;
+                    headMenuChose.current = false;
+                    e.preventDefault();
+                  }}
+                >
+                  <Menu.Item
+                    className="ec-menu__item"
+                    onSelect={() => {
+                      headMenuChose.current = true;
+                      setTitleDraft(session.title);
+                      setRenamingTitle(true);
+                    }}
+                  >
+                    Rename
+                  </Menu.Item>
+                  <Menu.Item
+                    className="ec-menu__item is-danger"
+                    onSelect={() => {
+                      headMenuChose.current = true;
+                      setConfirmDeleteTask(true);
+                    }}
+                  >
+                    Delete…
+                  </Menu.Item>
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
+          </header>
+        ) : null}
+      </div>
 
       <div
         className="ec-task__scroll"
@@ -447,6 +596,17 @@ export function TaskView({
           defaultTitle={branching.suggested}
           onCancel={() => setBranching(null)}
           onConfirm={(title) => void confirmBranch(title)}
+        />
+      ) : null}
+
+      {session ? (
+        <ConfirmDialog
+          open={confirmDeleteTask}
+          title="Delete this task?"
+          body={deleteTaskBody(session, sessions)}
+          confirmLabel="Delete"
+          onCancel={() => setConfirmDeleteTask(false)}
+          onConfirm={() => void removeTask()}
         />
       ) : null}
     </section>

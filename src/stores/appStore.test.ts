@@ -182,15 +182,15 @@ describe("projects", () => {
     expect(api.createSession).toHaveBeenCalledWith(undefined, "proj-1");
   });
 
-  it("clears the project filter only when its own project is deleted", async () => {
+  it("closes the project window only when its own project is deleted", async () => {
     (api.deleteProject as Mock).mockResolvedValue([]);
-    useAppStore.setState({ projectFilter: "proj-1" });
+    useAppStore.setState({ openProjectId: "proj-1" });
     await useAppStore.getState().deleteProject("proj-1");
-    expect(useAppStore.getState().projectFilter).toBeNull();
+    expect(useAppStore.getState().openProjectId).toBeNull();
 
-    useAppStore.setState({ projectFilter: "proj-2" });
+    useAppStore.setState({ openProjectId: "proj-2" });
     await useAppStore.getState().deleteProject("proj-9");
-    expect(useAppStore.getState().projectFilter).toBe("proj-2");
+    expect(useAppStore.getState().openProjectId).toBe("proj-2");
   });
 });
 

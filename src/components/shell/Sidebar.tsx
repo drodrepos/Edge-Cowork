@@ -18,12 +18,14 @@ import {
 } from "@/stores/appStore";
 import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
 import { ProjectsSection } from "@/components/projects/ProjectsSection";
+import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import "./Sidebar.css";
 
 export function Sidebar({
   activeSessionId,
   onOpenSession,
   onRevealSession,
+  onOpenProject,
   onNewTask,
   onOpenSettings,
   onManageProfiles,
@@ -34,6 +36,8 @@ export function Sidebar({
   /** Opens a task the current filters might hide — the branch glyph's
       walk to a parent that a search or profile filter has filtered out. */
   onRevealSession: (id: string) => void;
+  /** Fills the main area with a project's window. */
+  onOpenProject: (id: string) => void;
   onNewTask: () => void;
   onOpenSettings: () => void;
   /** Opens Settings on the Profiles pane, not wherever it last was. */
@@ -41,8 +45,7 @@ export function Sidebar({
   /** Lets the app clear the filter when it opens a task the filter hides. */
   registerClearSearch?: (clear: () => void) => void;
 }) {
-  const { sessions, profiles, profileFilter, projectFilter, activeProfileId } =
-    useAppStore();
+  const { sessions, profiles, profileFilter, activeProfileId } = useAppStore();
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
   const setActiveProfile = useAppStore((s) => s.setActiveProfile);
   const renameSession = useAppStore((s) => s.renameSession);
@@ -55,9 +58,11 @@ export function Sidebar({
   // one sidebar action that goes through a confirm dialog.
   const [confirmDelete, setConfirmDelete] = useState<SessionMeta | null>(null);
 
+  // Recents stays global — a project's own tasks are listed in its
+  // window, not by filtering this list.
   const visible = filterSessions(sessions, {
     profile: profileFilter,
-    project: projectFilter,
+    project: null,
     query,
   });
   // For the branch glyphs: does a row's parent still exist? A Set, not a
@@ -160,7 +165,7 @@ export function Sidebar({
         </div>
       ) : null}
 
-      <ProjectsSection />
+      <ProjectsSection onOpenProject={onOpenProject} />
 
       <div className="ec-sidebar__section">
         <span className="ec-sidebar__caption">Recents</span>
@@ -378,16 +383,7 @@ export function Sidebar({
       <ConfirmDialog
         open={confirmDelete !== null}
         title="Delete this task?"
-        // The absolute promise is only made when it is true: a task's
-        // branches carry their own copies of its history and backups, and
-        // those survive this deletion by design (the branch ruling of
-        // 2026-08-23) — so when branches exist, the dialog says so.
-        body={`“${confirmDelete?.title ?? ""}” and everything it saved will be removed from this Mac. This can’t be undone.${
-          confirmDelete != null &&
-          sessions.some((s) => s.parent_session_id === confirmDelete.id)
-            ? " Tasks branched from it keep their own copies of its history and backups."
-            : ""
-        }`}
+        body={confirmDelete ? deleteTaskBody(confirmDelete, sessions) : ""}
         confirmLabel="Delete"
         onCancel={() => setConfirmDelete(null)}
         onConfirm={() => {

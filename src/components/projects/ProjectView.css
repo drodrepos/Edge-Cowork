@@ -1,0 +1,95 @@
+/* The project window rides TaskView's shell classes (.ec-task,
+   .ec-task__drag, .ec-task__scroll, .ec-task__column) so the two views
+   share one layout; only the project content styles live here. */
+
+.ec-project-view__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s3);
+  margin-bottom: var(--s4);
+}
+.ec-project-view__name {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ec-project-view__actions {
+  display: flex;
+  gap: var(--s2);
+  flex-shrink: 0;
+}
+
+.ec-project-view__caption {
+  margin: var(--s4) 0 var(--s2);
+  font-size: 11px;
+  font-weight: 500;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-tertiary);
+}
+
+.ec-project-view__instructions {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  color: var(--text-secondary);
+}
+
+.ec-project-view__none {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+
+.ec-project-view__folders {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ec-project-view__folders li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.ec-project-view__new {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  margin: 0 0 var(--s2);
+  padding: 6px 8px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-chip);
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+.ec-project-view__new:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ec-project-view__tasks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ec-project-view__task {
+  display: block;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--r-chip);
+  text-align: left;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ec-project-view__task:hover {
+  background: var(--bg-hover);
+}

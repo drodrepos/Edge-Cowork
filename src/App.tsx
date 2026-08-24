@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
+import { ProjectView } from "@/components/projects/ProjectView";
 import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
 import { ConfirmDialog } from "@/components/ui/primitives";
 import { useAppStore } from "@/stores/appStore";
@@ -19,6 +20,8 @@ export default function App() {
   const appError = useAppStore((s) => s.error);
   const openSession = useTaskStore((s) => s.open);
   const sessionId = useTaskStore((s) => s.sessionId);
+  const openProjectId = useAppStore((s) => s.openProjectId);
+  const setOpenProject = useAppStore((s) => s.setOpenProject);
   const [showSettings, setShowSettings] = useState(false);
   // Which pane Settings shows. Held here, not in the panel: the profile
   // switcher and the model chip open Settings on the pane they mean, and
@@ -87,6 +90,8 @@ export default function App() {
   const revealTask = async (id: string) => {
     closeSettings();
     clearSearch.current?.();
+    // Opening a task always hands the main area back to the chat.
+    setOpenProject(null);
     const { sessions, profileFilter } = useAppStore.getState();
     const target = sessions.find((s) => s.id === id);
     if (profileFilter && target && target.profile_id !== profileFilter) {
@@ -95,18 +100,32 @@ export default function App() {
     await openSession(id);
   };
 
+  /** Fills the main area with a project's window. */
+  const openProjectView = (id: string) => {
+    closeSettings();
+    setOpenProject(id);
+  };
+
+  // The sidebar's New task is always a plain task; project-scoped
+  // creation lives in the project window (newTaskIn).
   const newTask = async () => {
     try {
       setError(null);
-      // With a project selected in the sidebar, the new task is born into
-      // it — the project's folders seed the task's sandbox.
-      const session = await createSession(
-        useAppStore.getState().projectFilter ?? undefined,
-      );
+      const session = await createSession();
       await revealTask(session.id);
     } catch (e) {
       // Silently swallowing this left the button looking dead: no task, no
       // message, nothing in the sidebar.
+      setError(`Could not start a new task: ${e}`);
+    }
+  };
+
+  const newTaskIn = async (projectId: string) => {
+    try {
+      setError(null);
+      const session = await createSession(projectId);
+      await revealTask(session.id);
+    } catch (e) {
       setError(`Could not start a new task: ${e}`);
     }
   };
@@ -150,12 +169,16 @@ export default function App() {
     // attribute, so clicks on children are unaffected.
     <div className="ec-app" data-tauri-drag-region>
       <Sidebar
-        activeSessionId={sessionId}
+        // The highlighted row mirrors the main area: when a project
+        // window covers it, no task row reads as open.
+        activeSessionId={openProjectId ? null : sessionId}
         onOpenSession={(id) => {
           closeSettings();
+          setOpenProject(null);
           void openSession(id);
         }}
         onRevealSession={(id) => void revealTask(id)}
+        onOpenProject={openProjectView}
         onNewTask={() => void newTask()}
         // The gear is a toggle: opening and closing from the same corner
         // beats a trip across the window to the X.
@@ -170,12 +193,22 @@ export default function App() {
             order and the accessibility tree — otherwise Tab walks into a
             composer the user cannot see and keystrokes land there. The
             sidebar stays reachable on purpose, so this is not a modal. */}
-        <TaskView
-          inert={showSettings}
-          // The chip and the empty-state nudge are both about models.
-          onOpenSettings={() => openSettingsAt("models")}
-          onRevealTask={(id) => void revealTask(id)}
-        />
+        {openProjectId ? (
+          <ProjectView
+            projectId={openProjectId}
+            inert={showSettings}
+            onOpenTask={(id) => void revealTask(id)}
+            onNewTaskInProject={() => void newTaskIn(openProjectId)}
+          />
+        ) : (
+          <TaskView
+            inert={showSettings}
+            // The chip and the empty-state nudge are both about models.
+            onOpenSettings={() => openSettingsAt("models")}
+            onRevealTask={(id) => void revealTask(id)}
+            onOpenProject={openProjectView}
+          />
+        )}
         {showSettings ? (
           <SettingsPanel
             pane={settingsPane}
