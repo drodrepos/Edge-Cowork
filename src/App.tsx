@@ -171,6 +171,16 @@ export default function App() {
     setSettingsPane("models");
   };
 
+  // The brand mark is the way home (user request, 2026-08-27): back to
+  // the launch screen with nothing open. Only the main area changes —
+  // search and the profile filter stay as set — and a working task keeps
+  // working; runs outlive the view that started them.
+  const goHome = () => {
+    closeSettings();
+    setOpenProject(null);
+    useTaskStore.getState().clear();
+  };
+
   return (
     // The desk layout: the warm backdrop fills the window and the sidebar
     // lives directly on it; the conversation surface is the one card
@@ -190,6 +200,7 @@ export default function App() {
         onRevealSession={(id) => void revealTask(id)}
         onOpenProject={openProjectView}
         onNewTask={() => void newTask()}
+        onHome={goHome}
         // The gear is a toggle: opening and closing from the same corner
         // beats a trip across the window to the X.
         onOpenSettings={() =>

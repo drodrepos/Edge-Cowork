@@ -20,7 +20,6 @@
    Weight contrast splits the family mark ("Edge") from the product word. */
 .ec-sidebar__brand {
   margin: 0 0 var(--s3);
-  padding: 0 6px;
   font-size: 16px;
   font-weight: 400;
   letter-spacing: -0.01em;
@@ -28,6 +27,20 @@
 }
 .ec-sidebar__brand strong {
   font-weight: 700;
+}
+/* The mark is the way home: a button that reads as the mark until hovered,
+   when it lights up like the rows beneath it. */
+.ec-sidebar__home {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--r-chip);
+  color: inherit;
+  letter-spacing: inherit;
+}
+.ec-sidebar__home:hover {
+  background: var(--bg-hover);
 }
 
 /* An affordance, not a monument: reads as a row, lights up on hover. */

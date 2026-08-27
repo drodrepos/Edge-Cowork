@@ -206,7 +206,7 @@ impl Tool for RunCommand {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Run a shell command inside the working folders. Every command needs the user's approval. Commands run offline (no network) and can only read and write within the working folders and their own temp dir. Output is capped; long-running commands time out. Any processes a command leaves running are stopped when it finishes, so do not try to start background servers or daemons.".into(),
+            description: "Run a shell command inside the working folders. Every command needs the user's approval. Commands run offline (no network) and can only read and write within the working folders and their own temp dir. Output is capped; long-running commands time out. Any processes a command leaves running are stopped when it finishes, so do not try to start background servers or daemons. Anything a command removes or overwrites is gone for good — only the copy of the working folders taken before it ran remains — so to delete something, use delete_path, which moves it to the Trash.".into(),
             parameters: crate::tools::fs::schema(
                 json!({
                     "command": {"type": "string", "description": "The command line, run with /bin/sh -c"},

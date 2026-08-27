@@ -17,6 +17,7 @@ import {
 import type { AskUserArgs, PendingApproval, TrashItem } from "@/ipc/types";
 import {
   defaultFocus,
+  confinementLine,
   describeTrashItem,
   shouldTakeFocus,
 } from "./approvalCard";
@@ -58,10 +59,6 @@ export function ApprovalCard({
     });
     return () => cancelAnimationFrame(id);
   }, [request.requestId, focus, denying]);
-  const folderNames = folders
-    .map((path) => path.split("/").filter(Boolean).pop() ?? path)
-    .join(", ");
-
   return (
     <section
       className={`ec-card ec-card--approval${request.destructive ? " is-destructive" : ""}${escalated ? " is-escalation" : ""}`}
@@ -94,11 +91,7 @@ export function ApprovalCard({
         // The confinement statement is only printed because Seatbelt makes
         // it literally true — see sandbox/seatbelt.rs.
         <p className="ec-card__confine">
-          Runs offline
-          {folderNames
-            ? `, reading and changing files only in ${folderNames}`
-            : ""}
-          .
+          {confinementLine(folders, request.backupError == null)}
         </p>
       ) : null}
 

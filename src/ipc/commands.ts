@@ -12,6 +12,7 @@ import type {
   AttachOutcome,
   BackupStats,
   Bootstrap,
+  NewTask,
   DiscoveredEndpoint,
   GrantRecord,
   ModelConfig,
@@ -34,7 +35,7 @@ export const setAppearance = (appearance: Appearance) =>
 export const listSessions = () => invoke<SessionMeta[]>("list_sessions");
 
 export const createSession = (title?: string, projectId?: string) =>
-  invoke<SessionMeta>("create_session", {
+  invoke<NewTask>("create_session", {
     title: title ?? null,
     projectId: projectId ?? null,
   });

@@ -169,19 +169,61 @@ interface TaskStore {
   stop: () => Promise<void>;
 }
 
-let flushHandle: number | null = null;
+/** Whether a frame flush is already queued. A flag, not the frame id:
+    with a synchronous requestAnimationFrame (the tests' stub) the
+    callback nulled the handle BEFORE the id was assigned over it, and
+    the stale id then swallowed every later flush. */
+let flushScheduled = false;
 let pendingText = "";
 /** Bumped on every open() so stale async work can identify itself. */
 let openToken = 0;
+
+/**
+ * What a run in flight has built up so far, by session. A run outlives
+ * the view that started it — going home or to another task must not stop
+ * it — so its events keep this record whether or not a view is watching,
+ * and open() restores it: a reopened working task shows its streaming
+ * text, its live action rows, and the stop button, instead of an idle
+ * composer over a run the backend then refuses to double ("This task is
+ * already working" — live run, 2026-08-27). Removed when the run's
+ * command returns.
+ */
+interface LiveRun {
+  text: string;
+  actions: TaskStore["liveActions"];
+  /** Running, or the parked status the engine last announced. */
+  status: SessionStatus;
+}
+const liveRuns = new Map<string, LiveRun>();
+
+/**
+ * Stamp the most recent *unfinished* row with this id. Matching every
+ * row instead made a reused call id flip an already-completed action to
+ * the new one's outcome — a finished read visibly turning red because a
+ * later write failed. Returns the same array when nothing matched.
+ */
+function stampFinished(
+  actions: TaskStore["liveActions"],
+  callId: string,
+  status: string,
+): TaskStore["liveActions"] {
+  for (let i = actions.length - 1; i >= 0; i -= 1) {
+    if (actions[i].callId === callId && actions[i].status === undefined) {
+      return actions.map((a, j) => (j === i ? { ...a, status } : a));
+    }
+  }
+  return actions;
+}
 
 export const useTaskStore = create<TaskStore>((set, get) => {
   /** True when `sessionId` is still the session on screen. */
   const isCurrent = (sessionId: string) => get().sessionId === sessionId;
 
   const scheduleFlush = (sessionId: string) => {
-    if (flushHandle !== null) return;
-    flushHandle = requestAnimationFrame(() => {
-      flushHandle = null;
+    if (flushScheduled) return;
+    flushScheduled = true;
+    requestAnimationFrame(() => {
+      flushScheduled = false;
       const chunk = pendingText;
       pendingText = "";
       if (!chunk || !isCurrent(sessionId)) return;
@@ -189,8 +231,32 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     });
   };
 
-  /** Events are addressed to the session that produced them. */
+  /** Events are addressed to the session that produced them: the run's
+      record first, watched or not, then the view if it is showing that
+      session. */
   const handleEvent = (sessionId: string, event: AgentEvent) => {
+    const run = liveRuns.get(sessionId);
+    if (run) {
+      switch (event.type) {
+        case "textDelta":
+          run.text += event.delta;
+          break;
+        case "toolStarted":
+          run.actions = [
+            ...run.actions,
+            { callId: event.callId, summary: event.summary },
+          ];
+          break;
+        case "toolFinished":
+          run.actions = stampFinished(run.actions, event.callId, event.status);
+          break;
+        case "taskState":
+          run.status = isParkedStatus(event.state) ? event.state : "running";
+          break;
+        default:
+          break;
+      }
+    }
     if (!isCurrent(sessionId)) return;
 
     switch (event.type) {
@@ -207,27 +273,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         });
         break;
       case "toolFinished": {
-        // Stamp the most recent *unfinished* row with this id. Matching every
-        // row instead made a reused call id flip an already-completed action
-        // to the new one's outcome — a finished read visibly turning red
-        // because a later write failed.
-        const actions = get().liveActions;
-        let target = -1;
-        for (let i = actions.length - 1; i >= 0; i -= 1) {
-          if (
-            actions[i].callId === event.callId &&
-            actions[i].status === undefined
-          ) {
-            target = i;
-            break;
-          }
-        }
-        if (target < 0) break;
-        set({
-          liveActions: actions.map((a, i) =>
-            i === target ? { ...a, status: event.status } : a,
-          ),
-        });
+        const stamped = stampFinished(
+          get().liveActions,
+          event.callId,
+          event.status,
+        );
+        if (stamped !== get().liveActions) set({ liveActions: stamped });
         break;
       }
       case "permissionRequest":
@@ -279,21 +330,24 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   /**
    * Shared tail for every command that drives a run: re-read the log (it is
    * the truth), and settle the live buffers — but only if this session is
-   * still the one being displayed.
+   * the one being displayed. By SESSION, not by the view token the run
+   * began under: a run's end belongs to whichever view shows its task
+   * now, a reopened one included (live run, 2026-08-27 — settled by
+   * token, a task left and reopened mid-run kept its stop button and
+   * streaming text after the reply had landed in the log).
    *
    * Returns false ONLY when this session is still current and the log
    * could not be read — the one case where an optimistically-cleared card
-   * may need restoring. The stale-token exits also return true: not "the
+   * may need restoring. The not-current exits also return true: not "the
    * log was read" but "the result no longer matters to this session", so
    * a caller must still re-check its own token before acting on false.
    */
   const settle = async (
     sessionId: string,
-    token: number,
     status: SessionStatus,
   ): Promise<boolean> => {
+    if (!isCurrent(sessionId)) return true;
     pendingText = "";
-    if (token !== openToken || !isCurrent(sessionId)) return true;
 
     let entries: SessionEntry[] | null = null;
     try {
@@ -302,7 +356,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // The session can vanish mid-run (deleted from the sidebar). Keep
       // whatever is on screen rather than leaving the view stuck mid-stream.
     }
-    if (token !== openToken || !isCurrent(sessionId)) return true;
+    if (!isCurrent(sessionId)) return true;
 
     if (!entries) {
       // Without the log, fall back to the call's own status word and leave
@@ -354,7 +408,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
    */
   const drive = async (
     sessionId: string,
-    token: number,
     call: (onEvent: (e: AgentEvent) => void) => Promise<SessionStatus>,
   ): Promise<{ ok: boolean; sawLog: boolean }> => {
     // Typed end to end (twelfth round): the wrapped IPC calls already
@@ -364,15 +417,17 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // round to notice (thirteenth).
     let status: SessionStatus = "idle";
     let ok = true;
+    liveRuns.set(sessionId, { text: "", actions: [], status: "running" });
     try {
       set({ status: "running" });
       status = await call((e) => handleEvent(sessionId, e));
     } catch (e) {
       ok = false;
-      if (token === openToken && isCurrent(sessionId))
-        set({ error: String(e) });
+      if (isCurrent(sessionId)) set({ error: String(e) });
+    } finally {
+      liveRuns.delete(sessionId);
     }
-    return { ok, sawLog: await settle(sessionId, token, status) };
+    return { ok, sawLog: await settle(sessionId, status) };
   };
 
   /**
@@ -457,6 +512,21 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // Same guarded read reloadCard uses; a newer open() started while
       // this read was in flight is discarded by the token check inside.
       await refreshFromLog(sessionId, token);
+
+      // A run still in flight for this task: put back what its events
+      // built while no view was watching, and show it working. The log
+      // read above already restored any parked card, and a parked
+      // status stays parked. The frame buffer is dropped, not flushed:
+      // the record already holds every delta it would have appended.
+      const run = liveRuns.get(sessionId);
+      if (run && token === openToken && isCurrent(sessionId)) {
+        pendingText = "";
+        set((s) => ({
+          streaming: run.text,
+          liveActions: run.actions,
+          status: isParkedStatus(s.status) ? s.status : run.status,
+        }));
+      }
     },
 
     clear: () => {
@@ -507,9 +577,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         throw e;
       }
 
-      await drive(sessionId, token, (onEvent) =>
-        api.runTurn(sessionId, onEvent),
-      );
+      await drive(sessionId, (onEvent) => api.runTurn(sessionId, onEvent));
     },
 
     respondToApproval: async (requestId, approved, options) => {
@@ -521,7 +589,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (pending.requestId !== requestId) return;
       const token = openToken;
       set({ pendingApproval: null });
-      const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
+      const { ok, sawLog } = await drive(sessionId, (onEvent) =>
         api.resolveApproval(
           sessionId,
           requestId,
@@ -555,7 +623,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (!sameQuestionCard(pending, saw)) return;
       const token = openToken;
       set({ pendingQuestions: null });
-      const { ok, sawLog } = await drive(sessionId, token, (onEvent) =>
+      const { ok, sawLog } = await drive(sessionId, (onEvent) =>
         // The submit names what the user SAW — the render-bound card.
         api.answerQuestion(
           sessionId,

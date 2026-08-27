@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  confinementLine,
   defaultFocus,
   describeTrashItem,
   shouldTakeFocus,
@@ -124,5 +125,28 @@ describe("describeTrashItem", () => {
     expect(describeTrashItem(item({ kind: "outside" }))).toBe(
       "outside the working folders",
     );
+  });
+});
+
+describe("confinementLine", () => {
+  // The line is printed only because Seatbelt makes it true; the copy
+  // clause names the shell's real safety net — a command's removals are
+  // not trashed, the folder copy taken before it is what restores them.
+  it("names the folders and the copy taken before the command", () => {
+    expect(confinementLine(["/Users/me/Reports"], true)).toBe(
+      "Runs offline, reading and changing files only in Reports. A copy of Reports was saved first; it can be restored from Show file backups.",
+    );
+    expect(confinementLine(["/a/Reports", "/b/Drafts"], true)).toBe(
+      "Runs offline, reading and changing files only in Reports, Drafts. A copy of each was saved first; they can be restored from Show file backups.",
+    );
+  });
+
+  it("drops the copy clause when the clone failed, and the folder clause with no folders", () => {
+    // A failed clone shows the proceed-without-backup override instead;
+    // the line must not claim a copy that does not exist.
+    expect(confinementLine(["/a/Reports"], false)).toBe(
+      "Runs offline, reading and changing files only in Reports.",
+    );
+    expect(confinementLine([], true)).toBe("Runs offline.");
   });
 });

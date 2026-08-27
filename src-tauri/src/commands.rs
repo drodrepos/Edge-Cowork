@@ -85,6 +85,17 @@ pub struct Bootstrap {
     pub app_version: String,
 }
 
+/// What New task hands back: the fresh task, and the ids of any other
+/// blank tasks it swept away (the sidebar drops those rows). The fresh
+/// task may itself be a recycled blank under an id the sidebar already
+/// shows — replace by id, never append blindly.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewTask {
+    pub session: SessionMeta,
+    pub replaced: Vec<String>,
+}
+
 #[tauri::command]
 pub fn get_bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
     let listing = projects::scan(&state.root)?;
@@ -131,7 +142,7 @@ pub fn create_session(
     state: State<'_, AppState>,
     title: Option<String>,
     project_id: Option<String>,
-) -> AppResult<SessionMeta> {
+) -> AppResult<NewTask> {
     let settings = state.settings()?;
     let model_label = settings
         .active_model()
@@ -163,14 +174,41 @@ pub fn create_session(
         }
         None => Vec::new(),
     };
-    Ok(state.sessions.create(
-        title.as_deref().unwrap_or(sessions::DEFAULT_TITLE),
-        &state.active_profile_id()?,
-        settings.last_permission_mode,
-        &model_label,
-        project_id,
-        seed_grants,
-    )?)
+    let profile_id = state.active_profile_id()?;
+    let title = title.as_deref().unwrap_or(sessions::DEFAULT_TITLE);
+    // New task never leaves a blank task behind (user ruling, 2026-08-27):
+    // the profile's newest blank is made fresh again under its own id —
+    // nothing set on it carries over, folders included — and any older
+    // blanks go. A blank has never run, so there is nothing to cancel;
+    // the call keeps the sidebar delete's shape all the same.
+    let mut blanks = state.sessions.blank_sessions(&profile_id)?.into_iter();
+    let keep = blanks.next();
+    let mut replaced = Vec::new();
+    for extra in blanks {
+        state.cancel_run(&extra.id);
+        state.sessions.delete(&extra.id)?;
+        replaced.push(extra.id);
+    }
+    let session = match keep {
+        Some(blank) => state.sessions.recycle(
+            &blank.id,
+            title,
+            &profile_id,
+            settings.last_permission_mode,
+            &model_label,
+            project_id,
+            seed_grants,
+        )?,
+        None => state.sessions.create(
+            title,
+            &profile_id,
+            settings.last_permission_mode,
+            &model_label,
+            project_id,
+            seed_grants,
+        )?,
+    };
+    Ok(NewTask { session, replaced })
 }
 
 #[tauri::command]

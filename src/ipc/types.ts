@@ -68,6 +68,14 @@ export interface Bootstrap {
   appVersion: string;
 }
 
+/** What New task hands back: the fresh task — possibly a recycled blank
+    under an id the list already shows, so replace by id — and the ids of
+    the other blank tasks it swept away. */
+export interface NewTask {
+  session: SessionMeta;
+  replaced: string[];
+}
+
 /**
  * attach_folder's reply: the task's new scope plus the refreshed grant
  * list in one round trip, so the two can never disagree mid-update.

@@ -177,8 +177,12 @@ function FolderGrantDialog({
             while it works on this task.
           </Dialog.Description>
           <p className="ec-dialog__body ec-dialog__danger">
-            It can also delete files here — deleting always asks you first, and
-            anything deleted goes to the Trash.
+            It can also delete files here — deleting always asks you first.
+          </p>
+          <p className="ec-dialog__body">
+            Files the app deletes go to the Trash. A command you approve can
+            change or remove files directly, so a copy of this folder is saved
+            before each one runs.
           </p>
           <p className="ec-dialog__body">
             “Always allow” keeps this folder in your list so future tasks can

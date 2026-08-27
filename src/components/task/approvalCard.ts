@@ -59,6 +59,33 @@ const count = new Intl.NumberFormat("en-US");
  * ("1,000+ items") and the byte figure, also a floor, is dropped. A folder
  * with no count at all could not be listed — unknown, never "empty".
  */
+/**
+ * The shell card's promise, printed only because Seatbelt makes it
+ * literally true (see sandbox/seatbelt.rs), plus the safety net the user
+ * asked to have named (2026-08-27): a command's removals are NOT trashed —
+ * the profile lets it unlink inside the working folders — so the copy of
+ * those folders taken before every command is what makes its damage
+ * restorable. The copy line is printed only when that clone succeeded
+ * (`copied`); a failed one shows the proceed-without-backup override.
+ */
+export function confinementLine(folders: string[], copied: boolean): string {
+  const names = folders.map(
+    (path) => path.split("/").filter(Boolean).pop() ?? path,
+  );
+  let line = "Runs offline";
+  if (names.length > 0) {
+    line += `, reading and changing files only in ${names.join(", ")}`;
+  }
+  line += ".";
+  if (copied && names.length === 1) {
+    line += ` A copy of ${names[0]} was saved first; it can be restored from Show file backups.`;
+  } else if (copied && names.length > 1) {
+    line +=
+      " A copy of each was saved first; they can be restored from Show file backups.";
+  }
+  return line;
+}
+
 export function describeTrashItem(item: TrashItem): string {
   switch (item.kind) {
     case "file":

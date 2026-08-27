@@ -27,6 +27,7 @@ export function Sidebar({
   onRevealSession,
   onOpenProject,
   onNewTask,
+  onHome,
   onOpenSettings,
   onManageProfiles,
   registerClearSearch,
@@ -39,6 +40,8 @@ export function Sidebar({
   /** Fills the main area with a project's window. */
   onOpenProject: (id: string) => void;
   onNewTask: () => void;
+  /** The brand mark: back to the launch screen with nothing open. */
+  onHome: () => void;
   onOpenSettings: () => void;
   /** Opens Settings on the Profiles pane, not wherever it last was. */
   onManageProfiles: () => void;
@@ -144,7 +147,9 @@ export function Sidebar({
       {/* "Edge" is the family mark, the second word names this product —
           the weight contrast is what will tie Edge apps together. */}
       <h1 className="ec-sidebar__brand">
-        <strong>Edge</strong> Cowork
+        <button className="ec-sidebar__home" title="Home" onClick={onHome}>
+          <strong>Edge</strong> Cowork
+        </button>
       </h1>
 
       <button className="ec-sidebar__new" onClick={onNewTask}>

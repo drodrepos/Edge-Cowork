@@ -138,9 +138,20 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   createSession: async (projectId) => {
-    const session = await api.createSession(undefined, projectId);
+    const { session, replaced } = await api.createSession(undefined, projectId);
     listEpoch += 1; // invalidate any scan started before this task existed
-    set({ sessions: [session, ...get().sessions] });
+    // The fresh task may be a recycled blank the list already shows —
+    // replace by id — and the blanks it swept away leave the list. One
+    // of those may be the open view; clear it as the delete path does.
+    const gone = new Set(replaced);
+    set({
+      sessions: [
+        session,
+        ...get().sessions.filter((s) => s.id !== session.id && !gone.has(s.id)),
+      ],
+    });
+    const open = useTaskStore.getState().sessionId;
+    if (open && gone.has(open)) useTaskStore.getState().clear();
     return session;
   },
 

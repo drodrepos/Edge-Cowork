@@ -434,6 +434,21 @@ describe("open", () => {
     ]);
   });
 
+  it("clear() closes the view and discards the closed task's late read", async () => {
+    // Home (the brand mark) closes whatever is open; a transcript read
+    // still in flight for it must not land on the empty screen.
+    const slow = deferred<SessionEntry[]>();
+    (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
+    const opening = useTaskStore.getState().open("A");
+    useTaskStore.getState().clear();
+    slow.resolve([
+      { t: "user", id: "a1", ts: 1, content: "from A", queued: false },
+    ]);
+    await opening;
+    expect(useTaskStore.getState().sessionId).toBeNull();
+    expect(useTaskStore.getState().items).toEqual([]);
+  });
+
   it("restores a parked approval card from the log", async () => {
     (api.getTranscript as Mock).mockResolvedValue([
       { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
@@ -818,6 +833,78 @@ describe("open", () => {
 });
 
 describe("running a turn", () => {
+  it("re-attaches to a run still in flight when its task is reopened", async () => {
+    // Live run, 2026-08-27: going home (or to another task) mid-run and
+    // coming back showed an idle composer over a run the backend then
+    // refused to double — the run's events were dropped for good once
+    // the view token changed, so nothing could show the task working.
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "part one" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+
+    // Home, then more of the run arrives with no view watching.
+    useTaskStore.getState().clear();
+    emit({ type: "textDelta", delta: ", part two" });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "ok",
+      summary: "Read a.txt",
+    });
+    expect(useTaskStore.getState().streaming).toBe("");
+
+    // Reopening shows the run as it stands, still working.
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().status).toBe("running");
+    expect(useTaskStore.getState().streaming).toBe("part one, part two");
+    expect(useTaskStore.getState().liveActions).toEqual([
+      { callId: "c1", summary: "Read a.txt", status: "ok" },
+    ]);
+
+    // From here events land live, and the run's end settles THIS view —
+    // not the one the run began under.
+    emit({ type: "textDelta", delta: ", part three" });
+    expect(useTaskStore.getState().streaming).toBe(
+      "part one, part two, part three",
+    );
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "part one, part two, part three",
+        tool_calls: [],
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+    run.resolve("idle");
+    await sending;
+    expect(useTaskStore.getState().status).toBe("idle");
+    expect(useTaskStore.getState().streaming).toBe("");
+    expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
+      "hello",
+      "part one, part two, part three",
+    ]);
+  });
+
   it("ignores events from a session the user has navigated away from", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");

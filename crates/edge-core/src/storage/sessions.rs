@@ -95,6 +95,8 @@ pub enum StorageError {
     BranchUnsettled(String),
     #[error("{0} is not a valid id")]
     InvalidId(String),
+    #[error("task {0} is not blank")]
+    NotBlank(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -758,6 +760,84 @@ impl SessionStore {
         }
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    /// Whether a task is blank: never sent a message. Only such a task
+    /// still wears [`DEFAULT_TITLE`] with `auto_titled` set (the first
+    /// message retitles it; a user's own title clears the flag), is not a
+    /// branch (a branch holds copied history), and has no conversation in
+    /// its log — bookkeeping events alone do not make a task lived-in.
+    /// Attached folders, the permission mode, and the model deliberately
+    /// do NOT count (user ruling, 2026-08-27): they are metadata a
+    /// recycled blank must shed, or a folder chosen for an abandoned task
+    /// would ride into the next one unnoticed. The title check comes
+    /// first so only tasks still called "New task" have their log read.
+    pub fn is_blank(&self, meta: &SessionMeta) -> Result<bool, StorageError> {
+        if meta.title != DEFAULT_TITLE || !meta.auto_titled || meta.parent_session_id.is_some() {
+            return Ok(false);
+        }
+        let entries = self.entries(&meta.id)?;
+        Ok(entries
+            .iter()
+            .all(|e| matches!(e, SessionEntry::Event { .. })))
+    }
+
+    /// One profile's blank tasks, newest first.
+    pub fn blank_sessions(&self, profile_id: &str) -> Result<Vec<SessionMeta>, StorageError> {
+        let mut out = Vec::new();
+        for meta in self.list()? {
+            if meta.profile_id == profile_id && self.is_blank(&meta)? {
+                out.push(meta);
+            }
+        }
+        out.sort_by_key(|m| std::cmp::Reverse(m.created_at));
+        Ok(out)
+    }
+
+    /// Make a blank task fresh again under the SAME id: everything `create`
+    /// would set is set anew — title, mode, model, project, and folders
+    /// replaced wholesale, the log emptied, the clock restarted — so
+    /// nothing set on the abandoned blank carries over. The id is kept on
+    /// purpose: the open view, and any text typed into its composer (the
+    /// frontend keys drafts by id), stays put. Refused for anything that
+    /// is not blank ([`StorageError::NotBlank`]): a lived-in task is never
+    /// emptied by this path. The blank check and the reset happen under
+    /// the appender's lock, so a message cannot slip in between them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recycle(
+        &self,
+        id: &str,
+        title: &str,
+        profile_id: &str,
+        permission_mode: PermissionMode,
+        model_label: &str,
+        project_id: Option<String>,
+        session_grants: Vec<String>,
+    ) -> Result<SessionMeta, StorageError> {
+        let lock = std::sync::Arc::clone(&self.log_lock);
+        let _no_appends = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let current = self.load_meta(id)?;
+        if !self.is_blank(&current)? {
+            return Err(StorageError::NotBlank(id.to_string()));
+        }
+        let meta = self.update_meta(id, |m| {
+            m.title = title.to_string();
+            m.profile_id = profile_id.to_string();
+            m.project_id = project_id.clone();
+            m.parent_session_id = None;
+            m.branch_entry_id = None;
+            m.auto_titled = true;
+            m.status = SessionStatus::Idle;
+            m.permission_mode = permission_mode;
+            m.model_label = model_label.to_string();
+            m.session_grants = session_grants.clone();
+            m.created_at = now_ms();
+            true
+        })?;
+        // Empty of conversation by the check above; any bookkeeping
+        // events go too — a fresh task starts with a fresh log.
+        fs::write(self.log_path(id), b"")?;
+        Ok(meta)
     }
 
     /// Branch: copy history up to and including `entry_id` into a new
@@ -1793,6 +1873,182 @@ mod tests {
         assert_eq!(m.project_id.as_deref(), Some("proj-1"));
         let loaded = s.load_meta(&m.id).unwrap();
         assert_eq!(loaded.session_grants, ["/g/reports", "/g/data"]);
+    }
+
+    fn blank_in(s: &SessionStore, profile: &str) -> SessionMeta {
+        s.create(
+            DEFAULT_TITLE,
+            profile,
+            PermissionMode::AskEveryTime,
+            "m",
+            None,
+            vec![],
+        )
+        .unwrap()
+    }
+
+    fn user_entry(content: &str) -> SessionEntry {
+        SessionEntry::User {
+            id: new_id(),
+            ts: 1,
+            content: content.into(),
+            queued: false,
+        }
+    }
+
+    /// A task that has never been sent a message is blank; one message
+    /// makes it lived-in for good.
+    #[test]
+    fn a_fresh_task_is_blank_until_its_first_message() {
+        let (_g, s) = store();
+        let m = blank_in(&s, "p");
+        assert!(s.is_blank(&m).unwrap());
+        s.append(&m.id, &user_entry("hello")).unwrap();
+        let m = s.load_meta(&m.id).unwrap();
+        assert!(!s.is_blank(&m).unwrap());
+    }
+
+    /// Metadata does not make a task lived-in — folders, mode, and model
+    /// are exactly what a recycled blank must shed (user ruling,
+    /// 2026-08-27) — but a user's own title does, even when it is the
+    /// placeholder text, and so does a branch's link to its parent.
+    #[test]
+    fn folders_keep_a_task_blank_but_a_users_title_or_a_parent_does_not() {
+        let (_g, s) = store();
+        let m = blank_in(&s, "p");
+        let m = s
+            .update_meta(&m.id, |m| {
+                m.session_grants.push("/g/reports".into());
+                m.permission_mode = PermissionMode::AskToMakeChanges;
+                m.model_label = "other".into();
+                true
+            })
+            .unwrap();
+        assert!(s.is_blank(&m).unwrap());
+        // Bookkeeping alone is not a conversation.
+        s.append(
+            &m.id,
+            &SessionEntry::Event {
+                kind: "noted".into(),
+                ts: 1,
+                data: serde_json::Value::Null,
+            },
+        )
+        .unwrap();
+        assert!(s.is_blank(&m).unwrap());
+
+        let named = s
+            .update_meta(&m.id, |m| {
+                m.title = DEFAULT_TITLE.into();
+                m.auto_titled = false;
+                true
+            })
+            .unwrap();
+        assert!(!s.is_blank(&named).unwrap(), "a typed title is a choice");
+
+        let b = blank_in(&s, "p");
+        let b = s
+            .update_meta(&b.id, |m| {
+                m.parent_session_id = Some("parent".into());
+                true
+            })
+            .unwrap();
+        assert!(!s.is_blank(&b).unwrap(), "a branch holds history");
+    }
+
+    /// Recycling makes a blank fresh under the same id: everything set on
+    /// it is replaced, its clock restarts, and its log is empty.
+    #[test]
+    fn recycling_a_blank_replaces_everything_but_its_id() {
+        let (_g, s) = store();
+        let m = s
+            .create(
+                DEFAULT_TITLE,
+                "p",
+                PermissionMode::AskEveryTime,
+                "old-model",
+                Some("proj-a".into()),
+                vec!["/g/a".into()],
+            )
+            .unwrap();
+        s.update_meta(&m.id, |m| {
+            m.session_grants.push("/g/stray".into());
+            true
+        })
+        .unwrap();
+        s.append(
+            &m.id,
+            &SessionEntry::Event {
+                kind: "noted".into(),
+                ts: 1,
+                data: serde_json::Value::Null,
+            },
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+
+        let fresh = s
+            .recycle(
+                &m.id,
+                DEFAULT_TITLE,
+                "p",
+                PermissionMode::AskToMakeChanges,
+                "new-model",
+                Some("proj-b".into()),
+                vec!["/g/b".into()],
+            )
+            .unwrap();
+        assert_eq!(fresh.id, m.id);
+        assert_eq!(fresh.session_grants, ["/g/b"]);
+        assert_eq!(fresh.project_id.as_deref(), Some("proj-b"));
+        assert_eq!(fresh.model_label, "new-model");
+        assert_eq!(fresh.permission_mode, PermissionMode::AskToMakeChanges);
+        assert!(fresh.auto_titled);
+        assert!(fresh.created_at > m.created_at);
+        assert!(s.entries(&m.id).unwrap().is_empty());
+        let loaded = s.load_meta(&m.id).unwrap();
+        assert_eq!(loaded.session_grants, ["/g/b"]);
+        assert!(s.is_blank(&loaded).unwrap());
+    }
+
+    /// A lived-in task is never emptied by the recycle path.
+    #[test]
+    fn recycling_a_lived_in_task_is_refused() {
+        let (_g, s) = store();
+        let m = blank_in(&s, "p");
+        s.append(&m.id, &user_entry("keep me")).unwrap();
+        let err = s
+            .recycle(
+                &m.id,
+                DEFAULT_TITLE,
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                vec![],
+            )
+            .unwrap_err();
+        assert!(matches!(err, StorageError::NotBlank(_)));
+        assert_eq!(s.entries(&m.id).unwrap().len(), 1);
+    }
+
+    /// The sweep sees one profile's blanks only, newest first.
+    #[test]
+    fn blank_sessions_are_the_profiles_own_newest_first() {
+        let (_g, s) = store();
+        let older = blank_in(&s, "p");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newer = blank_in(&s, "p");
+        let _elsewhere = blank_in(&s, "q");
+        let lived = blank_in(&s, "p");
+        s.append(&lived.id, &user_entry("hi")).unwrap();
+        let ids: Vec<String> = s
+            .blank_sessions("p")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, [newer.id, older.id]);
     }
 
     #[test]

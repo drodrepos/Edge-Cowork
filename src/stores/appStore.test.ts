@@ -121,7 +121,10 @@ describe("list ordering", () => {
     const scan = useAppStore.getState().refreshSessions();
 
     // The user creates a task while the scan is still in flight.
-    (api.createSession as Mock).mockResolvedValue(meta("B", "brand new"));
+    (api.createSession as Mock).mockResolvedValue({
+      session: meta("B", "brand new"),
+      replaced: [],
+    });
     await useAppStore.getState().createSession();
 
     // The stale scan lands last, without B in it.
@@ -184,11 +187,33 @@ describe("list ordering", () => {
 describe("projects", () => {
   it("creates a task inside the given project", async () => {
     (api.createSession as Mock).mockResolvedValue({
-      ...meta("A", "t"),
-      project_id: "proj-1",
+      session: { ...meta("A", "t"), project_id: "proj-1" },
+      replaced: [],
     });
     await useAppStore.getState().createSession("proj-1");
     expect(api.createSession).toHaveBeenCalledWith(undefined, "proj-1");
+  });
+
+  it("swaps a recycled blank in by id and drops the blanks New task swept", async () => {
+    useAppStore.setState({
+      sessions: [
+        meta("blank-1", "New task"),
+        meta("blank-2", "New task"),
+        meta("K", "Keep"),
+      ],
+    });
+    useTaskStore.setState({ sessionId: "blank-2" });
+    (api.createSession as Mock).mockResolvedValue({
+      session: meta("blank-1", "New task"),
+      replaced: ["blank-2"],
+    });
+    await useAppStore.getState().createSession();
+    expect(useAppStore.getState().sessions.map((s) => s.id)).toEqual([
+      "blank-1",
+      "K",
+    ]);
+    // The swept blank was the open view: it must not stay on screen.
+    expect(useTaskStore.getState().sessionId).toBeNull();
   });
 
   it("closes the project window only when its own project is deleted", async () => {
