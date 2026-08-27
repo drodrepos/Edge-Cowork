@@ -181,8 +181,9 @@ function FolderGrantDialog({
           </p>
           <p className="ec-dialog__body">
             Files the app deletes go to the Trash. A command you approve can
-            change or remove files directly, so a copy of this folder is saved
-            before each one runs.
+            change or remove files directly, so the app saves a copy of this
+            folder before each one runs — and says on the command's card if it
+            couldn't.
           </p>
           <p className="ec-dialog__body">
             “Always allow” keeps this folder in your list so future tasks can

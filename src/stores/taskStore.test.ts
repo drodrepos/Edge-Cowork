@@ -31,6 +31,7 @@ import {
   needsCardReload,
   toItems,
   useTaskStore,
+  forgetRunsForTests,
 } from "./taskStore";
 
 // Flush streaming buffers synchronously so assertions do not race a frame.
@@ -112,6 +113,7 @@ const ask = (
 beforeEach(() => {
   vi.clearAllMocks();
   useTaskStore.getState().clear();
+  forgetRunsForTests();
 });
 
 describe("toItems", () => {
@@ -833,6 +835,194 @@ describe("open", () => {
 });
 
 describe("running a turn", () => {
+  // Fix-round reproductions (review of 773812f, 2026-08-27).
+
+  it("refuses a send while this task's run is recorded, leaving the run intact", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "so far" });
+    useTaskStore.getState().clear();
+
+    // Reopen with a slow transcript read: the view is working from the
+    // first paint, and a send in that window is refused locally.
+    const slow = deferred<SessionEntry[]>();
+    (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
+    const reopening = useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().status).toBe("running");
+    (api.sendMessage as Mock).mockClear();
+    await useTaskStore.getState().send("again");
+    expect(api.sendMessage).not.toHaveBeenCalled();
+    expect(useTaskStore.getState().error).toContain("already working");
+
+    slow.resolve([]);
+    await reopening;
+    expect(useTaskStore.getState().status).toBe("running");
+    expect(useTaskStore.getState().streaming).toBe("so far");
+    emit({ type: "textDelta", delta: " and more" });
+    expect(useTaskStore.getState().streaming).toBe("so far and more");
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a run starting while another task is open leaves that task idle", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    const sent = deferred<void>();
+    (api.sendMessage as Mock).mockImplementation(() => sent.promise);
+    const run = deferred<string>();
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    // The user opens B while A's sendMessage is still in flight.
+    await useTaskStore.getState().open("B");
+    sent.resolve();
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    expect(useTaskStore.getState().sessionId).toBe("B");
+    expect(useTaskStore.getState().status).toBe("idle");
+    run.resolve("idle");
+    await sending;
+    expect(useTaskStore.getState().status).toBe("idle");
+  });
+
+  it("reopening mid-run shows only the text the log does not already hold", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "Let me check that file." });
+    // The engine persisted that step before dispatching its call.
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+    emit({ type: "textDelta", delta: " The file says X." });
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "Let me check that file.",
+        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "read_file"),
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
+      "hello",
+      "Let me check that file.",
+    ]);
+    expect(useTaskStore.getState().streaming).toBe(" The file says X.");
+    emit({ type: "textDelta", delta: " Done." });
+    expect(useTaskStore.getState().streaming).toBe(" The file says X. Done.");
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a frame queued under one task paints the current task's own text", async () => {
+    // A real frame is asynchronous; queue them by hand for this test.
+    const frames: FrameRequestCallback[] = [];
+    const sync = globalThis.requestAnimationFrame;
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      frames.push(cb);
+      return 1;
+    }) as typeof globalThis.requestAnimationFrame;
+    try {
+      (api.getTranscript as Mock).mockResolvedValue([]);
+      (api.sendMessage as Mock).mockResolvedValue(undefined);
+      await useTaskStore.getState().open("A");
+      let emitA: (event: AgentEvent) => void = () => {};
+      const runA = deferred<string>();
+      (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+        emitA = onEvent;
+        return runA.promise;
+      });
+      const sendingA = useTaskStore.getState().send("hello");
+      await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(1));
+      emitA({ type: "textDelta", delta: "A's text" }); // frame queued for A
+
+      await useTaskStore.getState().open("B");
+      let emitB: (event: AgentEvent) => void = () => {};
+      const runB = deferred<string>();
+      (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+        emitB = onEvent;
+        return runB.promise;
+      });
+      const sendingB = useTaskStore.getState().send("hi");
+      await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(2));
+      emitB({ type: "textDelta", delta: "B's text" });
+
+      for (const cb of frames.splice(0)) cb(0);
+      expect(useTaskStore.getState().streaming).toBe("B's text");
+
+      runA.resolve("idle");
+      runB.resolve("idle");
+      await sendingA;
+      await sendingB;
+    } finally {
+      globalThis.requestAnimationFrame = sync;
+    }
+  });
+
+  it("an error and receipt that landed while the view was elsewhere show on reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    useTaskStore.getState().clear();
+    emit({
+      type: "error",
+      message: "the model dropped the connection",
+      recoverable: false,
+    });
+    emit({ type: "turnFinished", durationMs: 1200, actionCount: 0 });
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+    ]);
+    run.resolve("idle");
+    await sending;
+
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBe(
+      "the model dropped the connection",
+    );
+    expect(useTaskStore.getState().lastRun).toEqual({
+      durationMs: 1200,
+      actionCount: 0,
+    });
+    // Shown once: the next open starts clean.
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBeNull();
+  });
+
   it("re-attaches to a run still in flight when its task is reopened", async () => {
     // Live run, 2026-08-27: going home (or to another task) mid-run and
     // coming back showed an idle composer over a run the backend then
@@ -869,10 +1059,30 @@ describe("running a turn", () => {
     });
     expect(useTaskStore.getState().streaming).toBe("");
 
-    // Reopening shows the run as it stands, still working.
+    // Reopening shows the run as it stands, still working. The step that
+    // made the call is in the log by now (the engine persists it before
+    // dispatching), so the reopened view shows it as a settled bubble and
+    // streams only what came after.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "part one",
+        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "read_file"),
+    ]);
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("running");
-    expect(useTaskStore.getState().streaming).toBe("part one, part two");
+    expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
+      "hello",
+      "part one",
+    ]);
+    expect(useTaskStore.getState().streaming).toBe(", part two");
     expect(useTaskStore.getState().liveActions).toEqual([
       { callId: "c1", summary: "Read a.txt", status: "ok" },
     ]);
@@ -880,16 +1090,24 @@ describe("running a turn", () => {
     // From here events land live, and the run's end settles THIS view —
     // not the one the run began under.
     emit({ type: "textDelta", delta: ", part three" });
-    expect(useTaskStore.getState().streaming).toBe(
-      "part one, part two, part three",
-    );
+    expect(useTaskStore.getState().streaming).toBe(", part two, part three");
     (api.getTranscript as Mock).mockResolvedValue([
       { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
       {
         t: "assistant",
         id: "a1",
         ts: 2,
-        content: "part one, part two, part three",
+        content: "part one",
+        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "read_file"),
+      {
+        t: "assistant",
+        id: "a2",
+        ts: 3,
+        content: ", part two, part three",
         tool_calls: [],
         model: "m",
         interrupted: false,
@@ -901,7 +1119,8 @@ describe("running a turn", () => {
     expect(useTaskStore.getState().streaming).toBe("");
     expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
       "hello",
-      "part one, part two, part three",
+      "part one",
+      ", part two, part three",
     ]);
   });
 

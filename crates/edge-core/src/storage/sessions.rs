@@ -782,16 +782,114 @@ impl SessionStore {
             .all(|e| matches!(e, SessionEntry::Event { .. })))
     }
 
-    /// One profile's blank tasks, newest first.
+    /// One profile's blank tasks, newest first. A task whose log cannot be
+    /// read is NOT blank: skipped with a warning, never an error — this
+    /// feeds New task, the only way to start any task, and one torn log
+    /// must not brick it for the whole profile (fix-round review).
     pub fn blank_sessions(&self, profile_id: &str) -> Result<Vec<SessionMeta>, StorageError> {
         let mut out = Vec::new();
         for meta in self.list()? {
-            if meta.profile_id == profile_id && self.is_blank(&meta)? {
-                out.push(meta);
+            if meta.profile_id != profile_id {
+                continue;
+            }
+            match self.is_blank(&meta) {
+                Ok(true) => out.push(meta),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    session = %meta.id,
+                    error = %e,
+                    "a task whose log cannot be read is not treated as blank"
+                ),
             }
         }
         out.sort_by_key(|m| std::cmp::Reverse(m.created_at));
         Ok(out)
+    }
+
+    /// Remove a task only if it is still blank at the moment of removal,
+    /// judged under the appender's lock so a message cannot land between
+    /// the check and the deletion — the sweep used to trust a judgement
+    /// made back in `blank_sessions`, outside any lock (fix-round
+    /// review). Returns whether it was removed; an unreadable log is not
+    /// blank, so such a task is left alone.
+    pub fn delete_if_blank(&self, id: &str) -> Result<bool, StorageError> {
+        let lock = std::sync::Arc::clone(&self.log_lock);
+        let _no_appends = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let meta = self.load_meta(id)?;
+        if !self.is_blank(&meta)? {
+            return Ok(false);
+        }
+        self.delete(id)?;
+        Ok(true)
+    }
+
+    /// New task. The profile's newest blank is made fresh again under its
+    /// own id, else a new session is created — and only THEN are the
+    /// profile's other blanks swept, each re-judged under the lock and
+    /// each failure logged and skipped: nothing is removed unless the
+    /// fresh task exists, and New task never fails over a task it was
+    /// merely tidying (fix-round review: the sweep ran first, so a
+    /// failing recycle destroyed the extras and produced nothing). A
+    /// blank that stopped being blank between the listing and the
+    /// recycle is left as the lived-in task it became, and a new session
+    /// is created instead. Returns the fresh task and the ids swept.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fresh_task(
+        &self,
+        profile_id: &str,
+        title: &str,
+        permission_mode: PermissionMode,
+        model_label: &str,
+        project_id: Option<String>,
+        session_grants: Vec<String>,
+    ) -> Result<(SessionMeta, Vec<String>), StorageError> {
+        let mut blanks = self.blank_sessions(profile_id)?.into_iter();
+        let session = match blanks.next() {
+            Some(blank) => match self.recycle(
+                &blank.id,
+                title,
+                profile_id,
+                permission_mode,
+                model_label,
+                project_id.clone(),
+                session_grants.clone(),
+            ) {
+                Ok(meta) => meta,
+                Err(StorageError::NotBlank(_)) => self.create(
+                    title,
+                    profile_id,
+                    permission_mode,
+                    model_label,
+                    project_id,
+                    session_grants,
+                )?,
+                Err(e) => return Err(e),
+            },
+            None => self.create(
+                title,
+                profile_id,
+                permission_mode,
+                model_label,
+                project_id,
+                session_grants,
+            )?,
+        };
+        let mut swept = Vec::new();
+        for extra in blanks {
+            if extra.id == session.id {
+                continue;
+            }
+            match self.delete_if_blank(&extra.id) {
+                Ok(true) => swept.push(extra.id),
+                Ok(false) => {}
+                Err(e) => tracing::warn!(
+                    session = %extra.id,
+                    error = %e,
+                    "could not sweep a blank task; left in place"
+                ),
+            }
+        }
+        Ok((session, swept))
     }
 
     /// Make a blank task fresh again under the SAME id: everything `create`
@@ -2049,6 +2147,127 @@ mod tests {
             .map(|m| m.id)
             .collect();
         assert_eq!(ids, [newer.id, older.id]);
+    }
+
+    /// Reviewer reproduction (fix-round, 2026-08-27): a blank whose log
+    /// is unreadable bricked New task for the whole profile — the sweep
+    /// propagated the read error. Unreadable is not blank: it is skipped
+    /// with a warning, left alone, and the readable blank is still found.
+    #[test]
+    fn a_blank_with_an_unreadable_log_is_skipped_not_fatal() {
+        let (_g, s) = store();
+        let torn = blank_in(&s, "p");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let fine = blank_in(&s, "p");
+        std::fs::remove_file(s.log_path(&torn.id)).unwrap();
+        let ids: Vec<String> = s
+            .blank_sessions("p")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(ids, [fine.id]);
+        assert!(s.load_meta(&torn.id).is_ok(), "left alone, not swept");
+    }
+
+    /// Reviewer reproduction: the sweep ran before the recycle, so a
+    /// recycle that failed had already destroyed the other blanks and
+    /// produced no replacement. Nothing is swept unless the fresh task
+    /// exists. The newest blank's directory is made unwritable so the
+    /// recycle's meta save fails.
+    #[test]
+    fn nothing_is_swept_when_the_recycle_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_g, s) = store();
+        let older = blank_in(&s, "p");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newest = blank_in(&s, "p");
+        let dir = s.root.session_dir(&newest.id);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = s.fresh_task(
+            "p",
+            DEFAULT_TITLE,
+            PermissionMode::AskEveryTime,
+            "m",
+            None,
+            vec![],
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            result.is_err(),
+            "the recycle must fail for this test to mean anything"
+        );
+        assert!(
+            s.load_meta(&older.id).is_ok(),
+            "the older blank survives a failed recycle"
+        );
+    }
+
+    /// Reviewer reproduction: a message that lands after the sweep decided
+    /// a task was blank must not be destroyed with it. The removal
+    /// re-judges under the lock at the moment it happens.
+    #[test]
+    fn a_blank_that_just_received_a_message_is_not_swept() {
+        let (_g, s) = store();
+        let a = blank_in(&s, "p");
+        let decided = s.blank_sessions("p").unwrap();
+        assert_eq!(decided.len(), 1);
+        s.append(&a.id, &user_entry("sent just now")).unwrap();
+        assert!(!s.delete_if_blank(&decided[0].id).unwrap());
+        assert_eq!(
+            s.entries(&a.id).unwrap().len(),
+            1,
+            "still there, message and all"
+        );
+
+        let b = blank_in(&s, "p");
+        assert!(s.delete_if_blank(&b.id).unwrap());
+        assert!(matches!(s.load_meta(&b.id), Err(StorageError::NotFound(_))));
+    }
+
+    /// The whole of New task in one call: the newest blank recycled under
+    /// its id, the older ones swept and named, lived-in tasks untouched.
+    #[test]
+    fn fresh_task_recycles_the_newest_blank_and_sweeps_the_rest() {
+        let (_g, s) = store();
+        let lived = blank_in(&s, "p");
+        s.append(&lived.id, &user_entry("hi")).unwrap();
+        let older = blank_in(&s, "p");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newest = blank_in(&s, "p");
+        let (fresh, swept) = s
+            .fresh_task(
+                "p",
+                DEFAULT_TITLE,
+                PermissionMode::AskEveryTime,
+                "m",
+                Some("proj".into()),
+                vec!["/g/x".into()],
+            )
+            .unwrap();
+        assert_eq!(fresh.id, newest.id);
+        assert_eq!(fresh.session_grants, ["/g/x"]);
+        assert_eq!(swept, std::slice::from_ref(&older.id));
+        assert!(matches!(
+            s.load_meta(&older.id),
+            Err(StorageError::NotFound(_))
+        ));
+        assert!(s.load_meta(&lived.id).is_ok());
+
+        // With no blank at all, a new session is created and nothing swept.
+        s.append(&fresh.id, &user_entry("now lived-in")).unwrap();
+        let (made, swept) = s
+            .fresh_task(
+                "p",
+                DEFAULT_TITLE,
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                vec![],
+            )
+            .unwrap();
+        assert_ne!(made.id, fresh.id);
+        assert!(swept.is_empty());
     }
 
     #[test]

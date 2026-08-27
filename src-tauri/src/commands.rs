@@ -177,37 +177,18 @@ pub fn create_session(
     let profile_id = state.active_profile_id()?;
     let title = title.as_deref().unwrap_or(sessions::DEFAULT_TITLE);
     // New task never leaves a blank task behind (user ruling, 2026-08-27):
-    // the profile's newest blank is made fresh again under its own id —
-    // nothing set on it carries over, folders included — and any older
-    // blanks go. A blank has never run, so there is nothing to cancel;
-    // the call keeps the sidebar delete's shape all the same.
-    let mut blanks = state.sessions.blank_sessions(&profile_id)?.into_iter();
-    let keep = blanks.next();
-    let mut replaced = Vec::new();
-    for extra in blanks {
-        state.cancel_run(&extra.id);
-        state.sessions.delete(&extra.id)?;
-        replaced.push(extra.id);
-    }
-    let session = match keep {
-        Some(blank) => state.sessions.recycle(
-            &blank.id,
-            title,
-            &profile_id,
-            settings.last_permission_mode,
-            &model_label,
-            project_id,
-            seed_grants,
-        )?,
-        None => state.sessions.create(
-            title,
-            &profile_id,
-            settings.last_permission_mode,
-            &model_label,
-            project_id,
-            seed_grants,
-        )?,
-    };
+    // the store recycles the profile's newest blank under its own id —
+    // nothing set on it carries over, folders included — and sweeps the
+    // rest only once the fresh task exists, each re-judged under the
+    // lock. A blank has never run, so there is nothing to cancel.
+    let (session, replaced) = state.sessions.fresh_task(
+        &profile_id,
+        title,
+        settings.last_permission_mode,
+        &model_label,
+        project_id,
+        seed_grants,
+    )?;
     Ok(NewTask { session, replaced })
 }
 

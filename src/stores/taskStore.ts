@@ -174,9 +174,13 @@ interface TaskStore {
     callback nulled the handle BEFORE the id was assigned over it, and
     the stale id then swallowed every later flush. */
 let flushScheduled = false;
-let pendingText = "";
 /** Bumped on every open() so stale async work can identify itself. */
 let openToken = 0;
+
+/** The backend's own refusal, used when the store can see the run itself
+    and need not ask. */
+const ALREADY_WORKING =
+  "This task is already working. Wait for it to finish, or stop it first.";
 
 /**
  * What a run in flight has built up so far, by session. A run outlives
@@ -185,16 +189,46 @@ let openToken = 0;
  * and open() restores it: a reopened working task shows its streaming
  * text, its live action rows, and the stop button, instead of an idle
  * composer over a run the backend then refuses to double ("This task is
- * already working" — live run, 2026-08-27). Removed when the run's
- * command returns.
+ * already working" — live run, 2026-08-27). The record is the ONLY text
+ * buffer: the frame flush paints the current session's record, so a
+ * frame queued under one task never carries another's bytes (fix-round
+ * review). Removed by the drive that made it when its command returns.
  */
 interface LiveRun {
+  /** Every delta since the run began — or since a reopen rebased it. */
   text: string;
+  /** Where the text of the step not yet in the log starts: the engine
+      persists a step's text before dispatching its tool calls, so a
+      `toolStarted` moves this to the end of what came before. */
+  stepStart: number;
   actions: TaskStore["liveActions"];
   /** Running, or the parked status the engine last announced. */
   status: SessionStatus;
+  /** The drive that made this record; only it removes it. */
+  owner: object;
 }
 const liveRuns = new Map<string, LiveRun>();
+
+/**
+ * What a run left for a view that was elsewhere when it ended: the error
+ * that stopped it and its effort receipt. The record above dies with the
+ * run; these wait for the next open() of that task and are then
+ * forgotten (fix-round review: a model failure while the user was on
+ * Home came back as a truncated bubble with no explanation).
+ */
+const afterglow = new Map<
+  string,
+  { error?: string; lastRun?: TaskStore["lastRun"] }
+>();
+
+/** Test hook: runs and their leftovers outlive the view on purpose, so
+    tests that never resolve their runs would otherwise bleed into the
+    next test's "already working" refusal. Not for the app. */
+export function forgetRunsForTests(): void {
+  liveRuns.clear();
+  afterglow.clear();
+  flushScheduled = false;
+}
 
 /**
  * Stamp the most recent *unfinished* row with this id. Matching every
@@ -219,15 +253,16 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   /** True when `sessionId` is still the session on screen. */
   const isCurrent = (sessionId: string) => get().sessionId === sessionId;
 
-  const scheduleFlush = (sessionId: string) => {
+  /** Paint the current session's streamed text once per frame, read from
+      its own run record. */
+  const scheduleFlush = () => {
     if (flushScheduled) return;
     flushScheduled = true;
     requestAnimationFrame(() => {
       flushScheduled = false;
-      const chunk = pendingText;
-      pendingText = "";
-      if (!chunk || !isCurrent(sessionId)) return;
-      set({ streaming: get().streaming + chunk });
+      const id = get().sessionId;
+      const run = id ? liveRuns.get(id) : undefined;
+      if (run) set({ streaming: run.text });
     });
   };
 
@@ -236,16 +271,20 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       session. */
   const handleEvent = (sessionId: string, event: AgentEvent) => {
     const run = liveRuns.get(sessionId);
+    const current = isCurrent(sessionId);
     if (run) {
       switch (event.type) {
         case "textDelta":
           run.text += event.delta;
+          if (current) scheduleFlush();
           break;
         case "toolStarted":
           run.actions = [
             ...run.actions,
             { callId: event.callId, summary: event.summary },
           ];
+          // The step that made this call is in the log by now.
+          run.stepStart = run.text.length;
           break;
         case "toolFinished":
           run.actions = stampFinished(run.actions, event.callId, event.status);
@@ -257,12 +296,29 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           break;
       }
     }
-    if (!isCurrent(sessionId)) return;
+    if (!current) {
+      // What a run says as it ends must outlive its record for the view
+      // that was elsewhere.
+      if (event.type === "error") {
+        afterglow.set(sessionId, {
+          ...afterglow.get(sessionId),
+          error: event.message,
+        });
+      } else if (event.type === "turnFinished") {
+        afterglow.set(sessionId, {
+          ...afterglow.get(sessionId),
+          lastRun: {
+            durationMs: event.durationMs,
+            actionCount: event.actionCount,
+          },
+        });
+      }
+      return;
+    }
 
     switch (event.type) {
       case "textDelta":
-        pendingText += event.delta;
-        scheduleFlush(sessionId);
+        // Painted by the flush queued above.
         break;
       case "toolStarted":
         set({
@@ -347,7 +403,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     status: SessionStatus,
   ): Promise<boolean> => {
     if (!isCurrent(sessionId)) return true;
-    pendingText = "";
 
     let entries: SessionEntry[] | null = null;
     try {
@@ -417,15 +472,30 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // round to notice (thirteenth).
     let status: SessionStatus = "idle";
     let ok = true;
-    liveRuns.set(sessionId, { text: "", actions: [], status: "running" });
+    // This drive's record — never over another's: a record already here
+    // belongs to a run in flight, and only the drive that made a record
+    // removes it (fix-round review).
+    const owner = {};
+    if (!liveRuns.has(sessionId)) {
+      liveRuns.set(sessionId, {
+        text: "",
+        stepStart: 0,
+        actions: [],
+        status: "running",
+        owner,
+      });
+    }
+    afterglow.delete(sessionId);
     try {
-      set({ status: "running" });
+      // Only the view showing this task is working; a task opened during
+      // send()'s await must not inherit the stop button (fix-round review).
+      if (isCurrent(sessionId)) set({ status: "running" });
       status = await call((e) => handleEvent(sessionId, e));
     } catch (e) {
       ok = false;
       if (isCurrent(sessionId)) set({ error: String(e) });
     } finally {
-      liveRuns.delete(sessionId);
+      if (liveRuns.get(sessionId)?.owner === owner) liveRuns.delete(sessionId);
     }
     return { ok, sawLog: await settle(sessionId, status) };
   };
@@ -496,7 +566,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 
     open: async (sessionId) => {
       const token = ++openToken;
-      pendingText = "";
+      const run = liveRuns.get(sessionId);
       set({
         sessionId,
         items: [],
@@ -506,32 +576,46 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         pendingApproval: null,
         pendingQuestions: null,
         error: null,
-        status: "idle",
+        // A task with a run in flight is working from the first paint: an
+        // idle composer here let a send race the transcript read
+        // (fix-round review).
+        status: run ? run.status : "idle",
       });
 
       // Same guarded read reloadCard uses; a newer open() started while
       // this read was in flight is discarded by the token check inside.
       await refreshFromLog(sessionId, token);
+      if (token !== openToken || !isCurrent(sessionId)) return;
 
-      // A run still in flight for this task: put back what its events
-      // built while no view was watching, and show it working. The log
-      // read above already restored any parked card, and a parked
-      // status stays parked. The frame buffer is dropped, not flushed:
-      // the record already holds every delta it would have appended.
-      const run = liveRuns.get(sessionId);
-      if (run && token === openToken && isCurrent(sessionId)) {
-        pendingText = "";
+      // Reopening mid-run: the log read above shows every step the engine
+      // has persisted, so the record is rebased to the text of the step
+      // still in flight — restoring everything since the run began
+      // painted each finished step twice (fix-round review). A parked
+      // card and status came back with the log; the record only fills in
+      // "running".
+      const live = liveRuns.get(sessionId);
+      if (live) {
+        live.text = live.text.slice(live.stepStart);
+        live.stepStart = 0;
         set((s) => ({
-          streaming: run.text,
-          liveActions: run.actions,
-          status: isParkedStatus(s.status) ? s.status : run.status,
+          streaming: live.text,
+          liveActions: live.actions,
+          status: isParkedStatus(s.status) ? s.status : live.status,
+        }));
+      }
+      // What a run left for this view while it was elsewhere.
+      const left = afterglow.get(sessionId);
+      if (left) {
+        afterglow.delete(sessionId);
+        set((s) => ({
+          error: left.error ?? s.error,
+          lastRun: left.lastRun ?? s.lastRun,
         }));
       }
     },
 
     clear: () => {
       openToken += 1;
-      pendingText = "";
       set({
         sessionId: null,
         items: [],
@@ -548,6 +632,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     send: async (content) => {
       const sessionId = get().sessionId;
       if (!sessionId) return;
+      // A run already in flight here — reachable in the moment between
+      // reopening a working task and its transcript read — is refused
+      // with the backend's own words, before an optimistic bubble or a
+      // drive() could touch the live run's record (fix-round review).
+      if (liveRuns.has(sessionId)) {
+        set({ error: ALREADY_WORKING });
+        return;
+      }
       const token = openToken;
 
       // Show the message straight away; the backend owns the log.
