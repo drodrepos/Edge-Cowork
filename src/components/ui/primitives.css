@@ -47,9 +47,13 @@
     background 120ms ease,
     color 120ms ease;
 }
-.ec-icon-btn:hover {
+.ec-icon-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+.ec-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 
 .ec-chip {
@@ -168,6 +172,13 @@ textarea.ec-input {
 .ec-dialog__input {
   display: block;
   width: 100%;
+  margin: 0 0 var(--s4);
+}
+/* A labelled control in a dialog (the move-tasks picker). */
+.ec-dialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   margin: 0 0 var(--s4);
 }
 .ec-dialog__actions {

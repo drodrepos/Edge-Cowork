@@ -29,6 +29,12 @@ import {
 } from "@/components/ui/primitives";
 import "./SettingsPanel.css";
 import { formatBytes } from "@/lib/formatBytes";
+import {
+  INSTRUCTIONS_TRIMMED_HINT,
+  PROFILE_INSTRUCTION_BYTES,
+  utf8Length,
+} from "@/lib/instructionsCap";
+import { UNKNOWN_PROFILE } from "@/lib/profilePill";
 
 export type Pane = "models" | "folders" | "profiles" | "appearance";
 
@@ -595,6 +601,7 @@ function formatWhen(ms: number): string {
 
 function ProfilesPane() {
   const profiles = useAppStore((s) => s.profiles);
+  const sessions = useAppStore((s) => s.sessions);
   const activeProfileId = useAppStore((s) => s.activeProfileId);
   const saveProfile = useAppStore((s) => s.saveProfile);
   const setActiveProfile = useAppStore((s) => s.setActiveProfile);
@@ -603,6 +610,10 @@ function ProfilesPane() {
   const [draft, setDraft] = useState<Profile | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // The move dialog serves two cases: removing a profile (its tasks move
+  // to another one first) and adopting tasks whose profile no longer
+  // exists — `remove: null`. Closed when null.
+  const [move, setMove] = useState<{ remove: Profile | null } | null>(null);
 
   useEscapeLayer(draft !== null, () => setDraft(null));
 
@@ -616,6 +627,20 @@ function ProfilesPane() {
           draft.instructions !== original.instructions
         : draft.name.trim() !== "" || draft.instructions.trim() !== ""),
   );
+
+  // Tasks whose profile no longer exists — a removed one from before
+  // removal moved tasks, or a lost profiles.json. They wait here, named,
+  // until the user says which profile takes them; nothing adopts them on
+  // its own.
+  const known = new Set(profiles.map((p) => p.id));
+  const orphaned = sessions.filter((s) => !known.has(s.profile_id)).length;
+  const tasksIn = (profileId: string) =>
+    sessions.filter((s) => s.profile_id === profileId).length;
+  // The backend caps in BYTES; a textarea's maxLength counts UTF-16
+  // units, which let non-ASCII instructions be trimmed with no hint.
+  const overCap =
+    draft !== null &&
+    utf8Length(draft.instructions) > PROFILE_INSTRUCTION_BYTES;
 
   return (
     <>
@@ -646,8 +671,35 @@ function ProfilesPane() {
               ) : null}
             </button>
             <Button onClick={() => setDraft(profile)}>Edit</Button>
+            {/* The app always keeps one profile so tasks have an owner. */}
+            <IconButton
+              icon={Trash2}
+              label={
+                profiles.length > 1
+                  ? `Remove ${profile.name}`
+                  : "The only profile can't be removed"
+              }
+              disabled={profiles.length <= 1}
+              onClick={() => setMove({ remove: profile })}
+            />
           </li>
         ))}
+        {orphaned > 0 ? (
+          <li className="ec-model">
+            <span className="ec-model__static">
+              <span className="ec-model__text">
+                <span className="ec-model__label">{UNKNOWN_PROFILE}</span>
+                <span className="ec-model__sub">
+                  {taskCount(orphaned)} belong to a profile that no longer
+                  exists
+                </span>
+              </span>
+            </span>
+            <Button onClick={() => setMove({ remove: null })}>
+              Move tasks…
+            </Button>
+          </li>
+        ) : null}
       </ul>
 
       <Button
@@ -680,12 +732,15 @@ function ProfilesPane() {
           </Field>
           <Field
             label="Custom instructions"
-            hint="Added at the start of every task run under this profile."
+            hint={
+              overCap
+                ? INSTRUCTIONS_TRIMMED_HINT
+                : "Added at the start of every task run under this profile."
+            }
           >
             <textarea
               className="ec-input"
               rows={6}
-              maxLength={2000}
               value={draft.instructions}
               onChange={(e) =>
                 setDraft({ ...draft, instructions: e.target.value })
@@ -719,7 +774,116 @@ function ProfilesPane() {
           </div>
         </div>
       ) : null}
+
+      {move ? (
+        <MoveTasksDialog
+          remove={move.remove}
+          profiles={profiles}
+          activeProfileId={activeProfileId}
+          count={move.remove ? tasksIn(move.remove.id) : orphaned}
+          onClose={() => setMove(null)}
+        />
+      ) : null}
     </>
+  );
+}
+
+function taskCount(n: number) {
+  return `${n} ${n === 1 ? "task" : "tasks"}`;
+}
+
+/**
+ * Removing a profile moves its tasks to another one first (user ruling,
+ * 2026-08-23): the dialog names how many, offers a destination, and
+ * never orphans silently. The same dialog adopts tasks whose profile
+ * already vanished (`remove` null). Mounted fresh each time it opens,
+ * so the picker's default is computed for that opening.
+ */
+function MoveTasksDialog({
+  remove,
+  profiles,
+  activeProfileId,
+  count,
+  onClose,
+}: {
+  remove: Profile | null;
+  profiles: Profile[];
+  activeProfileId: string;
+  count: number;
+  onClose: () => void;
+}) {
+  const deleteProfile = useAppStore((s) => s.deleteProfile);
+  const adoptOrphanedTasks = useAppStore((s) => s.adoptOrphanedTasks);
+  const candidates = profiles.filter((p) => p.id !== remove?.id);
+  // Default to where new tasks go — the active profile — unless that is
+  // the one being removed; then the first that remains.
+  const [target, setTarget] = useState(
+    candidates.some((p) => p.id === activeProfileId)
+      ? activeProfileId
+      : (candidates[0]?.id ?? ""),
+  );
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  // Live run, 2026-08-28: the first message sent after a move still
+  // followed the old profile's instruction — the model was continuing
+  // its own earlier replies, which the move keeps. Say so.
+  const consequence =
+    "They'll move to the profile you choose and keep their history; their next runs use that profile's instructions. Earlier replies stay as they were, so the model may keep a habit for a while.";
+  const body = remove
+    ? count === 0
+      ? `“${remove.name}” will be removed. No tasks belong to it.`
+      : `${taskCount(count)} belong to “${remove.name}”. ${consequence}`
+    : `${taskCount(count)} belong to a profile that no longer exists. ${consequence}`;
+
+  const confirm = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      if (remove) await deleteProfile(remove.id, target);
+      else await adoptOrphanedTasks(target);
+      onClose();
+    } catch (e) {
+      // The dialog stays up with the reason: a stopped move says how far
+      // it got, and confirming again finishes it.
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <ConfirmDialog
+      open
+      title={remove ? "Remove this profile?" : "Move these tasks?"}
+      body={body}
+      confirmLabel={remove ? "Remove" : "Move"}
+      confirmVariant={remove ? "danger" : "filled"}
+      confirmDisabled={busy || !target}
+      onCancel={() => {
+        if (!busy) onClose();
+      }}
+      onConfirm={() => void confirm()}
+    >
+      {count > 0 ? (
+        <label className="ec-dialog__field">
+          <span className="ec-field__label">Move tasks to</span>
+          <select
+            className="ec-input"
+            value={target}
+            disabled={busy}
+            onChange={(e) => setTarget(e.target.value)}
+          >
+            {candidates.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      {error ? <p className="ec-settings__error">{error}</p> : null}
+    </ConfirmDialog>
   );
 }
 

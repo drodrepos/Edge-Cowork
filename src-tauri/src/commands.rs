@@ -608,24 +608,109 @@ pub fn save_profile(state: State<'_, AppState>, profile: Profile) -> AppResult<V
     })
 }
 
+/// What a profile move hands back in one reply: the profiles as they
+/// stand, every task (the moved ones changed owner in place, keeping
+/// their order), and the active profile — removing the active one
+/// re-aims it at the profile that took its tasks.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileChange {
+    pub profiles: Vec<Profile>,
+    pub sessions: Vec<SessionMeta>,
+    pub active_profile_id: String,
+}
+
+fn profile_change(state: &State<'_, AppState>) -> AppResult<ProfileChange> {
+    Ok(ProfileChange {
+        profiles: state.profiles()?,
+        sessions: state.sessions.list()?,
+        active_profile_id: state.active_profile_id()?,
+    })
+}
+
+/// A move that stopped part-way, in the user's terms: how far it got,
+/// which task refused, what was kept, and that trying again finishes it.
+fn explain_move(e: sessions::StorageError, target: &str, kept: Option<&str>) -> AppError {
+    match e {
+        sessions::StorageError::MoveStopped {
+            moved,
+            remaining,
+            title,
+            source,
+        } => AppError::Message(format!(
+            "Moved {moved} of {} tasks to “{target}”, then couldn't update “{title}”: {source}.{} \
+             Try again to move the rest.",
+            moved + remaining,
+            kept.map(|name| format!(" The “{name}” profile was kept."))
+                .unwrap_or_default(),
+        )),
+        other => AppError::Message(other.to_string()),
+    }
+}
+
+/// Remove a profile, moving its tasks to another one first (user ruling,
+/// 2026-08-23: the dialog names the count and offers a destination —
+/// never silent orphaning). The tasks move BEFORE the profile goes, so a
+/// move that stops part-way keeps the profile and the error says how far
+/// it got; the moved tasks stay moved and a retry finishes the job.
 #[tauri::command]
-pub fn delete_profile(state: State<'_, AppState>, profile_id: String) -> AppResult<Vec<Profile>> {
+pub fn delete_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+    move_tasks_to: String,
+) -> AppResult<ProfileChange> {
+    let profiles = state.profiles()?;
     // The app always keeps at least one profile so sessions have an owner.
-    if state.profiles()?.len() <= 1 {
+    if profiles.len() <= 1 {
         return Err(AppError::Message(
             "There has to be at least one profile.".into(),
         ));
     }
-    let remaining = state.update_profiles(|profiles| {
-        profiles.retain(|p| p.id != profile_id);
-        profiles.clone()
-    })?;
+    let Some(removed) = profiles.iter().find(|p| p.id == profile_id) else {
+        return Err(AppError::Message("That profile no longer exists.".into()));
+    };
+    let Some(target) = profiles
+        .iter()
+        .find(|p| p.id == move_tasks_to && p.id != profile_id)
+    else {
+        return Err(AppError::Message(
+            "Choose a different profile to move its tasks to.".into(),
+        ));
+    };
+    state
+        .sessions
+        .move_tasks(|m| m.profile_id == profile_id, &target.id)
+        .map_err(|e| explain_move(e, &target.name, Some(&removed.name)))?;
+    state.update_profiles(|profiles| profiles.retain(|p| p.id != profile_id))?;
     state.update_settings(|s| {
         if s.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-            s.active_profile_id = remaining.first().map(|p| p.id.clone());
+            s.active_profile_id = Some(move_tasks_to.clone());
         }
     })?;
-    Ok(remaining)
+    profile_change(&state)
+}
+
+/// Adopt every task whose profile no longer exists into `profile_id`. A
+/// task can lose its profile without anyone deleting one — a lost
+/// profiles.json (the 2026-08-28 /tmp purge left six such tasks) — and
+/// those rows sit in the sidebar marked "Unknown profile" until the
+/// user says where they belong. User-driven from the Profiles pane,
+/// never automatic: which profile inherits them is their call.
+#[tauri::command]
+pub fn adopt_orphaned_tasks(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> AppResult<ProfileChange> {
+    let profiles = state.profiles()?;
+    let Some(target) = profiles.iter().find(|p| p.id == profile_id) else {
+        return Err(AppError::Message("That profile no longer exists.".into()));
+    };
+    let known: std::collections::HashSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+    state
+        .sessions
+        .move_tasks(|m| !known.contains(m.profile_id.as_str()), &target.id)
+        .map_err(|e| explain_move(e, &target.name, None))?;
+    profile_change(&state)
 }
 
 #[tauri::command]

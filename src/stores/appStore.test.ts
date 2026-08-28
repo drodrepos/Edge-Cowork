@@ -27,6 +27,9 @@ vi.mock("@/ipc/commands", () => ({
   listGrants: vi.fn(),
   revokeGrant: vi.fn(),
   setPermissionMode: vi.fn(),
+  setActiveProfile: vi.fn(),
+  deleteProfile: vi.fn(),
+  adoptOrphanedTasks: vi.fn(),
 }));
 
 import * as api from "@/ipc/commands";
@@ -71,6 +74,124 @@ beforeEach(() => {
     projects: [],
     damagedProjects: [],
     openProjectId: null,
+    profiles: [],
+    activeProfileId: "",
+    profileFilter: null,
+    notice: null,
+    error: null,
+  });
+});
+
+const profile = (id: string, name: string) => ({
+  id,
+  name,
+  instructions: "",
+  created_at: 1,
+});
+
+describe("followTaskProfile", () => {
+  it("switches the active profile to the opened task's and says so", async () => {
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      activeProfileId: "p1",
+      sessions: [{ ...meta("s1", "theirs"), profile_id: "p2" }],
+    });
+    (api.setActiveProfile as Mock).mockResolvedValue(undefined);
+    await useAppStore.getState().followTaskProfile("s1");
+    expect(api.setActiveProfile).toHaveBeenCalledWith("p2");
+    expect(useAppStore.getState().activeProfileId).toBe("p2");
+    expect(useAppStore.getState().notice?.text).toBe(
+      "Switched to the Work profile",
+    );
+    // The task itself keeps its own profile; only the app's aim moved.
+    expect(useAppStore.getState().sessions[0].profile_id).toBe("p2");
+  });
+
+  it("leaves the active profile alone for its own tasks and for unknown ones", async () => {
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal")],
+      activeProfileId: "p1",
+      sessions: [
+        { ...meta("mine", "mine"), profile_id: "p1" },
+        { ...meta("lost", "lost"), profile_id: "gone" },
+      ],
+    });
+    await useAppStore.getState().followTaskProfile("mine");
+    await useAppStore.getState().followTaskProfile("lost");
+    expect(api.setActiveProfile).not.toHaveBeenCalled();
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+
+  it("keys each notice so the same words twice still read as new", () => {
+    const { setNotice } = useAppStore.getState();
+    setNotice("Switched to the Work profile");
+    const first = useAppStore.getState().notice;
+    setNotice("Switched to the Work profile");
+    expect(useAppStore.getState().notice?.id).not.toBe(first?.id);
+    setNotice(null);
+    expect(useAppStore.getState().notice).toBeNull();
+  });
+});
+
+describe("profile moves", () => {
+  it("removing a profile replaces both lists and the active profile from one reply", async () => {
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      activeProfileId: "p2",
+      sessions: [
+        { ...meta("a", "a"), profile_id: "p2", updated_at: 3 },
+        { ...meta("b", "b"), profile_id: "p1", updated_at: 2 },
+      ],
+    });
+    (api.deleteProfile as Mock).mockResolvedValue({
+      profiles: [profile("p1", "Personal")],
+      // The moved task changed owner in place and kept its order.
+      sessions: [
+        { ...meta("a", "a"), profile_id: "p1", updated_at: 3 },
+        { ...meta("b", "b"), profile_id: "p1", updated_at: 2 },
+      ],
+      activeProfileId: "p1",
+    });
+    await useAppStore.getState().deleteProfile("p2", "p1");
+    expect(api.deleteProfile).toHaveBeenCalledWith("p2", "p1");
+    const state = useAppStore.getState();
+    expect(state.profiles.map((p) => p.id)).toEqual(["p1"]);
+    expect(state.sessions.map((s) => [s.id, s.profile_id])).toEqual([
+      ["a", "p1"],
+      ["b", "p1"],
+    ]);
+    expect(state.activeProfileId).toBe("p1");
+  });
+
+  it("adopting orphaned tasks applies the same reply shape", async () => {
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal")],
+      activeProfileId: "p1",
+      sessions: [{ ...meta("lost", "lost"), profile_id: "gone" }],
+    });
+    (api.adoptOrphanedTasks as Mock).mockResolvedValue({
+      profiles: [profile("p1", "Personal")],
+      sessions: [{ ...meta("lost", "lost"), profile_id: "p1" }],
+      activeProfileId: "p1",
+    });
+    await useAppStore.getState().adoptOrphanedTasks("p1");
+    expect(useAppStore.getState().sessions[0].profile_id).toBe("p1");
+  });
+
+  it("a refused move leaves the lists as they were and surfaces the reason", async () => {
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      activeProfileId: "p1",
+      sessions: [{ ...meta("a", "a"), profile_id: "p2" }],
+    });
+    (api.deleteProfile as Mock).mockRejectedValue(
+      "Moved 0 of 1 tasks to “Personal”, then couldn't update “a”: io. The “Work” profile was kept. Try again to move the rest.",
+    );
+    await expect(
+      useAppStore.getState().deleteProfile("p2", "p1"),
+    ).rejects.toMatch(/was kept/);
+    expect(useAppStore.getState().profiles).toHaveLength(2);
+    expect(useAppStore.getState().sessions[0].profile_id).toBe("p2");
   });
 });
 

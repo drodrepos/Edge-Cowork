@@ -68,6 +68,15 @@ export interface Bootstrap {
   appVersion: string;
 }
 
+/** What a profile move hands back in one reply: the profiles as they
+    stand, every task (moved ones changed owner in place, order kept),
+    and the active profile — removing the active one re-aims it. */
+export interface ProfileChange {
+  profiles: Profile[];
+  sessions: SessionMeta[];
+  activeProfileId: string;
+}
+
 /** What New task hands back: the fresh task — possibly a recycled blank
     under an id the list already shows, so replace by id — and the ids of
     the other blank tasks it swept away. */

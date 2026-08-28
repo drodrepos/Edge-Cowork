@@ -19,6 +19,7 @@ import {
 import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
 import { ProjectsSection } from "@/components/projects/ProjectsSection";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
+import { profilePill } from "@/lib/profilePill";
 import "./Sidebar.css";
 
 export function Sidebar({
@@ -73,8 +74,7 @@ export function Sidebar({
   // update, and a scan inside the map made that quadratic.
   const sessionIds = new Set(sessions.map((s) => s.id));
   const activeProfile = profiles.find((p) => p.id === activeProfileId);
-  const profileName = (id: string) =>
-    profiles.find((p) => p.id === id)?.name ?? "Unknown";
+  const pillView = { profiles, activeProfileId, profileFilter };
 
   // The rename input takes focus itself once mounted; the menu's focus
   // restoration is suppressed for that path (see onCloseAutoFocus below).
@@ -212,6 +212,7 @@ export function Sidebar({
             // narrowing.
             const parentId = session.parent_session_id ?? null;
             const parentExists = parentId != null && sessionIds.has(parentId);
+            const pill = profilePill(session.profile_id, pillView);
             return (
               <div
                 key={session.id}
@@ -247,14 +248,15 @@ export function Sidebar({
                     title={session.title}
                     onClick={() => onOpenSession(session.id)}
                   >
-                    <span className="ec-session__title">{session.title}</span>
-                    {/* Which profile a task belongs to only matters when the
-                      list is mixing them together. */}
-                    {!profileFilter && profiles.length > 1 ? (
-                      <span className="ec-session__badge">
-                        {profileName(session.profile_id)}
+                    {/* Mark the exception, not the norm: only a task from
+                      a profile other than the active one wears its
+                      profile's name, and only when the list mixes them. */}
+                    {pill ? (
+                      <span className="ec-session__pill" title={pill}>
+                        {pill}
                       </span>
                     ) : null}
+                    <span className="ec-session__title">{session.title}</span>
                   </button>
                 )}
 

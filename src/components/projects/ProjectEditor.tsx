@@ -15,12 +15,12 @@ import { X } from "lucide-react";
 import type { Project } from "@/ipc/types";
 import { folderName } from "@/components/task/FolderChip";
 import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
+import {
+  INSTRUCTIONS_TRIMMED_HINT,
+  PROJECT_INSTRUCTION_BYTES,
+  utf8Length,
+} from "@/lib/instructionsCap";
 import "./ProjectEditor.css";
-
-/** Mirrors the backend cap (`projects::MAX_INSTRUCTIONS`) — which is
-    BYTES, so the hint measures bytes too: counting UTF-16 units let
-    non-ASCII instructions be trimmed with no hint shown (unit review). */
-const MAX_INSTRUCTION_BYTES = 4000;
 
 export function ProjectEditor({
   project,
@@ -48,7 +48,7 @@ export function ProjectEditor({
   // a twin (fix-round review).
   const [draftId] = useState(() => project?.id ?? crypto.randomUUID());
   const nameRef = useRef<HTMLInputElement>(null);
-  const instructionBytes = new TextEncoder().encode(instructions).length;
+  const instructionBytes = utf8Length(instructions);
 
   const submit = () => {
     if (!name.trim() || busy) return;
@@ -122,11 +122,8 @@ export function ProjectEditor({
           value={instructions}
           onChange={(e) => setInstructions(e.target.value)}
         />
-        {instructionBytes > MAX_INSTRUCTION_BYTES ? (
-          <p className="ec-projed__hint">
-            Instructions this long are trimmed for the model, with a visible
-            marker.
-          </p>
+        {instructionBytes > PROJECT_INSTRUCTION_BYTES ? (
+          <p className="ec-projed__hint">{INSTRUCTIONS_TRIMMED_HINT}</p>
         ) : null}
 
         <div className="ec-projed__folders">

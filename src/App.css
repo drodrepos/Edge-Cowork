@@ -27,19 +27,31 @@
   border: 1px solid var(--border-hairline);
 }
 
-/* App-level error line, floating over whatever the card is showing. Solid
-   surface underneath: the danger tint alone is translucent and unreadable
-   over content. */
-.ec-app__error {
+/* App-level messages, floating over whatever the card is showing: the
+   error line and, beneath it, the quiet notice. The column is
+   click-through; only the lines themselves take the pointer. */
+.ec-app__messages {
   position: absolute;
   bottom: var(--s4);
   left: 50%;
   transform: translateX(-50%);
   z-index: 40; /* above the Settings panel (30): never hidden behind it */
   display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--s2);
+  max-width: min(480px, 80%);
+  pointer-events: none;
+}
+
+/* Solid surface underneath: the danger tint alone is translucent and
+   unreadable over content. */
+.ec-app__error,
+.ec-app__notice {
+  display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(480px, 80%);
+  max-width: 100%;
   margin: 0;
   padding: 8px 8px 8px 12px;
   border: 1px solid var(--border-hairline);
@@ -48,6 +60,23 @@
   box-shadow: var(--shadow-popover);
   color: var(--danger);
   font-size: 12.5px;
+  pointer-events: auto;
+}
+
+/* The calm sibling: neutral colour, fades in — and out on its own. */
+.ec-app__notice {
+  color: var(--text-secondary);
+  animation: ec-notice-in 160ms ease-out;
+}
+@keyframes ec-notice-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .ec-app__errdismiss {

@@ -150,6 +150,15 @@
 .ec-model__pick:hover {
   background: var(--bg-hover);
 }
+/* A row that is information, not a choice: the same inset as a pick,
+   no hover. */
+.ec-model__static {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  padding: 4px 6px;
+}
 .ec-model__icon {
   color: var(--text-secondary);
   display: inline-flex;

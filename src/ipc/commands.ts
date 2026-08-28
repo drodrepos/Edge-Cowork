@@ -18,6 +18,7 @@ import type {
   ModelConfig,
   PermissionMode,
   Profile,
+  ProfileChange,
   Project,
   ProjectsListing,
   SessionEntry,
@@ -140,8 +141,13 @@ export const listProfiles = () => invoke<Profile[]>("list_profiles");
 export const saveProfile = (profile: Profile) =>
   invoke<Profile[]>("save_profile", { profile });
 
-export const deleteProfile = (profileId: string) =>
-  invoke<Profile[]>("delete_profile", { profileId });
+/** Removes a profile after moving its tasks to `moveTasksTo`. */
+export const deleteProfile = (profileId: string, moveTasksTo: string) =>
+  invoke<ProfileChange>("delete_profile", { profileId, moveTasksTo });
+
+/** Moves every task whose profile no longer exists into `profileId`. */
+export const adoptOrphanedTasks = (profileId: string) =>
+  invoke<ProfileChange>("adopt_orphaned_tasks", { profileId });
 
 export const setActiveProfile = (profileId: string) =>
   invoke<void>("set_active_profile", { profileId });

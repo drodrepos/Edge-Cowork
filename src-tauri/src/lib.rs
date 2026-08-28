@@ -46,6 +46,7 @@ pub fn run() {
             commands::list_profiles,
             commands::save_profile,
             commands::delete_profile,
+            commands::adopt_orphaned_tasks,
             commands::set_active_profile,
             commands::get_settings,
             commands::set_permission_mode,

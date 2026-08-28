@@ -18,6 +18,9 @@ export default function App() {
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
   const setError = useAppStore((s) => s.setError);
   const appError = useAppStore((s) => s.error);
+  const notice = useAppStore((s) => s.notice);
+  const setNotice = useAppStore((s) => s.setNotice);
+  const followTaskProfile = useAppStore((s) => s.followTaskProfile);
   const openSession = useTaskStore((s) => s.open);
   const sessionId = useTaskStore((s) => s.sessionId);
   const openProjectId = useAppStore((s) => s.openProjectId);
@@ -84,6 +87,29 @@ export default function App() {
     return () => media.removeEventListener("change", paint);
   }, [settings?.appearance]);
 
+  // A notice fades on its own; a newer one restarts the clock. Errors
+  // stay until dismissed — they ask for something; a notice only tells.
+  useEffect(() => {
+    if (!notice) return;
+    const id = setTimeout(() => setNotice(null), 5000);
+    return () => clearTimeout(id);
+  }, [notice, setNotice]);
+
+  // Every way of opening a task lands here. A task from another profile
+  // switches the active profile to match (plan, 2026-08-23), announced
+  // by a quiet notice: the task keeps running under its OWN profile —
+  // the switch only re-aims new tasks and the footer. The transcript is
+  // what the user asked for, so the switch is not awaited ahead of it.
+  const openTask = async (id: string) => {
+    closeSettings();
+    // Opening a task always hands the main area back to the chat.
+    setOpenProject(null);
+    void followTaskProfile(id).catch((e) =>
+      setError(`Could not switch profiles: ${e}`),
+    );
+    await openSession(id);
+  };
+
   // Open a task and make sure it can actually be seen. Every path that
   // lands the user on a task they asked for by name goes through here: a
   // new task, a fresh branch, and the branch links back to a parent. The
@@ -94,16 +120,13 @@ export default function App() {
   // branch and its parent share a profile, so following a branch link
   // never resets it.
   const revealTask = async (id: string) => {
-    closeSettings();
     clearSearch.current?.();
-    // Opening a task always hands the main area back to the chat.
-    setOpenProject(null);
     const { sessions, profileFilter } = useAppStore.getState();
     const target = sessions.find((s) => s.id === id);
     if (profileFilter && target && target.profile_id !== profileFilter) {
       setProfileFilter(null);
     }
-    await openSession(id);
+    await openTask(id);
   };
 
   /** Fills the main area with a project's window. */
@@ -192,11 +215,7 @@ export default function App() {
         // The highlighted row mirrors the main area: when a project
         // window covers it, no task row reads as open.
         activeSessionId={openProjectId ? null : sessionId}
-        onOpenSession={(id) => {
-          closeSettings();
-          setOpenProject(null);
-          void openSession(id);
-        }}
+        onOpenSession={(id) => void openTask(id)}
         onRevealSession={(id) => void revealTask(id)}
         onOpenProject={openProjectView}
         onNewTask={() => void newTask()}
@@ -257,18 +276,36 @@ export default function App() {
         />
         {/* Failures that belong to no one task — creating a task, renaming
             one from the sidebar — surface here; the transcript's error line
-            only shows the open task's. Above Settings on purpose. */}
-        {appError ? (
-          <p className="ec-app__error" role="alert">
-            {appError}
-            <button
-              className="ec-app__errdismiss"
-              aria-label="Dismiss"
-              onClick={() => setError(null)}
-            >
-              <X size={13} strokeWidth={2} />
-            </button>
-          </p>
+            only shows the open task's. Above Settings on purpose. The
+            notice is the error line's calm sibling: same place, neutral
+            colour, fades on its own, never a modal. */}
+        {appError || notice ? (
+          <div className="ec-app__messages">
+            {appError ? (
+              <p className="ec-app__error" role="alert">
+                {appError}
+                <button
+                  className="ec-app__errdismiss"
+                  aria-label="Dismiss"
+                  onClick={() => setError(null)}
+                >
+                  <X size={13} strokeWidth={2} />
+                </button>
+              </p>
+            ) : null}
+            {notice ? (
+              <p key={notice.id} className="ec-app__notice" role="status">
+                {notice.text}
+                <button
+                  className="ec-app__errdismiss"
+                  aria-label="Dismiss"
+                  onClick={() => setNotice(null)}
+                >
+                  <X size={13} strokeWidth={2} />
+                </button>
+              </p>
+            ) : null}
+          </div>
         ) : null}
       </main>
     </div>

@@ -16,6 +16,7 @@ import type {
   ModelConfig,
   PermissionMode,
   Profile,
+  ProfileChange,
   Project,
   SessionMeta,
 } from "@/ipc/types";
@@ -46,6 +47,9 @@ interface AppStore {
       (or nothing) is open there instead. */
   openProjectId: string | null;
   error: string | null;
+  /** A quiet, transient message — the error line's calm sibling. Keyed
+      so the same text twice still reads as a new notice. */
+  notice: { id: number; text: string } | null;
 
   bootstrap: () => Promise<void>;
   setAppearance: (appearance: Appearance) => Promise<void>;
@@ -66,6 +70,13 @@ interface AppStore {
   setProfileFilter: (profileId: string | null) => void;
   saveProfile: (profile: Profile) => Promise<void>;
   setActiveProfile: (profileId: string) => Promise<void>;
+  /** Removes a profile after moving its tasks to `moveTasksTo`. */
+  deleteProfile: (profileId: string, moveTasksTo: string) => Promise<void>;
+  /** Moves every task whose profile no longer exists into `profileId`. */
+  adoptOrphanedTasks: (profileId: string) => Promise<void>;
+  /** Opening a task from another profile switches the active profile to
+      match, with a notice. The task's own profile never changes. */
+  followTaskProfile: (sessionId: string) => Promise<void>;
   attachFolder: (
     sessionId: string,
     path: string,
@@ -79,6 +90,7 @@ interface AppStore {
   setActiveModel: (configId: string) => Promise<void>;
   setModelApiKey: (configId: string, apiKey: string | null) => Promise<void>;
   setError: (message: string | null) => void;
+  setNotice: (text: string | null) => void;
 }
 
 export const useAppStore = create<AppStore>((set, get) => ({
@@ -94,6 +106,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   profileFilter: null,
   openProjectId: null,
   error: null,
+  notice: null,
 
   bootstrap: async () => {
     const data = await api.getBootstrap();
@@ -216,6 +229,25 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
   },
 
+  deleteProfile: async (profileId, moveTasksTo) =>
+    applyProfileChange(await api.deleteProfile(profileId, moveTasksTo)),
+
+  adoptOrphanedTasks: async (profileId) =>
+    applyProfileChange(await api.adoptOrphanedTasks(profileId)),
+
+  followTaskProfile: async (sessionId) => {
+    const { sessions, profiles, activeProfileId } = get();
+    const task = sessions.find((s) => s.id === sessionId);
+    if (!task || task.profile_id === activeProfileId) return;
+    // A task whose profile no longer exists has nothing to switch to:
+    // its row says "Unknown profile", and the Profiles pane offers the
+    // move.
+    const profile = profiles.find((p) => p.id === task.profile_id);
+    if (!profile) return;
+    await get().setActiveProfile(profile.id);
+    get().setNotice(`Switched to the ${profile.name} profile`);
+  },
+
   attachFolder: async (sessionId, path, persist) => {
     // One await, then one synchronous set: reading get().sessions across a
     // second await applied a pre-await snapshot over whatever a concurrent
@@ -268,7 +300,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ settings: await api.setModelApiKey(configId, apiKey) }),
 
   setError: (message) => set({ error: message }),
+
+  setNotice: (text) => set({ notice: text ? { id: ++noticeSeq, text } : null }),
 }));
+
+let noticeSeq = 0;
+
+/**
+ * A profile move's reply replaces both lists and the active profile in
+ * one step: the moved tasks changed owner in place (order kept), and
+ * removing the active profile re-aims it at the one that took its tasks.
+ */
+function applyProfileChange(change: ProfileChange) {
+  listEpoch += 1;
+  const settings = useAppStore.getState().settings;
+  useAppStore.setState({
+    profiles: change.profiles,
+    sessions: change.sessions,
+    activeProfileId: change.activeProfileId,
+    settings: settings
+      ? { ...settings, active_profile_id: change.activeProfileId }
+      : settings,
+  });
+}
 
 // Runs change what the sidebar shows — a send can retitle the session, and
 // settling updates its status and sort order on disk. Re-reading the list on

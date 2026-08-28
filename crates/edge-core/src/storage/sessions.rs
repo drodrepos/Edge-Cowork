@@ -97,6 +97,15 @@ pub enum StorageError {
     InvalidId(String),
     #[error("task {0} is not blank")]
     NotBlank(String),
+    /// A bulk profile move that could not finish: how far it got, and
+    /// which task refused. The tasks already moved stay moved.
+    #[error("moved {moved} of {} tasks, then could not update “{title}”: {source}", .moved + .remaining)]
+    MoveStopped {
+        moved: usize,
+        remaining: usize,
+        title: String,
+        source: Box<StorageError>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -760,6 +769,44 @@ impl SessionStore {
         }
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    /// Move every task `select` picks to profile `to`. Each task keeps its
+    /// place in Recents: removing a profile (or adopting tasks whose
+    /// profile vanished) is bookkeeping, not activity, so `updated_at`
+    /// is deliberately left alone — re-stamping thirty tasks at once
+    /// would scramble the sidebar's order. The meta lock is held for the
+    /// whole pass, so the set moved is the set that was counted. Stops
+    /// at the first task that cannot be written and says how far it got;
+    /// what moved stays moved (a retry picks up the rest), and the
+    /// caller keeps whatever it was about to remove.
+    pub fn move_tasks(
+        &self,
+        select: impl Fn(&SessionMeta) -> bool,
+        to: &str,
+    ) -> Result<usize, StorageError> {
+        let lock = std::sync::Arc::clone(&self.meta_lock);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let chosen: Vec<SessionMeta> = self.list()?.into_iter().filter(|m| select(m)).collect();
+        let mut moved = 0;
+        for meta in &chosen {
+            // Raw load, raw save: neither the format stamp nor updated_at
+            // is this path's to change.
+            let written = self.load_meta_raw(&meta.id).and_then(|mut raw| {
+                raw.profile_id = to.to_string();
+                crate::storage::write_json_atomic(&self.meta_path(&raw.id), &raw)
+            });
+            if let Err(source) = written {
+                return Err(StorageError::MoveStopped {
+                    moved,
+                    remaining: chosen.len() - moved,
+                    title: meta.title.clone(),
+                    source: Box::new(source),
+                });
+            }
+            moved += 1;
+        }
+        Ok(moved)
     }
 
     /// Whether a task is blank: never sent a message. Only such a task
@@ -2424,6 +2471,106 @@ mod tests {
             .unwrap();
         assert_ne!(made.id, fresh.id);
         assert!(swept.is_empty());
+    }
+
+    /// Removing a profile moves its tasks rather than orphaning them
+    /// (user ruling, 2026-08-23). The move is bookkeeping: every task
+    /// keeps its recency and its format stamp, and tasks outside the
+    /// selection are not touched.
+    #[test]
+    fn moving_a_profiles_tasks_keeps_their_order_and_leaves_others_alone() {
+        let (_g, s) = store();
+        let older = blank_in(&s, "work");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let elsewhere = blank_in(&s, "personal");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newer = blank_in(&s, "work");
+        stamp_on_disk(&s, &older.id, 7);
+        let before: Vec<(String, u64)> = s
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.id, m.updated_at))
+            .collect();
+
+        let moved = s
+            .move_tasks(|m| m.profile_id == "work", "personal")
+            .unwrap();
+        assert_eq!(moved, 2);
+
+        let after: Vec<(String, u64)> = s
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.id, m.updated_at))
+            .collect();
+        assert_eq!(
+            after, before,
+            "a move is not activity: order and times stand"
+        );
+        for id in [&older.id, &elsewhere.id, &newer.id] {
+            assert_eq!(s.load_meta(id).unwrap().profile_id, "personal");
+        }
+        assert_eq!(
+            disk_stamp(&s, &older.id),
+            json!(7),
+            "raw save keeps the stamp"
+        );
+        assert_eq!(
+            s.move_tasks(|m| m.profile_id == "work", "personal")
+                .unwrap(),
+            0
+        );
+    }
+
+    /// A move that fails part-way must say how far it got and leave what
+    /// moved in place, so the caller can keep the profile and the user
+    /// can retry for the rest.
+    #[test]
+    fn a_move_that_stops_midway_says_how_far_it_got() {
+        let (_g, s) = store();
+        let first = blank_in(&s, "work");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let stuck = s
+            .create(
+                "stuck task",
+                "work",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                vec![],
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newest = blank_in(&s, "work");
+        let dir = s.root.session_dir(&stuck.id);
+        if !make_unwritable(&dir) {
+            return; // inconclusive here (see make_unwritable)
+        }
+        let result = s.move_tasks(|m| m.profile_id == "work", "personal");
+        restore_writable(&dir);
+        match result {
+            Err(StorageError::MoveStopped {
+                moved,
+                remaining,
+                title,
+                ..
+            }) => {
+                assert_eq!((moved, remaining), (1, 2));
+                assert_eq!(title, "stuck task");
+            }
+            other => panic!("expected the move to stop, got {other:?}"),
+        }
+        // Newest first: the one before the stuck task moved, the rest did not.
+        assert_eq!(s.load_meta(&newest.id).unwrap().profile_id, "personal");
+        assert_eq!(s.load_meta(&stuck.id).unwrap().profile_id, "work");
+        assert_eq!(s.load_meta(&first.id).unwrap().profile_id, "work");
+        // A retry finishes the job.
+        assert_eq!(
+            s.move_tasks(|m| m.profile_id == "work", "personal")
+                .unwrap(),
+            2
+        );
     }
 
     #[test]

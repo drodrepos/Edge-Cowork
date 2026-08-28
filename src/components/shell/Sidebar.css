@@ -197,9 +197,19 @@
   white-space: nowrap;
   font-size: 13px;
 }
-.ec-session__badge {
+/* The profile pill: small, dimmed, before the title, ellipsized so a
+   long profile name cannot push the title off the row. */
+.ec-session__pill {
   flex-shrink: 0;
+  max-width: 76px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--r-pill);
   font-size: 10px;
+  line-height: 14px;
   color: var(--text-tertiary);
 }
 
