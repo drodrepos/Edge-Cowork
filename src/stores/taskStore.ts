@@ -177,9 +177,10 @@ let flushScheduled = false;
 /** Bumped on every open() so stale async work can identify itself. */
 let openToken = 0;
 
-/** The backend's own refusal, used when the store can see the run itself
-    and need not ask. */
-const ALREADY_WORKING =
+/** The backend's own refusal (src-tauri/src/state.rs), used when the
+    store can see the run itself and need not ask. A test binds the two
+    copies. */
+export const ALREADY_WORKING =
   "This task is already working. Wait for it to finish, or stop it first.";
 
 /**
@@ -210,11 +211,12 @@ interface LiveRun {
 const liveRuns = new Map<string, LiveRun>();
 
 /**
- * What a run left for a view that was elsewhere when it ended: the error
- * that stopped it and its effort receipt. The record above dies with the
- * run; these wait for the next open() of that task and are then
- * forgotten (fix-round review: a model failure while the user was on
- * Home came back as a truncated bubble with no explanation).
+ * How a task's last run ended: the error that stopped it (an error event
+ * or a rejected command) and its effort receipt. The record above dies
+ * with the run; this stays with the task — shown on every open — until
+ * its next run begins (fix-round reviews: a model failure while the user
+ * was on Home came back as a truncated bubble with no explanation, and so
+ * did one they had seen and navigated away from).
  */
 const afterglow = new Map<
   string,
@@ -283,11 +285,21 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             ...run.actions,
             { callId: event.callId, summary: event.summary },
           ];
-          // The step that made this call is in the log by now.
           run.stepStart = run.text.length;
           break;
         case "toolFinished":
           run.actions = stampFinished(run.actions, event.callId, event.status);
+          run.stepStart = run.text.length;
+          break;
+        // Every event that can only follow a persisted step moves the
+        // boundary: the engine writes a step's text before acting on its
+        // calls, and a plan update, a question card, an approval park, or
+        // an unknown tool's failure all arrive without a toolStarted
+        // (second fix round).
+        case "progress":
+        case "askUser":
+        case "permissionRequest":
+          run.stepStart = run.text.length;
           break;
         case "taskState":
           run.status = isParkedStatus(event.state) ? event.state : "running";
@@ -296,25 +308,24 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           break;
       }
     }
-    if (!current) {
-      // What a run says as it ends must outlive its record for the view
-      // that was elsewhere.
-      if (event.type === "error") {
-        afterglow.set(sessionId, {
-          ...afterglow.get(sessionId),
-          error: event.message,
-        });
-      } else if (event.type === "turnFinished") {
-        afterglow.set(sessionId, {
-          ...afterglow.get(sessionId),
-          lastRun: {
-            durationMs: event.durationMs,
-            actionCount: event.actionCount,
-          },
-        });
-      }
-      return;
+    // How the run ended stays with the task — watched or not — until its
+    // next run begins: shown on every open, so an error seen live and
+    // then navigated away from is not lost (second fix round).
+    if (event.type === "error") {
+      afterglow.set(sessionId, {
+        ...afterglow.get(sessionId),
+        error: event.message,
+      });
+    } else if (event.type === "turnFinished") {
+      afterglow.set(sessionId, {
+        ...afterglow.get(sessionId),
+        lastRun: {
+          durationMs: event.durationMs,
+          actionCount: event.actionCount,
+        },
+      });
     }
+    if (!current) return;
 
     switch (event.type) {
       case "textDelta":
@@ -493,6 +504,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       status = await call((e) => handleEvent(sessionId, e));
     } catch (e) {
       ok = false;
+      // The run's other ending — a rejected command, not an error event —
+      // stays with the task the same way (second fix round).
+      afterglow.set(sessionId, {
+        ...afterglow.get(sessionId),
+        error: String(e),
+      });
       if (isCurrent(sessionId)) set({ error: String(e) });
     } finally {
       if (liveRuns.get(sessionId)?.owner === owner) liveRuns.delete(sessionId);
@@ -512,17 +529,18 @@ export const useTaskStore = create<TaskStore>((set, get) => {
   const refreshFromLog = async (
     sessionId: string,
     token: number,
-  ): Promise<void> => {
+  ): Promise<boolean> => {
     let entries: SessionEntry[] = [];
     try {
       entries = await api.getTranscript(sessionId);
     } catch (e) {
       if (token === openToken && isCurrent(sessionId))
         set({ error: String(e) });
-      return;
+      return false;
     }
-    if (token !== openToken || !isCurrent(sessionId)) return;
+    if (token !== openToken || !isCurrent(sessionId)) return false;
     set({ items: toItems(entries), ...pendingFromLog(entries), error: null });
+    return true;
   };
 
   /**
@@ -584,32 +602,37 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 
       // Same guarded read reloadCard uses; a newer open() started while
       // this read was in flight is discarded by the token check inside.
-      await refreshFromLog(sessionId, token);
+      const read = await refreshFromLog(sessionId, token);
       if (token !== openToken || !isCurrent(sessionId)) return;
 
       // Reopening mid-run: the log read above shows every step the engine
-      // has persisted, so the record is rebased to the text of the step
-      // still in flight — restoring everything since the run began
-      // painted each finished step twice (fix-round review). A parked
-      // card and status came back with the log; the record only fills in
+      // has persisted, so the record is rebased to what is still in
+      // flight — the text since the last persisted step, and only the
+      // actions still awaiting a result (a finished action is the log's
+      // row now; kept live, it painted twice). Only when the log was
+      // actually read: without it, the record is the only copy of the
+      // run's output on screen (both fix rounds). A parked card and
+      // status came back with the log; the record only fills in
       // "running".
       const live = liveRuns.get(sessionId);
       if (live) {
-        live.text = live.text.slice(live.stepStart);
-        live.stepStart = 0;
+        if (read) {
+          live.text = live.text.slice(live.stepStart);
+          live.stepStart = 0;
+          live.actions = live.actions.filter((a) => a.status === undefined);
+        }
         set((s) => ({
           streaming: live.text,
           liveActions: live.actions,
           status: isParkedStatus(s.status) ? s.status : live.status,
         }));
       }
-      // What a run left for this view while it was elsewhere.
-      const left = afterglow.get(sessionId);
-      if (left) {
-        afterglow.delete(sessionId);
+      // How this task's last run ended, until its next run begins.
+      const ended = afterglow.get(sessionId);
+      if (ended) {
         set((s) => ({
-          error: left.error ?? s.error,
-          lastRun: left.lastRun ?? s.lastRun,
+          error: ended.error ?? s.error,
+          lastRun: ended.lastRun ?? s.lastRun,
         }));
       }
     },
@@ -638,7 +661,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // drive() could touch the live run's record (fix-round review).
       if (liveRuns.has(sessionId)) {
         set({ error: ALREADY_WORKING });
-        return;
+        // Thrown, not returned: the composer clears its draft before
+        // awaiting and gives it back only on rejection (second fix round).
+        throw new Error(ALREADY_WORKING);
       }
       const token = openToken;
 

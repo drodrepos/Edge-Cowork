@@ -6,6 +6,9 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
+// The backend's refusal, read as text so the binding test below can
+// compare the two copies of the sentence.
+import stateRs from "../../src-tauri/src/state.rs?raw";
 import type { Mock } from "vitest";
 import type {
   AgentEvent,
@@ -32,6 +35,7 @@ import {
   toItems,
   useTaskStore,
   forgetRunsForTests,
+  ALREADY_WORKING,
 } from "./taskStore";
 
 // Flush streaming buffers synchronously so assertions do not race a frame.
@@ -837,6 +841,180 @@ describe("open", () => {
 describe("running a turn", () => {
   // Fix-round reproductions (review of 773812f, 2026-08-27).
 
+  // Second fix round (review of d6df7bb).
+
+  it("keeps the whole run text when the transcript read fails on reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "part one" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+    emit({ type: "textDelta", delta: " part two" });
+    useTaskStore.getState().clear();
+
+    // The log could not be read: the record is the only copy of the
+    // run's output, so nothing is rebased away.
+    (api.getTranscript as Mock).mockRejectedValueOnce(new Error("locked"));
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toContain("locked");
+    expect(useTaskStore.getState().streaming).toBe("part one part two");
+    expect(useTaskStore.getState().status).toBe("running");
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a run rejected while the view was elsewhere explains itself on reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockRejectedValue(new Error("storage failed"));
+    const sending = useTaskStore.getState().send("hello");
+    useTaskStore.getState().clear(); // elsewhere before the rejection lands
+    await sending;
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toContain("storage failed");
+  });
+
+  it("finished actions already in the log are not restored as live rows", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "text" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "ok",
+      summary: "Read a.txt",
+    });
+    emit({
+      type: "toolStarted",
+      callId: "c2",
+      tool: "read_file",
+      summary: "Read b.txt",
+    });
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "text",
+        tool_calls: [
+          { id: "c1", name: "read_file", arguments: {} },
+          { id: "c2", name: "read_file", arguments: {} },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "read_file"),
+    ]);
+    await useTaskStore.getState().open("A");
+    // Only the call still awaiting its result stays live; the finished
+    // one is the log's row now.
+    expect(useTaskStore.getState().liveActions).toEqual([
+      { callId: "c2", summary: "Read b.txt" },
+    ]);
+    const { items, liveActions } = useTaskStore.getState();
+    expect(mergeLiveActions(items, liveActions).live).toEqual([]);
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a step ended by a plan update is not painted twice on reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "Here's the plan." });
+    // update_plan never announces a toolStarted; the engine persisted the
+    // step before handling it and reports progress instead.
+    emit({ type: "progress", steps: [] });
+    emit({ type: "textDelta", delta: " Next." });
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "Here's the plan.",
+        tool_calls: [{ id: "p1", name: "update_plan", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("p1", "update_plan"),
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().streaming).toBe(" Next.");
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("an error seen live stays with the task after navigating away", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "error", message: "stream died", recoverable: false });
+    expect(useTaskStore.getState().error).toBe("stream died");
+    run.resolve("idle");
+    await sending;
+
+    useTaskStore.getState().clear();
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBe("stream died");
+  });
+
+  it("the local refusal is the backend's own sentence", () => {
+    // Nothing exports the string from Rust; this binds the two copies so
+    // a reword on either side fails here, naming both files.
+    expect(stateRs).toContain(ALREADY_WORKING);
+  });
+
   it("refuses a send while this task's run is recorded, leaving the run intact", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
@@ -859,7 +1037,11 @@ describe("running a turn", () => {
     const reopening = useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("running");
     (api.sendMessage as Mock).mockClear();
-    await useTaskStore.getState().send("again");
+    // Rejected, not merely refused: the composer clears its draft before
+    // awaiting and gives it back only on rejection (second fix round).
+    await expect(useTaskStore.getState().send("again")).rejects.toThrow(
+      "already working",
+    );
     expect(api.sendMessage).not.toHaveBeenCalled();
     expect(useTaskStore.getState().error).toContain("already working");
 
@@ -1018,9 +1200,16 @@ describe("running a turn", () => {
       durationMs: 1200,
       actionCount: 0,
     });
-    // Shown once: the next open starts clean.
+    // Kept until the task's next run: shown again on reopen, gone once a
+    // new run starts (second fix round).
     await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBe(
+      "the model dropped the connection",
+    );
+    (api.runTurn as Mock).mockResolvedValue("idle");
+    await useTaskStore.getState().send("next");
     expect(useTaskStore.getState().error).toBeNull();
+    expect(useTaskStore.getState().lastRun).toBeNull();
   });
 
   it("re-attaches to a run still in flight when its task is reopened", async () => {
@@ -1047,16 +1236,17 @@ describe("running a turn", () => {
       tool: "read_file",
       summary: "Read a.txt",
     });
-
-    // Home, then more of the run arrives with no view watching.
-    useTaskStore.getState().clear();
-    emit({ type: "textDelta", delta: ", part two" });
     emit({
       type: "toolFinished",
       callId: "c1",
       status: "ok",
       summary: "Read a.txt",
     });
+
+    // Home, then more of the run arrives with no view watching (the model
+    // only resumes after its tools return).
+    useTaskStore.getState().clear();
+    emit({ type: "textDelta", delta: ", part two" });
     expect(useTaskStore.getState().streaming).toBe("");
 
     // Reopening shows the run as it stands, still working. The step that
@@ -1083,9 +1273,8 @@ describe("running a turn", () => {
       "part one",
     ]);
     expect(useTaskStore.getState().streaming).toBe(", part two");
-    expect(useTaskStore.getState().liveActions).toEqual([
-      { callId: "c1", summary: "Read a.txt", status: "ok" },
-    ]);
+    // The finished read is the log's row now, not a live one.
+    expect(useTaskStore.getState().liveActions).toEqual([]);
 
     // From here events land live, and the run's end settles THIS view —
     // not the one the run began under.

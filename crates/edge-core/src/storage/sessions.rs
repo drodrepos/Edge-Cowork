@@ -833,7 +833,6 @@ impl SessionStore {
     /// blank that stopped being blank between the listing and the
     /// recycle is left as the lived-in task it became, and a new session
     /// is created instead. Returns the fresh task and the ids swept.
-    #[allow(clippy::too_many_arguments)]
     pub fn fresh_task(
         &self,
         profile_id: &str,
@@ -855,15 +854,28 @@ impl SessionStore {
                 session_grants.clone(),
             ) {
                 Ok(meta) => meta,
-                Err(StorageError::NotBlank(_)) => self.create(
-                    title,
-                    profile_id,
-                    permission_mode,
-                    model_label,
-                    project_id,
-                    session_grants,
-                )?,
-                Err(e) => return Err(e),
+                // Whatever stopped the recycle — the blank turned lived-in,
+                // its directory unwritable, its log gone — a new task is
+                // made instead and the blank left where it is. Failing
+                // here bricked New task for the profile: the same blank
+                // was picked on every click (second fix round).
+                Err(e) => {
+                    if !matches!(e, StorageError::NotBlank(_)) {
+                        tracing::warn!(
+                            session = %blank.id,
+                            error = %e,
+                            "could not recycle the blank task; creating a new one"
+                        );
+                    }
+                    self.create(
+                        title,
+                        profile_id,
+                        permission_mode,
+                        model_label,
+                        project_id,
+                        session_grants,
+                    )?
+                }
             },
             None => self.create(
                 title,
@@ -2170,20 +2182,43 @@ mod tests {
         assert!(s.load_meta(&torn.id).is_ok(), "left alone, not swept");
     }
 
-    /// Reviewer reproduction: the sweep ran before the recycle, so a
-    /// recycle that failed had already destroyed the other blanks and
-    /// produced no replacement. Nothing is swept unless the fresh task
-    /// exists. The newest blank's directory is made unwritable so the
-    /// recycle's meta save fails.
-    #[test]
-    fn nothing_is_swept_when_the_recycle_fails() {
+    /// Make a directory unwritable for a test, or say it cannot be: root
+    /// (and mode-blind filesystems) ignore the bits, and a test that
+    /// depended on them would then fail for its environment, not the code
+    /// (fix-round review). Returns false when the probe write still
+    /// succeeded — the caller returns early, inconclusive rather than red.
+    fn make_unwritable(dir: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = dir.join(".probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            restore_writable(dir);
+            return false;
+        }
+        true
+    }
+
+    fn restore_writable(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Reviewer reproduction (second fix round): a recycle that fails for
+    /// any reason but "no longer blank" used to fail New task outright —
+    /// and the same blank was picked on every click, so the profile could
+    /// never start a task again. It falls back to creating one; the
+    /// damaged blank stays where it is.
+    #[test]
+    fn a_recycle_failure_falls_back_to_creating_a_task() {
         let (_g, s) = store();
         let older = blank_in(&s, "p");
         std::thread::sleep(std::time::Duration::from_millis(2));
         let newest = blank_in(&s, "p");
         let dir = s.root.session_dir(&newest.id);
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if !make_unwritable(&dir) {
+            return; // cannot make the recycle fail here; inconclusive
+        }
         let result = s.fresh_task(
             "p",
             DEFAULT_TITLE,
@@ -2192,14 +2227,55 @@ mod tests {
             None,
             vec![],
         );
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        restore_writable(&dir);
+        let (fresh, swept) = result.expect("New task survives a recycle it could not perform");
+        assert_ne!(fresh.id, newest.id, "a new task, not the damaged blank");
         assert!(
-            result.is_err(),
-            "the recycle must fail for this test to mean anything"
+            s.load_meta(&newest.id).is_ok(),
+            "the damaged blank is left in place"
         );
+        assert_eq!(
+            swept,
+            std::slice::from_ref(&older.id),
+            "the fresh task exists, so the rest is swept"
+        );
+    }
+
+    /// Reviewer reproduction: the sweep ran before the recycle, so a
+    /// recycle that failed had already destroyed the other blanks and
+    /// produced no replacement. Nothing is swept unless a fresh task
+    /// exists — so here neither the recycle (the newest blank's directory
+    /// is unwritable) nor the fallback create (the sessions root is) can
+    /// succeed, and the older blank must survive.
+    #[test]
+    fn nothing_is_swept_when_no_fresh_task_can_be_made() {
+        let (_g, s) = store();
+        let older = blank_in(&s, "p");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let newest = blank_in(&s, "p");
+        let dir = s.root.session_dir(&newest.id);
+        let sessions = s.root.sessions_dir();
+        if !make_unwritable(&dir) {
+            return; // inconclusive here (see make_unwritable)
+        }
+        if !make_unwritable(&sessions) {
+            restore_writable(&dir);
+            return;
+        }
+        let result = s.fresh_task(
+            "p",
+            DEFAULT_TITLE,
+            PermissionMode::AskEveryTime,
+            "m",
+            None,
+            vec![],
+        );
+        restore_writable(&sessions);
+        restore_writable(&dir);
+        assert!(result.is_err(), "nothing could be made fresh");
         assert!(
             s.load_meta(&older.id).is_ok(),
-            "the older blank survives a failed recycle"
+            "the older blank survives when nothing could be made fresh"
         );
     }
 
