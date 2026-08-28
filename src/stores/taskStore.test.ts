@@ -325,6 +325,28 @@ describe("toItems", () => {
 });
 
 describe("mergeLiveActions", () => {
+  it("lets a pending row claim a live row before a settled row with the same id", () => {
+    // Fifth review: two calls in one step sharing an id; the first settled,
+    // the second parked and then resumed. Its live outcome belongs to the
+    // pending row, not to the settled one above it.
+    const { items, live } = mergeLiveActions(
+      turn([
+        { callId: "c1", summary: "Read a.txt", status: "ok" },
+        { callId: "c1", summary: "Write b.txt" },
+      ]),
+      [
+        {
+          callId: "c1",
+          summary: "Write b.txt",
+          status: "error",
+          note: "failed",
+        },
+      ],
+    );
+    expect(items[0].actions?.map((a) => a.status)).toEqual(["ok", "error"]);
+    expect(live).toEqual([]);
+  });
+
   it("folds a live row into the turn behind a queued message", () => {
     // A message queued while the run worked is logged after the assistant
     // step; it is not a new turn, so the live rows still belong to that
@@ -436,6 +458,28 @@ describe("mergeLiveActions", () => {
 });
 
 describe("open", () => {
+  it("does not restore a card whose decision is already logged", async () => {
+    // The engine logs the decision before executing the call, and the
+    // result only after: while an approved slow tool runs, the request
+    // has no result yet but is answered — reopening must not offer the
+    // card again (fifth review).
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      assistantWithCall("a1", "c1"),
+      approvalRequest("r1", "c1", "Write report.md"),
+      {
+        t: "approval_decision",
+        request_id: "r1",
+        ts: 2,
+        decision: "approved",
+        remember: false,
+      },
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().pendingApproval).toBeNull();
+    expect(useTaskStore.getState().status).toBe("idle");
+  });
+
   it("discards a slow read when a newer session has been opened", async () => {
     const slow = deferred<SessionEntry[]>();
     (api.getTranscript as Mock)
@@ -859,6 +903,99 @@ describe("open", () => {
 
 describe("running a turn", () => {
   // Fix-round reproductions (review of 773812f, 2026-08-27).
+
+  // Fifth review (engine-marker round).
+
+  it("a marker for a step the view already shows takes effect at once", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "step one" });
+    emit({ type: "stepPersisted", entryId: "a1" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "ok",
+      summary: "Read a.txt",
+    });
+    emit({ type: "textDelta", delta: " step two" });
+    useTaskStore.getState().clear();
+
+    // The read lands between the engine's append of a2 and its marker.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "step one",
+        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "read_file"),
+      {
+        t: "assistant",
+        id: "a2",
+        ts: 3,
+        content: " step two",
+        tool_calls: [],
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+    await useTaskStore.getState().open("A");
+    emit({ type: "stepPersisted", entryId: "a2" });
+    expect(useTaskStore.getState().streaming).toBe("");
+    expect(useTaskStore.getState().liveActions).toEqual([]);
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a refused duplicate drive leaves no ending behind", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    // A stale card answered while the run is in flight: the backend refuses.
+    useTaskStore.setState({
+      status: "awaiting_approval",
+      pendingApproval: {
+        requestId: "r-stale",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write a.txt",
+        args: {},
+        destructive: false,
+        canRemember: false,
+      },
+    });
+    (api.resolveApproval as Mock).mockRejectedValue(new Error(ALREADY_WORKING));
+    await useTaskStore.getState().respondToApproval("r-stale", true, {});
+    run.resolve("idle");
+    await sending;
+    useTaskStore.getState().clear();
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBeNull();
+  });
 
   // Fourth round (review of ece80c2): the record begins at a step
   // boundary, not necessarily at the turn's start.

@@ -344,6 +344,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             textEnd: run.text.length,
             actionsStart: run.actions.length,
           });
+          // A read that landed between the engine's append and this
+          // marker already shows the step: the marker takes effect now
+          // rather than at the next read (fifth review). Items carry
+          // entry ids, so this is the same lookup reconcile makes.
+          if (current && get().items.some((i) => i.key === event.entryId)) {
+            run.persisted = run.text.length;
+            set({ streaming: "", liveActions: [] });
+          }
           break;
         case "toolFinished":
           run.actions = stampFinished(run.actions, event.callId, event.status);
@@ -550,8 +558,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     } catch (e) {
       ok = false;
       // The run's other ending — a rejected command, not an error event —
-      // stays with the task the same way (second fix round).
-      noteEnding(sessionId, { error: String(e) });
+      // stays with the task the same way (second fix round). Only the
+      // drive that owns the record: a duplicate drive the backend refused
+      // ("already working") is not how the run ended (fifth review).
+      if (liveRuns.get(sessionId)?.owner === owner) {
+        noteEnding(sessionId, { error: String(e) });
+      }
       if (isCurrent(sessionId)) set({ error: String(e) });
     } finally {
       if (liveRuns.get(sessionId)?.owner === owner) liveRuns.delete(sessionId);
@@ -872,13 +884,21 @@ function pendingFromLog(entries: SessionEntry[]): {
   // sharing it (mirrors replay() in Rust). One result resolves one call;
   // one request claims one call, matched on the tool name the log recorded.
   const resolved = new Set<number>();
+  // A request the user already answered: the engine logs the decision
+  // before executing the call and the result only after, so while an
+  // approved slow tool runs the request has no result yet but is not
+  // waiting on anyone — reopening must not offer its card again (fifth
+  // review).
+  const decided = new Set<string>();
   const requests: {
     entry: Extract<SessionEntry, { t: "approval_request" }>;
     index: number;
   }[] = [];
   for (let i = last + 1; i < entries.length; i += 1) {
     const entry = entries[i];
-    if (entry.t === "tool") {
+    if (entry.t === "approval_decision") {
+      decided.add(entry.request_id);
+    } else if (entry.t === "tool") {
       const hit = calls.findIndex(
         (c, j) => c.id === entry.call_id && !resolved.has(j),
       );
@@ -902,7 +922,7 @@ function pendingFromLog(entries: SessionEntry[]): {
   // The latest request whose call has no result is the parked approval.
   for (let i = requests.length - 1; i >= 0; i -= 1) {
     const { entry, index } = requests[i];
-    if (resolved.has(index)) continue;
+    if (resolved.has(index) || decided.has(entry.id)) continue;
     return {
       pendingApproval: {
         requestId: entry.id,
@@ -1100,14 +1120,33 @@ export function mergeLiveActions(
   // recorded outcome always wins over a live one — and a live row for a
   // call the log has already settled is claimed, not drawn again.
   const claimed = new Set<number>();
-  const actions = last.actions.map((a) => {
+  const take = (callId: string): number => {
     const hit = live.findIndex(
-      (l, j) => l.callId === a.callId && !claimed.has(j),
+      (l, j) => l.callId === callId && !claimed.has(j),
     );
-    if (hit < 0) return a;
-    claimed.add(hit);
-    if (a.status) return a;
-    return { ...a, status: live[hit].status, note: live[hit].note };
+    if (hit >= 0) claimed.add(hit);
+    return hit;
+  };
+  // Pending rows claim first — a live row is theirs to stamp — and only
+  // then do settled rows claim what is left, so a live row for a call the
+  // log already settled is not drawn again. In that order: a settled row
+  // claiming ahead of a pending one with the same id swallowed the
+  // pending call's outcome (fifth review).
+  const stamped = new Map<
+    number,
+    NonNullable<TranscriptItem["actions"]>[number]
+  >();
+  last.actions.forEach((a, i) => {
+    if (a.status) return;
+    const hit = take(a.callId);
+    if (hit >= 0) stamped.set(i, live[hit]);
+  });
+  last.actions.forEach((a) => {
+    if (a.status) take(a.callId);
+  });
+  const actions = last.actions.map((a, i) => {
+    const hit = stamped.get(i);
+    return hit ? { ...a, status: hit.status, note: hit.note } : a;
   });
 
   const rest = live.filter((_, j) => !claimed.has(j));
