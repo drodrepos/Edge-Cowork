@@ -652,10 +652,11 @@ impl SessionRuntime {
         stop: Option<StopReason>,
         interrupted: bool,
     ) -> Result<(), RuntimeError> {
+        let entry_id = new_id();
         self.store.append(
             &self.meta.id,
             &SessionEntry::Assistant {
-                id: new_id(),
+                id: entry_id.clone(),
                 ts: now_ms(),
                 content: if text.is_empty() {
                     None
@@ -669,6 +670,10 @@ impl SessionRuntime {
                 interrupted,
             },
         )?;
+        // Announced here, after the append and before any dispatch: the
+        // frontend's re-attach depends on every persisted step being
+        // named, on every path through this funnel.
+        self.emit(AgentEvent::StepPersisted { entry_id });
         Ok(())
     }
 

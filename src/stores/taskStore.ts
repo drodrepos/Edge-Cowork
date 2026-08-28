@@ -201,16 +201,16 @@ export const ALREADY_WORKING =
  */
 interface LiveRun {
   /** Every delta since the run began. Never cut: what the log already
-      shows is an offset, judged afresh on every read (`reconcile`). */
+      shows is a lookup against `steps`, made afresh on every read. */
   text: string;
   /** How much of `text` the last log read already showed. */
   persisted: number;
   actions: TaskStore["liveActions"];
-  /** Began at a resume from a card, mid-turn: its first actions are the
-      parked step's calls, executed before this record streamed a word. */
-  resumed: boolean;
-  /** How many of `actions` are those parked calls (see `reconcile`). */
-  prelude: number;
+  /** The engine's own account of what it has persisted: at each
+      `stepPersisted`, the entry id and where the record stood — the text
+      length, and how many actions had started (a step's calls dispatch
+      after it is persisted, so they follow its marker). */
+  steps: { entryId: string; textEnd: number; actionsStart: number }[];
   /** Running, or the parked status the engine last announced. */
   status: SessionStatus;
   /** The drive that made this record; only it removes it. */
@@ -230,10 +230,14 @@ interface Ending {
   lastRun?: TaskStore["lastRun"];
 }
 const afterglow = new Map<string, Ending>();
+/** Tasks deleted while a run was in flight: their late endings are
+    dropped rather than kept under an id nothing will ever open. */
+const forgotten = new Set<string>();
 
 /** One definition of the read-merge-write: an ending is a pair, and a
     hand copy that forgot the spread discarded the other half. */
 function noteEnding(sessionId: string, patch: Ending): void {
+  if (forgotten.has(sessionId)) return;
   afterglow.set(sessionId, { ...afterglow.get(sessionId), ...patch });
 }
 
@@ -243,6 +247,7 @@ function noteEnding(sessionId: string, patch: Ending): void {
 export function forgetRunsForTests(): void {
   liveRuns.clear();
   afterglow.clear();
+  forgotten.clear();
   flushScheduled = false;
 }
 
@@ -267,80 +272,35 @@ function stampFinished(
 
 /**
  * What of a run in flight the log already shows, judged against the very
- * snapshot that produced the view's items. The record begins at a step
- * boundary — a drive starts a fresh model step, at the turn's start or at
- * a resume from a card — and the engine persists a step's text as exactly
- * the deltas it streamed (runtime.rs), so the record's head is the
- * concatenation of the trailing persisted steps since it began. The
- * longest such run of steps is what the log already shows; nothing
- * matching means nothing of this record's text is persisted yet. Not the
- * whole turn: a run resumed from a card began mid-turn (fourth round).
- *
- * Actions pair with the log's tool results positionally by id, the way
- * every other pairing here does (models reuse ids), tolerating results
- * the record never saw a start for (a call rejected before dispatch);
- * what is unpaired stays live. A fresh record's calls all belong to steps
- * from the matched one on. A resumed record first executed the PARKED
- * step's calls — persisted before it began, their results logged before
- * its first text — so those pair with the results between that step and
- * the matched one. Judged from the log, never from event boundaries: the
- * engine persists steps on paths that emit nothing, and events race the
- * read (third round).
+ * snapshot that produced the view's items — as a lookup, never a guess.
+ * The engine announces every step it persists (`stepPersisted`, from its
+ * one persist funnel, ordered with the deltas), and the record keeps
+ * where it stood at each: the last announced step the snapshot contains
+ * says how much text is the log's and which actions started before the
+ * log's rows for them exist. Everything after it is live; a run whose
+ * announced steps are all absent from the snapshot (the read predates
+ * them) shows all of itself. Actions of that last step and of a step the
+ * record began inside (a resume) belong to the snapshot's last assistant
+ * item, where mergeLiveActions folds or claims them by id. Four rounds
+ * of inferring this from text and event order each failed on a case the
+ * next review found; the engine knows.
  */
 function reconcile(
   run: LiveRun,
   entries: SessionEntry[],
 ): { persisted: number; actions: TaskStore["liveActions"] } {
-  let suffix = "";
-  let match: { persisted: number; from: number } | null = null;
-  for (let i = entries.length - 1; i >= 0; i -= 1) {
-    const e = entries[i];
-    // The turn's own user message bounds the walk; a queued one does not.
-    if (e.t === "user" && !e.queued) break;
-    if (e.t !== "assistant") continue;
-    suffix = (e.content ?? "") + suffix;
-    if (suffix.length > run.text.length) break;
-    if (run.text.startsWith(suffix))
-      match = { persisted: suffix.length, from: i };
-  }
-  const from = match ? match.from : entries.length;
-
-  // Results in [lo, hi) pair with `actions` in order; the unpaired stay.
-  const pair = (
-    actions: TaskStore["liveActions"],
-    lo: number,
-    hi: number,
-  ): TaskStore["liveActions"] => {
-    let next = 0;
-    for (let i = lo; i < hi; i += 1) {
-      const e = entries[i];
-      if (e.t !== "tool") continue;
-      if (next < actions.length && actions[next].callId === e.call_id) {
-        next += 1;
-      }
+  const inLog = new Set<string>();
+  for (const e of entries) if (e.t === "assistant") inLog.add(e.id);
+  for (let i = run.steps.length - 1; i >= 0; i -= 1) {
+    const step = run.steps[i];
+    if (inLog.has(step.entryId)) {
+      return {
+        persisted: step.textEnd,
+        actions: run.actions.slice(step.actionsStart),
+      };
     }
-    return actions.slice(next);
-  };
-
-  let live: TaskStore["liveActions"] = [];
-  if (run.resumed) {
-    // The parked step: the last assistant entry before the matched one.
-    let parked = -1;
-    for (let i = from - 1; i >= 0; i -= 1) {
-      const e = entries[i];
-      if (e.t === "user" && !e.queued) break;
-      if (e.t === "assistant") {
-        parked = i;
-        break;
-      }
-    }
-    live = pair(run.actions.slice(0, run.prelude), parked + 1, from);
   }
-  live = [
-    ...live,
-    ...pair(run.actions.slice(run.prelude), from, entries.length),
-  ];
-  return { persisted: match ? match.persisted : 0, actions: live };
+  return { persisted: 0, actions: run.actions };
 }
 
 export const useTaskStore = create<TaskStore>((set, get) => {
@@ -377,7 +337,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             ...run.actions,
             { callId: event.callId, summary: event.summary },
           ];
-          if (run.resumed && run.text === "") run.prelude += 1;
+          break;
+        case "stepPersisted":
+          run.steps.push({
+            entryId: event.entryId,
+            textEnd: run.text.length,
+            actionsStart: run.actions.length,
+          });
           break;
         case "toolFinished":
           run.actions = stampFinished(run.actions, event.callId, event.status);
@@ -391,11 +357,11 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     }
     // How the run ended is kept for a view that is elsewhere — and for
     // one that leaves and comes back — shown once on the task's next open.
-    // Only while the run is recorded: a forgotten (deleted) task's run
-    // must not leave an ending behind.
-    if (run && event.type === "error") {
+    // Even after the record is gone — an ending can trail the command's
+    // return — but never for a forgotten (deleted) task (noteEnding).
+    if (event.type === "error") {
       noteEnding(sessionId, { error: event.message });
-    } else if (run && event.type === "turnFinished") {
+    } else if (event.type === "turnFinished") {
       noteEnding(sessionId, {
         lastRun: {
           durationMs: event.durationMs,
@@ -570,10 +536,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         text: "",
         persisted: 0,
         actions: [],
-        // A drive that starts while the task is parked is a resume — the
-        // card's answer carrying the turn on from mid-turn.
-        resumed: isParkedStatus(get().status),
-        prelude: 0,
+        steps: [],
         status: "running",
         owner,
       });
@@ -588,9 +551,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       ok = false;
       // The run's other ending — a rejected command, not an error event —
       // stays with the task the same way (second fix round).
-      if (liveRuns.get(sessionId)?.owner === owner) {
-        noteEnding(sessionId, { error: String(e) });
-      }
+      noteEnding(sessionId, { error: String(e) });
       if (isCurrent(sessionId)) set({ error: String(e) });
     } finally {
       if (liveRuns.get(sessionId)?.owner === owner) liveRuns.delete(sessionId);
@@ -746,8 +707,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     },
 
     forget: (sessionId) => {
-      // The record too: a deleted task's cancelled run must not note an
-      // ending nothing will ever clear (fourth round).
+      // The record and any ending, and no ending later: a deleted task's
+      // cancelled run must not leave one under an id nothing will open.
+      forgotten.add(sessionId);
       liveRuns.delete(sessionId);
       afterglow.delete(sessionId);
     },
@@ -1134,16 +1096,17 @@ export function mergeLiveActions(
   }
 
   // Pair positionally within the turn, the way replay() and toItems do:
-  // each unresolved row takes the earliest unclaimed live row with its id.
-  // A recorded outcome always wins over a live one.
+  // each row takes the earliest unclaimed live row with its id. A
+  // recorded outcome always wins over a live one — and a live row for a
+  // call the log has already settled is claimed, not drawn again.
   const claimed = new Set<number>();
   const actions = last.actions.map((a) => {
-    if (a.status) return a;
     const hit = live.findIndex(
       (l, j) => l.callId === a.callId && !claimed.has(j),
     );
     if (hit < 0) return a;
     claimed.add(hit);
+    if (a.status) return a;
     return { ...a, status: live[hit].status, note: live[hit].note };
   });
 

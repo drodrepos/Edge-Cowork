@@ -362,6 +362,59 @@ async fn multi_tool_turn_executes_reads_automatically() {
     )));
 }
 
+/// The frontend re-attaches a reopened view to a run in flight by the
+/// steps the engine has persisted, so every persisted assistant step must
+/// be announced with its entry id — in log order, and before the step's
+/// calls dispatch — on every path through the persist funnel: a tool
+/// step and a text-only step here.
+#[tokio::test]
+async fn every_persisted_step_is_announced_before_its_calls_dispatch() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "c1",
+                "read_file",
+                &json!({"path": g.join("a.txt").to_string_lossy()}),
+            ),
+            MockTurn::text("Read it."),
+        ]
+    })
+    .await;
+    std::fs::write(h.grant.path().join("a.txt"), "alpha").unwrap();
+    h.rt.send_message("read a.txt").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    let events = h.drain_events();
+    let announced: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::StepPersisted { entry_id } => Some(entry_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let entries = h.entries();
+    let persisted: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::Assistant { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, persisted, "every assistant step, in log order");
+    let first_step = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::StepPersisted { .. }))
+        .unwrap();
+    let first_call = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ToolStarted { .. }))
+        .unwrap();
+    assert!(
+        first_step < first_call,
+        "announced before its calls dispatch"
+    );
+}
+
 /// Settings promises a profile's instructions are "added at the start of
 /// every task run under this profile". They were saved to disk and never
 /// sent — no code path read them. Assert against the actual wire request.

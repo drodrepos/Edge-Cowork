@@ -387,7 +387,9 @@ describe("mergeLiveActions", () => {
     );
 
     expect(items[0].actions?.[0].status).toBe("denied");
-    expect(live.map((a) => a.callId)).toEqual(["c1"]);
+    // The live row for a call the log already settled is claimed, not
+    // drawn again below the transcript (engine-marker round).
+    expect(live).toEqual([]);
   });
 
   it("keeps a reused id as a live row instead of stamping an older turn", () => {
@@ -903,6 +905,7 @@ describe("running a turn", () => {
       summary: "Write report.md",
     });
     emit({ type: "textDelta", delta: "Written. Now the tests." });
+    emit({ type: "stepPersisted", entryId: "a2" });
     emit({
       type: "toolStarted",
       callId: "c2",
@@ -952,6 +955,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "reading" });
+    emit({ type: "stepPersisted", entryId: "a1" });
     emit({
       type: "toolStarted",
       callId: "c1",
@@ -965,6 +969,7 @@ describe("running a turn", () => {
       summary: "Read a.txt",
     });
     emit({ type: "textDelta", delta: " writing" });
+    emit({ type: "stepPersisted", entryId: "a2" });
     // The model reused the id for its next call, which is running.
     emit({
       type: "toolStarted",
@@ -990,9 +995,12 @@ describe("running a turn", () => {
     ]);
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().streaming).toBe(" writing");
-    expect(useTaskStore.getState().liveActions).toEqual([
-      { callId: "c1", summary: "Write b.txt" },
-    ]);
+    {
+      const { items, liveActions } = useTaskStore.getState();
+      expect(mergeLiveActions(items, liveActions).live).toEqual([
+        { callId: "c1", summary: "Write b.txt" },
+      ]);
+    }
     run.resolve("idle");
     await sending;
   });
@@ -1067,6 +1075,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "I'll check the folder." });
+    emit({ type: "stepPersisted", entryId: "a1" });
     // The model named a tool that does not exist: the engine persisted the
     // step, recorded the failure, and emitted nothing at all.
     emit({ type: "textDelta", delta: " Trying again." });
@@ -1153,6 +1162,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "step one" });
+    emit({ type: "stepPersisted", entryId: "a1" });
     emit({
       type: "toolStarted",
       callId: "c1",
@@ -1187,7 +1197,10 @@ describe("running a turn", () => {
     ]);
     await useTaskStore.getState().reloadCard();
     expect(useTaskStore.getState().streaming).toBe(" step two");
-    expect(useTaskStore.getState().liveActions).toEqual([]);
+    {
+      const { items, liveActions } = useTaskStore.getState();
+      expect(mergeLiveActions(items, liveActions).live).toEqual([]);
+    }
     run.resolve("idle");
     await sending;
   });
@@ -1212,6 +1225,7 @@ describe("running a turn", () => {
     const reopening = useTaskStore.getState().open("A");
     // The step ends while the read is in flight: the engine persists it
     // and dispatches its call — but the snapshot below predates that.
+    emit({ type: "stepPersisted", entryId: "a1" });
     emit({
       type: "toolStarted",
       callId: "c1",
@@ -1264,6 +1278,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "part one" });
+    emit({ type: "stepPersisted", entryId: "a1" });
     emit({
       type: "toolStarted",
       callId: "c1",
@@ -1309,6 +1324,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "text" });
+    emit({ type: "stepPersisted", entryId: "a1" });
     emit({
       type: "toolStarted",
       callId: "c1",
@@ -1348,11 +1364,13 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     // Only the call still awaiting its result stays live; the finished
     // one is the log's row now.
-    expect(useTaskStore.getState().liveActions).toEqual([
-      { callId: "c2", summary: "Read b.txt" },
-    ]);
     const { items, liveActions } = useTaskStore.getState();
-    expect(mergeLiveActions(items, liveActions).live).toEqual([]);
+    const merged = mergeLiveActions(items, liveActions);
+    expect(merged.live).toEqual([]);
+    expect(merged.items[1].actions?.map((a) => [a.callId, a.status])).toEqual([
+      ["c1", "ok"],
+      ["c2", undefined],
+    ]);
     run.resolve("idle");
     await sending;
   });
@@ -1370,6 +1388,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "Here's the plan." });
+    emit({ type: "stepPersisted", entryId: "a1" });
     // update_plan never announces a toolStarted; the engine persisted the
     // step before handling it and reports progress instead.
     emit({ type: "progress", steps: [] });
@@ -1495,6 +1514,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "Let me check that file." });
+    emit({ type: "stepPersisted", entryId: "a1" });
     // The engine persisted that step before dispatching its call.
     emit({
       type: "toolStarted",
@@ -1632,6 +1652,7 @@ describe("running a turn", () => {
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "textDelta", delta: "part one" });
+    emit({ type: "stepPersisted", entryId: "a1" });
     emit({
       type: "toolStarted",
       callId: "c1",
@@ -1675,8 +1696,11 @@ describe("running a turn", () => {
       "part one",
     ]);
     expect(useTaskStore.getState().streaming).toBe(", part two");
-    // The finished read is the log's row now, not a live one.
-    expect(useTaskStore.getState().liveActions).toEqual([]);
+    // The finished read is the log's row now; the view draws it once.
+    {
+      const { items, liveActions } = useTaskStore.getState();
+      expect(mergeLiveActions(items, liveActions).live).toEqual([]);
+    }
 
     // From here events land live, and the run's end settles THIS view —
     // not the one the run began under.

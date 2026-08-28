@@ -27,6 +27,14 @@ pub enum AgentEvent {
     TextDelta {
         delta: String,
     },
+    /// An assistant step is in the log, under this entry id — emitted from
+    /// the one persist funnel, so no path can skip it, and on the same
+    /// channel as the deltas, so it is ordered with them. The frontend
+    /// re-attaches a reopened view to a run by these: what the log already
+    /// shows of a run in flight is a lookup, never a guess.
+    StepPersisted {
+        entry_id: String,
+    },
     ToolStarted {
         call_id: String,
         tool: String,
