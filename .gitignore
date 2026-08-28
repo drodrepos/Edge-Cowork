@@ -41,6 +41,7 @@ xcuserdata/
 # Dev/test runs point EDGE_DATA_DIR here so sessions and settings from
 # manual testing survive reboots without ever reaching the repo.
 /.devdata/
+/.devfiles/
 # Working notes on defects we are about to fix — transient state, not
 # product documentation. Narrow on purpose: /docs/ stays free to hold real
 # docs that should ship.

@@ -782,16 +782,16 @@ impl SessionStore {
             .all(|e| matches!(e, SessionEntry::Event { .. })))
     }
 
-    /// One profile's blank tasks, newest first. A task whose log cannot be
-    /// read is NOT blank: skipped with a warning, never an error — this
-    /// feeds New task, the only way to start any task, and one torn log
-    /// must not brick it for the whole profile (fix-round review).
-    pub fn blank_sessions(&self, profile_id: &str) -> Result<Vec<SessionMeta>, StorageError> {
+    /// Every blank task, newest first — in ANY profile: scoped to one, a
+    /// blank left under another profile stayed in the All-profiles view
+    /// as exactly the orphan New task exists to remove (live run,
+    /// 2026-08-28). A task whose log cannot be read is NOT blank: skipped
+    /// with a warning, never an error — this feeds New task, the only way
+    /// to start any task, and one torn log must not brick it (fix-round
+    /// review).
+    pub fn blank_sessions(&self) -> Result<Vec<SessionMeta>, StorageError> {
         let mut out = Vec::new();
         for meta in self.list()? {
-            if meta.profile_id != profile_id {
-                continue;
-            }
             match self.is_blank(&meta) {
                 Ok(true) => out.push(meta),
                 Ok(false) => {}
@@ -823,9 +823,10 @@ impl SessionStore {
         Ok(true)
     }
 
-    /// New task. The profile's newest blank is made fresh again under its
-    /// own id, else a new session is created — and only THEN are the
-    /// profile's other blanks swept, each re-judged under the lock and
+    /// New task. The newest blank — in any profile; it holds nothing, so
+    /// nothing crosses over — is made fresh again under its own id in the
+    /// active profile, else a new session is created — and only THEN are
+    /// the other blanks swept, each re-judged under the lock and
     /// each failure logged and skipped: nothing is removed unless the
     /// fresh task exists, and New task never fails over a task it was
     /// merely tidying (fix-round review: the sweep ran first, so a
@@ -842,7 +843,7 @@ impl SessionStore {
         project_id: Option<String>,
         session_grants: Vec<String>,
     ) -> Result<(SessionMeta, Vec<String>), StorageError> {
-        let mut blanks = self.blank_sessions(profile_id)?.into_iter();
+        let mut blanks = self.blank_sessions()?.into_iter();
         let session = match blanks.next() {
             Some(blank) => match self.recycle(
                 &blank.id,
@@ -2145,23 +2146,54 @@ mod tests {
         assert_eq!(s.entries(&m.id).unwrap().len(), 1);
     }
 
-    /// The sweep sees one profile's blanks only, newest first.
+    /// The sweep sees every blank, in any profile, newest first — a
+    /// lived-in task never.
     #[test]
-    fn blank_sessions_are_the_profiles_own_newest_first() {
+    fn blank_sessions_span_profiles_newest_first() {
         let (_g, s) = store();
         let older = blank_in(&s, "p");
         std::thread::sleep(std::time::Duration::from_millis(2));
+        let elsewhere = blank_in(&s, "q");
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let newer = blank_in(&s, "p");
-        let _elsewhere = blank_in(&s, "q");
         let lived = blank_in(&s, "p");
         s.append(&lived.id, &user_entry("hi")).unwrap();
         let ids: Vec<String> = s
-            .blank_sessions("p")
+            .blank_sessions()
             .unwrap()
             .into_iter()
             .map(|m| m.id)
             .collect();
-        assert_eq!(ids, [newer.id, older.id]);
+        assert_eq!(ids, [newer.id, elsewhere.id, older.id]);
+    }
+
+    /// Live run, 2026-08-28: a blank left under another profile showed in
+    /// the All-profiles view beside the fresh one. New task recycles the
+    /// newest blank wherever it is, into the active profile, and sweeps
+    /// the rest.
+    #[test]
+    fn fresh_task_recycles_a_blank_from_another_profile() {
+        let (_g, s) = store();
+        let theirs = blank_in(&s, "q");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mine = blank_in(&s, "p");
+        let (fresh, swept) = s
+            .fresh_task(
+                "q",
+                DEFAULT_TITLE,
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(
+            fresh.id, mine.id,
+            "the newest blank, whichever profile it sat in"
+        );
+        assert_eq!(fresh.profile_id, "q", "now the active profile's");
+        assert_eq!(swept, std::slice::from_ref(&theirs.id));
+        assert_eq!(s.blank_sessions().unwrap().len(), 1);
     }
 
     /// Reviewer reproduction (fix-round, 2026-08-27): a blank whose log
@@ -2176,7 +2208,7 @@ mod tests {
         let fine = blank_in(&s, "p");
         std::fs::remove_file(s.log_path(&torn.id)).unwrap();
         let ids: Vec<String> = s
-            .blank_sessions("p")
+            .blank_sessions()
             .unwrap()
             .into_iter()
             .map(|m| m.id)
@@ -2334,7 +2366,7 @@ mod tests {
     fn a_blank_that_just_received_a_message_is_not_swept() {
         let (_g, s) = store();
         let a = blank_in(&s, "p");
-        let decided = s.blank_sessions("p").unwrap();
+        let decided = s.blank_sessions().unwrap();
         assert_eq!(decided.len(), 1);
         s.append(&a.id, &user_entry("sent just now")).unwrap();
         assert!(!s.delete_if_blank(&decided[0].id).unwrap());

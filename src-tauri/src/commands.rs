@@ -177,8 +177,8 @@ pub fn create_session(
     let profile_id = state.active_profile_id()?;
     let title = title.as_deref().unwrap_or(sessions::DEFAULT_TITLE);
     // New task never leaves a blank task behind (user ruling, 2026-08-27):
-    // the store recycles the profile's newest blank under its own id —
-    // nothing set on it carries over, folders included — and sweeps the
+    // the store recycles the newest blank in ANY profile under its own id
+    // — nothing set on it carries over, folders included — and sweeps the
     // rest only once the fresh task exists, each re-judged under the
     // lock. A blank has never run, so there is nothing to cancel.
     let (session, replaced) = state.sessions.fresh_task(
