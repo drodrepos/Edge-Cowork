@@ -841,6 +841,204 @@ describe("open", () => {
 describe("running a turn", () => {
   // Fix-round reproductions (review of 773812f, 2026-08-27).
 
+  // Third round (review of 746c568): the log, not event boundaries, says
+  // what a reopened view already shows.
+
+  it("a step ended by a rejected call is not painted twice on reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "I'll check the folder." });
+    // The model named a tool that does not exist: the engine persisted the
+    // step, recorded the failure, and emitted nothing at all.
+    emit({ type: "textDelta", delta: " Trying again." });
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "I'll check the folder.",
+        tool_calls: [{ id: "x1", name: "nope", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("x1", "nope", "error"),
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().streaming).toBe(" Trying again.");
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a rejected command's ending shows once, not on every reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockRejectedValue(new Error("channel closed"));
+    const sending = useTaskStore.getState().send("hello");
+    useTaskStore.getState().clear();
+    await sending;
+    // The turn did land; the IPC promise is what failed.
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "done",
+        tool_calls: [],
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toContain("channel closed");
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBeNull();
+  });
+
+  it("a fresher read failure is not masked by an old ending", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "error", message: "stream died", recoverable: false });
+    run.resolve("idle");
+    await sending;
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockRejectedValueOnce(new Error("locked"));
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toContain("locked");
+  });
+
+  it("reloading after a failed read reconciles the run instead of painting it twice", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "step one" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "ok",
+      summary: "Read a.txt",
+    });
+    emit({ type: "textDelta", delta: " step two" });
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockRejectedValueOnce(new Error("locked"));
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().streaming).toBe("step one step two");
+
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "step one",
+        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "read_file"),
+    ]);
+    await useTaskStore.getState().reloadCard();
+    expect(useTaskStore.getState().streaming).toBe(" step two");
+    expect(useTaskStore.getState().liveActions).toEqual([]);
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a step persisted during the transcript read stays on screen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "step one" });
+    useTaskStore.getState().clear();
+
+    const slow = deferred<SessionEntry[]>();
+    (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
+    const reopening = useTaskStore.getState().open("A");
+    // The step ends while the read is in flight: the engine persists it
+    // and dispatches its call — but the snapshot below predates that.
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "read_file",
+      summary: "Read a.txt",
+    });
+    emit({ type: "textDelta", delta: " step two" });
+    slow.resolve([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+    ]);
+    await reopening;
+    expect(useTaskStore.getState().streaming).toBe("step one step two");
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("forget() drops a task's ending", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "error", message: "stream died", recoverable: false });
+    run.resolve("idle");
+    await sending;
+    useTaskStore.getState().clear();
+    useTaskStore.getState().forget("A");
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().error).toBeNull();
+  });
+
   // Second fix round (review of d6df7bb).
 
   it("keeps the whole run text when the transcript read fails on reopen", async () => {
@@ -1200,16 +1398,10 @@ describe("running a turn", () => {
       durationMs: 1200,
       actionCount: 0,
     });
-    // Kept until the task's next run: shown again on reopen, gone once a
-    // new run starts (second fix round).
+    // Shown once: kept longer, a stale ending was sticky and undismissable
+    // (third round).
     await useTaskStore.getState().open("A");
-    expect(useTaskStore.getState().error).toBe(
-      "the model dropped the connection",
-    );
-    (api.runTurn as Mock).mockResolvedValue("idle");
-    await useTaskStore.getState().send("next");
     expect(useTaskStore.getState().error).toBeNull();
-    expect(useTaskStore.getState().lastRun).toBeNull();
   });
 
   it("re-attaches to a run still in flight when its task is reopened", async () => {

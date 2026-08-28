@@ -197,6 +197,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (useTaskStore.getState().sessionId === id) {
       useTaskStore.getState().clear();
     }
+    useTaskStore.getState().forget(id);
   },
 
   setProfileFilter: (profileId) => set({ profileFilter: profileId }),

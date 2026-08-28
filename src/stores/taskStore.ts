@@ -143,6 +143,8 @@ interface TaskStore {
   open: (sessionId: string) => Promise<void>;
   /** Clear the view — used when the open session is deleted. */
   clear: () => void;
+  /** Drop what a deleted task's run left behind (its ending). */
+  forget: (sessionId: string) => void;
   send: (content: string) => Promise<void>;
   /** `requestId` is the card the user saw — bound at render time, so a
       click racing a card swap is rejected instead of answering the new
@@ -196,12 +198,11 @@ export const ALREADY_WORKING =
  * review). Removed by the drive that made it when its command returns.
  */
 interface LiveRun {
-  /** Every delta since the run began — or since a reopen rebased it. */
+  /** Every delta since the run began. Never cut: what the log already
+      shows is an offset, judged afresh on every read (`reconcile`). */
   text: string;
-  /** Where the text of the step not yet in the log starts: the engine
-      persists a step's text before dispatching its tool calls, so a
-      `toolStarted` moves this to the end of what came before. */
-  stepStart: number;
+  /** How much of `text` the last log read already showed. */
+  persisted: number;
   actions: TaskStore["liveActions"];
   /** Running, or the parked status the engine last announced. */
   status: SessionStatus;
@@ -211,17 +212,23 @@ interface LiveRun {
 const liveRuns = new Map<string, LiveRun>();
 
 /**
- * How a task's last run ended: the error that stopped it (an error event
- * or a rejected command) and its effort receipt. The record above dies
- * with the run; this stays with the task — shown on every open — until
- * its next run begins (fix-round reviews: a model failure while the user
- * was on Home came back as a truncated bubble with no explanation, and so
- * did one they had seen and navigated away from).
+ * How a task's last run ended — the error that stopped it (an error event
+ * or a rejected command) and its effort receipt — kept for the view that
+ * was elsewhere and shown ONCE, on that task's next open: kept longer, a
+ * stale ending was sticky and undismissable over a transcript that had
+ * plainly completed (third round). Dropped with the task (`forget`).
  */
-const afterglow = new Map<
-  string,
-  { error?: string; lastRun?: TaskStore["lastRun"] }
->();
+interface Ending {
+  error?: string;
+  lastRun?: TaskStore["lastRun"];
+}
+const afterglow = new Map<string, Ending>();
+
+/** One definition of the read-merge-write: an ending is a pair, and a
+    hand copy that forgot the spread discarded the other half. */
+function noteEnding(sessionId: string, patch: Ending): void {
+  afterglow.set(sessionId, { ...afterglow.get(sessionId), ...patch });
+}
 
 /** Test hook: runs and their leftovers outlive the view on purpose, so
     tests that never resolve their runs would otherwise bleed into the
@@ -251,6 +258,43 @@ function stampFinished(
   return actions;
 }
 
+/**
+ * What of a run in flight the log already shows, judged against the very
+ * snapshot that produced the view's items. The engine persists a step's
+ * text as exactly the deltas it streamed (runtime.rs), so the record's
+ * text begins with the persisted text of every step the log holds: only
+ * what follows it streams. Actions whose result the log holds are the
+ * log's rows; the rest stay live (a call the log names but has no result
+ * for is claimed by mergeLiveActions). Judged from the log, never from
+ * event boundaries: the engine persists steps on paths that emit nothing,
+ * and events race the read (third round). A record that does not begin
+ * with what the log holds shows all of itself rather than lose any.
+ */
+function reconcile(
+  run: LiveRun,
+  entries: SessionEntry[],
+): { persisted: number; live: TaskStore["liveActions"] } {
+  // This turn: everything after the user message that started it.
+  let start = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const e = entries[i];
+    if (e.t === "user" && !e.queued) {
+      start = i + 1;
+      break;
+    }
+  }
+  let text = "";
+  const done = new Set<string>();
+  for (const e of entries.slice(start)) {
+    if (e.t === "assistant") text += e.content ?? "";
+    else if (e.t === "tool") done.add(e.call_id);
+  }
+  return {
+    persisted: run.text.startsWith(text) ? text.length : 0,
+    live: run.actions.filter((a) => !done.has(a.callId)),
+  };
+}
+
 export const useTaskStore = create<TaskStore>((set, get) => {
   /** True when `sessionId` is still the session on screen. */
   const isCurrent = (sessionId: string) => get().sessionId === sessionId;
@@ -264,7 +308,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       flushScheduled = false;
       const id = get().sessionId;
       const run = id ? liveRuns.get(id) : undefined;
-      if (run) set({ streaming: run.text });
+      if (run) set({ streaming: run.text.slice(run.persisted) });
     });
   };
 
@@ -285,21 +329,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             ...run.actions,
             { callId: event.callId, summary: event.summary },
           ];
-          run.stepStart = run.text.length;
           break;
         case "toolFinished":
           run.actions = stampFinished(run.actions, event.callId, event.status);
-          run.stepStart = run.text.length;
-          break;
-        // Every event that can only follow a persisted step moves the
-        // boundary: the engine writes a step's text before acting on its
-        // calls, and a plan update, a question card, an approval park, or
-        // an unknown tool's failure all arrive without a toolStarted
-        // (second fix round).
-        case "progress":
-        case "askUser":
-        case "permissionRequest":
-          run.stepStart = run.text.length;
           break;
         case "taskState":
           run.status = isParkedStatus(event.state) ? event.state : "running";
@@ -308,17 +340,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           break;
       }
     }
-    // How the run ended stays with the task — watched or not — until its
-    // next run begins: shown on every open, so an error seen live and
-    // then navigated away from is not lost (second fix round).
+    // How the run ended is kept for a view that is elsewhere — and for
+    // one that leaves and comes back — shown once on the task's next open.
     if (event.type === "error") {
-      afterglow.set(sessionId, {
-        ...afterglow.get(sessionId),
-        error: event.message,
-      });
+      noteEnding(sessionId, { error: event.message });
     } else if (event.type === "turnFinished") {
-      afterglow.set(sessionId, {
-        ...afterglow.get(sessionId),
+      noteEnding(sessionId, {
         lastRun: {
           durationMs: event.durationMs,
           actionCount: event.actionCount,
@@ -490,7 +517,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     if (!liveRuns.has(sessionId)) {
       liveRuns.set(sessionId, {
         text: "",
-        stepStart: 0,
+        persisted: 0,
         actions: [],
         status: "running",
         owner,
@@ -506,10 +533,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       ok = false;
       // The run's other ending — a rejected command, not an error event —
       // stays with the task the same way (second fix round).
-      afterglow.set(sessionId, {
-        ...afterglow.get(sessionId),
-        error: String(e),
-      });
+      noteEnding(sessionId, { error: String(e) });
       if (isCurrent(sessionId)) set({ error: String(e) });
     } finally {
       if (liveRuns.get(sessionId)?.owner === owner) liveRuns.delete(sessionId);
@@ -539,7 +563,28 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       return false;
     }
     if (token !== openToken || !isCurrent(sessionId)) return false;
-    set({ items: toItems(entries), ...pendingFromLog(entries), error: null });
+    const pending = pendingFromLog(entries);
+    // A run in flight is reconciled against this very snapshot — on
+    // every read, so the card-reload path gets it too, and never by
+    // cutting the record (third round). A parked card and status come
+    // from the log; the record only fills in "running".
+    const run = liveRuns.get(sessionId);
+    const live = run ? reconcile(run, entries) : null;
+    if (run && live) run.persisted = live.persisted;
+    set({
+      items: toItems(entries),
+      ...pending,
+      error: null,
+      ...(run && live
+        ? {
+            streaming: run.text.slice(run.persisted),
+            liveActions: live.live,
+            status: isParkedStatus(pending.status)
+              ? pending.status
+              : run.status,
+          }
+        : {}),
+    });
     return true;
   };
 
@@ -605,34 +650,25 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       const read = await refreshFromLog(sessionId, token);
       if (token !== openToken || !isCurrent(sessionId)) return;
 
-      // Reopening mid-run: the log read above shows every step the engine
-      // has persisted, so the record is rebased to what is still in
-      // flight — the text since the last persisted step, and only the
-      // actions still awaiting a result (a finished action is the log's
-      // row now; kept live, it painted twice). Only when the log was
-      // actually read: without it, the record is the only copy of the
-      // run's output on screen (both fix rounds). A parked card and
-      // status came back with the log; the record only fills in
-      // "running".
+      // No log to judge against: show the record as it stands. A prior
+      // read's offset still holds — the log only grows — and with no
+      // items on screen nothing can paint twice.
       const live = liveRuns.get(sessionId);
-      if (live) {
-        if (read) {
-          live.text = live.text.slice(live.stepStart);
-          live.stepStart = 0;
-          live.actions = live.actions.filter((a) => a.status === undefined);
-        }
+      if (live && !read) {
         set((s) => ({
-          streaming: live.text,
+          streaming: live.text.slice(live.persisted),
           liveActions: live.actions,
           status: isParkedStatus(s.status) ? s.status : live.status,
         }));
       }
-      // How this task's last run ended, until its next run begins.
+      // How this task's last run ended, shown once. A fresher error — the
+      // read above failing — wins over it (third round).
       const ended = afterglow.get(sessionId);
       if (ended) {
+        afterglow.delete(sessionId);
         set((s) => ({
-          error: ended.error ?? s.error,
-          lastRun: ended.lastRun ?? s.lastRun,
+          error: s.error ?? ended.error ?? null,
+          lastRun: s.lastRun ?? ended.lastRun ?? null,
         }));
       }
     },
@@ -650,6 +686,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         error: null,
         status: "idle",
       });
+    },
+
+    forget: (sessionId) => {
+      afterglow.delete(sessionId);
     },
 
     send: async (content) => {

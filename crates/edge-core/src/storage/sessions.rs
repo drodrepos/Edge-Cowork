@@ -930,6 +930,12 @@ impl SessionStore {
         if !self.is_blank(&current)? {
             return Err(StorageError::NotBlank(id.to_string()));
         }
+        // The log first: empty of conversation by the check above, it
+        // loses only bookkeeping events, so a failure here leaves the
+        // blank exactly as it was. The meta only after — written first,
+        // a failed log write left a blank wearing another project's
+        // folders (third round).
+        fs::write(self.log_path(id), b"")?;
         let meta = self.update_meta(id, |m| {
             m.title = title.to_string();
             m.profile_id = profile_id.to_string();
@@ -944,9 +950,6 @@ impl SessionStore {
             m.created_at = now_ms();
             true
         })?;
-        // Empty of conversation by the check above; any bookkeeping
-        // events go too — a fresh task starts with a fresh log.
-        fs::write(self.log_path(id), b"")?;
         Ok(meta)
     }
 
@@ -2202,6 +2205,51 @@ mod tests {
     fn restore_writable(dir: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Reviewer reproduction (third round): recycle wrote the new meta
+    /// before emptying the log, so a failure at the log write left a
+    /// blank wearing another project's folders — and the fallback create
+    /// then hid it. A failed recycle must leave the blank exactly as it
+    /// was: the log goes first (it holds no conversation by the check
+    /// that admitted it), the meta only after.
+    #[test]
+    fn a_failed_recycle_leaves_the_blank_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_g, s) = store();
+        let m = s
+            .create(
+                DEFAULT_TITLE,
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                Some("client-a".into()),
+                vec!["/g/client-a".into()],
+            )
+            .unwrap();
+        let log = s.log_path(&m.id);
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+        if std::fs::OpenOptions::new().write(true).open(&log).is_ok() {
+            std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return; // mode bits do not bind here; inconclusive
+        }
+        let result = s.recycle(
+            &m.id,
+            DEFAULT_TITLE,
+            "p",
+            PermissionMode::AskEveryTime,
+            "m",
+            Some("client-b".into()),
+            vec!["/g/client-b".into()],
+        );
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            result.is_err(),
+            "the log write must fail for this test to mean anything"
+        );
+        let kept = s.load_meta(&m.id).unwrap();
+        assert_eq!(kept.project_id.as_deref(), Some("client-a"));
+        assert_eq!(kept.session_grants, ["/g/client-a"]);
     }
 
     /// Reviewer reproduction (second fix round): a recycle that fails for
