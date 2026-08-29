@@ -230,22 +230,32 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   deleteProfile: async (profileId, moveTasksTo) =>
-    applyProfileChange(await api.deleteProfile(profileId, moveTasksTo)),
+    applyProfileChange(() => api.deleteProfile(profileId, moveTasksTo)),
 
   adoptOrphanedTasks: async (profileId) =>
-    applyProfileChange(await api.adoptOrphanedTasks(profileId)),
+    applyProfileChange(() => api.adoptOrphanedTasks(profileId)),
 
-  followTaskProfile: async (sessionId) => {
-    const { sessions, profiles, activeProfileId } = get();
-    const task = sessions.find((s) => s.id === sessionId);
-    if (!task || task.profile_id === activeProfileId) return;
-    // A task whose profile no longer exists has nothing to switch to:
-    // its row says "Unknown profile", and the Profiles pane offers the
-    // move.
-    const profile = profiles.find((p) => p.id === task.profile_id);
-    if (!profile) return;
-    await get().setActiveProfile(profile.id);
-    get().setNotice(`Switched to the ${profile.name} profile`);
+  // Follows run one after another (fix-round review): two opens within
+  // one IPC round trip raced — the second read a pre-await snapshot and
+  // skipped its switch, then the first landed on a task no longer open.
+  // In order, each reads the state the previous one left, and the task
+  // opened last decides.
+  followTaskProfile: (sessionId) => {
+    const link = followChain.then(async () => {
+      const { sessions, profiles, activeProfileId } = get();
+      const task = sessions.find((s) => s.id === sessionId);
+      if (!task || task.profile_id === activeProfileId) return;
+      // A task whose profile no longer exists has nothing to switch to:
+      // its row says "Unknown profile", and the Profiles pane offers
+      // the move.
+      const profile = profiles.find((p) => p.id === task.profile_id);
+      if (!profile) return;
+      await get().setActiveProfile(profile.id);
+      get().setNotice(`Switched to the ${profile.name} profile`);
+    });
+    // A failed follow must not stall every later one.
+    followChain = link.catch(() => {});
+    return link;
   },
 
   attachFolder: async (sessionId, path, persist) => {
@@ -305,19 +315,39 @@ export const useAppStore = create<AppStore>((set, get) => ({
 }));
 
 let noticeSeq = 0;
+let followChain: Promise<void> = Promise.resolve();
 
 /**
- * A profile move's reply replaces both lists and the active profile in
- * one step: the moved tasks changed owner in place (order kept), and
- * removing the active profile re-aims it at the one that took its tasks.
+ * Run a profile move and apply its reply: both lists and the active
+ * profile in one step — the moved tasks changed owner in place (order
+ * kept), and removing the active profile re-aims it at the one that took
+ * its tasks. A filter naming a profile that is gone falls back to All
+ * (fix-round review: it stayed, and Recents read "No tasks match."
+ * behind a blank control). A move that could not finish still changed
+ * what it could, so the list is re-read from disk before the error goes
+ * up — or moved tasks would keep wearing the old profile's pill.
  */
-function applyProfileChange(change: ProfileChange) {
+async function applyProfileChange(move: () => Promise<ProfileChange>) {
+  let change: ProfileChange;
+  try {
+    change = await move();
+  } catch (e) {
+    await useAppStore
+      .getState()
+      .refreshSessions()
+      .catch(() => {});
+    throw e;
+  }
   listEpoch += 1;
-  const settings = useAppStore.getState().settings;
+  const { settings, profileFilter } = useAppStore.getState();
   useAppStore.setState({
     profiles: change.profiles,
     sessions: change.sessions,
     activeProfileId: change.activeProfileId,
+    profileFilter:
+      profileFilter && !change.profiles.some((p) => p.id === profileFilter)
+        ? null
+        : profileFilter,
     settings: settings
       ? { ...settings, active_profile_id: change.activeProfileId }
       : settings,

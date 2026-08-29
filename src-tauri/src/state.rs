@@ -201,6 +201,20 @@ impl AppState {
         )
     }
 
+    /// Drop a profile from the list and, if it was the active one — by
+    /// choice OR by default (fix-round review: settings may never have
+    /// recorded a choice, in which case the first profile stands in) —
+    /// make `move_to`, the profile that took its tasks, the active one.
+    /// The tasks themselves are moved by the caller beforehand.
+    pub fn remove_profile_record(&self, profile_id: &str, move_to: &str) -> AppResult<()> {
+        let was_active = self.active_profile_id()? == profile_id;
+        self.update_profiles(|profiles| profiles.retain(|p| p.id != profile_id))?;
+        if was_active {
+            self.update_settings(|s| s.active_profile_id = Some(move_to.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// The profile new sessions belong to: the active one, else the first.
     pub fn active_profile_id(&self) -> AppResult<String> {
         let settings = self.settings()?;
@@ -270,6 +284,39 @@ mod tests {
             next_run_id: AtomicU64::new(1),
             root,
         }
+    }
+
+    /// Fix-round review (profiles unit): removing the profile that was
+    /// active only by DEFAULT — settings never recorded one, so the first
+    /// profile stood in — left the setting untouched, and the footer
+    /// fell to whichever profile was first afterwards rather than the one
+    /// that took the tasks. The effective active profile is what counts.
+    #[test]
+    fn removing_the_profile_active_by_default_re_aims_at_the_taker() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let (a, b, c) = (
+            Profile::new("Personal"),
+            Profile::new("Work"),
+            Profile::new("Archive"),
+        );
+        state
+            .update_profiles(|p| p.extend([a.clone(), b.clone(), c.clone()]))
+            .unwrap();
+        assert_eq!(state.settings().unwrap().active_profile_id, None);
+        assert_eq!(state.active_profile_id().unwrap(), a.id);
+
+        state.remove_profile_record(&a.id, &c.id).unwrap();
+
+        assert_eq!(state.active_profile_id().unwrap(), c.id);
+        assert!(state.profiles().unwrap().iter().all(|p| p.id != a.id));
+
+        // Removing a profile that is NOT active leaves the choice alone.
+        state
+            .update_settings(|s| s.active_profile_id = Some(c.id.clone()))
+            .unwrap();
+        state.remove_profile_record(&b.id, &c.id).unwrap();
+        assert_eq!(state.active_profile_id().unwrap(), c.id);
     }
 
     /// Reviewer reproduction (2026-08-09): every session-only attach ran

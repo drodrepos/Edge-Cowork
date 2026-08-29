@@ -620,41 +620,57 @@ pub struct ProfileChange {
     pub active_profile_id: String,
 }
 
-fn profile_change(state: &State<'_, AppState>) -> AppResult<ProfileChange> {
+/// The reply after a move. The session list is a full read of every
+/// meta.json, so it happens on a blocking thread like `list_sessions`.
+async fn profile_change(state: &State<'_, AppState>) -> AppResult<ProfileChange> {
+    let sessions = state.sessions.clone();
+    let listed = tokio::task::spawn_blocking(move || sessions.list())
+        .await
+        .map_err(join_err)??;
     Ok(ProfileChange {
         profiles: state.profiles()?,
-        sessions: state.sessions.list()?,
+        sessions: listed,
         active_profile_id: state.active_profile_id()?,
     })
 }
 
-/// A move that stopped part-way, in the user's terms: how far it got,
-/// which task refused, what was kept, and that trying again finishes it.
+/// A move that could not finish, in the user's terms: what moved, what
+/// could not, what was kept, and what to do. Every arm says whether the
+/// profile survived (fix-round review: the fallback said neither).
 fn explain_move(e: sessions::StorageError, target: &str, kept: Option<&str>) -> AppError {
+    let kept_line = kept
+        .map(|name| format!(" The “{name}” profile was kept."))
+        .unwrap_or_default();
     match e {
-        sessions::StorageError::MoveStopped {
+        sessions::StorageError::MoveIncomplete {
             moved,
-            remaining,
+            total,
+            failed,
             title,
             source,
-        } => AppError::Message(format!(
-            "Moved {moved} of {} tasks to “{target}”, then couldn't update “{title}”: {source}.{} \
-             Try again to move the rest.",
-            moved + remaining,
-            kept.map(|name| format!(" The “{name}” profile was kept."))
-                .unwrap_or_default(),
-        )),
-        other => AppError::Message(other.to_string()),
+        } => {
+            let others = match failed {
+                1 => String::new(),
+                2 => " and 1 other".to_string(),
+                n => format!(" and {} others", n - 1),
+            };
+            AppError::Message(format!(
+                "Moved {moved} of {total} tasks to “{target}”; couldn't update “{title}”{others}: {source}.\
+                 {kept_line} Try again once that task can be written."
+            ))
+        }
+        other => AppError::Message(format!("Nothing was moved: {other}.{kept_line} Try again.")),
     }
 }
 
 /// Remove a profile, moving its tasks to another one first (user ruling,
 /// 2026-08-23: the dialog names the count and offers a destination —
 /// never silent orphaning). The tasks move BEFORE the profile goes, so a
-/// move that stops part-way keeps the profile and the error says how far
-/// it got; the moved tasks stay moved and a retry finishes the job.
+/// move that cannot finish keeps the profile and the error says what
+/// moved and what did not. The move itself runs on a blocking thread: it
+/// reads and rewrites every one of the profile's meta.json files.
 #[tauri::command]
-pub fn delete_profile(
+pub async fn delete_profile(
     state: State<'_, AppState>,
     profile_id: String,
     move_tasks_to: String,
@@ -677,17 +693,24 @@ pub fn delete_profile(
             "Choose a different profile to move its tasks to.".into(),
         ));
     };
-    state
-        .sessions
-        .move_tasks(|m| m.profile_id == profile_id, &target.id)
+    let sessions = state.sessions.clone();
+    let (from, to) = (profile_id.clone(), target.id.clone());
+    tokio::task::spawn_blocking(move || sessions.move_tasks(|m| m.profile_id == from, &to))
+        .await
+        .map_err(join_err)?
         .map_err(|e| explain_move(e, &target.name, Some(&removed.name)))?;
-    state.update_profiles(|profiles| profiles.retain(|p| p.id != profile_id))?;
-    state.update_settings(|s| {
-        if s.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-            s.active_profile_id = Some(move_tasks_to.clone());
-        }
-    })?;
-    profile_change(&state)
+    // The tasks are already the target's; a failure HERE must say so, or
+    // the user reads "nothing happened" over a profile that now owns
+    // nothing (fix-round review).
+    state
+        .remove_profile_record(&profile_id, &move_tasks_to)
+        .map_err(|e| {
+            AppError::Message(format!(
+                "Its tasks were moved to “{}”, but the “{}” profile could not be removed: {e}. Try again.",
+                target.name, removed.name
+            ))
+        })?;
+    profile_change(&state).await
 }
 
 /// Adopt every task whose profile no longer exists into `profile_id`. A
@@ -697,7 +720,7 @@ pub fn delete_profile(
 /// user says where they belong. User-driven from the Profiles pane,
 /// never automatic: which profile inherits them is their call.
 #[tauri::command]
-pub fn adopt_orphaned_tasks(
+pub async fn adopt_orphaned_tasks(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> AppResult<ProfileChange> {
@@ -705,12 +728,16 @@ pub fn adopt_orphaned_tasks(
     let Some(target) = profiles.iter().find(|p| p.id == profile_id) else {
         return Err(AppError::Message("That profile no longer exists.".into()));
     };
-    let known: std::collections::HashSet<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
-    state
-        .sessions
-        .move_tasks(|m| !known.contains(m.profile_id.as_str()), &target.id)
-        .map_err(|e| explain_move(e, &target.name, None))?;
-    profile_change(&state)
+    let known: std::collections::HashSet<String> = profiles.iter().map(|p| p.id.clone()).collect();
+    let sessions = state.sessions.clone();
+    let to = target.id.clone();
+    tokio::task::spawn_blocking(move || {
+        sessions.move_tasks(|m| !known.contains(&m.profile_id), &to)
+    })
+    .await
+    .map_err(join_err)?
+    .map_err(|e| explain_move(e, &target.name, None))?;
+    profile_change(&state).await
 }
 
 #[tauri::command]

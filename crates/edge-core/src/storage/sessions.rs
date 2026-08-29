@@ -97,12 +97,14 @@ pub enum StorageError {
     InvalidId(String),
     #[error("task {0} is not blank")]
     NotBlank(String),
-    /// A bulk profile move that could not finish: how far it got, and
-    /// which task refused. The tasks already moved stay moved.
-    #[error("moved {moved} of {} tasks, then could not update “{title}”: {source}", .moved + .remaining)]
-    MoveStopped {
+    /// A bulk profile move that could not finish: how much moved, how
+    /// many tasks refused, the first of them by title, and its error.
+    /// Everything that could move did.
+    #[error("moved {moved} of {total} tasks; {failed} could not be updated ({title}): {source}")]
+    MoveIncomplete {
         moved: usize,
-        remaining: usize,
+        total: usize,
+        failed: usize,
         title: String,
         source: Box<StorageError>,
     },
@@ -776,10 +778,12 @@ impl SessionStore {
     /// profile vanished) is bookkeeping, not activity, so `updated_at`
     /// is deliberately left alone — re-stamping thirty tasks at once
     /// would scramble the sidebar's order. The meta lock is held for the
-    /// whole pass, so the set moved is the set that was counted. Stops
-    /// at the first task that cannot be written and says how far it got;
-    /// what moved stays moved (a retry picks up the rest), and the
-    /// caller keeps whatever it was about to remove.
+    /// whole pass, so the set moved is the set that was counted. A task
+    /// that cannot be written is skipped, not a stop (fix-round review:
+    /// stopping at the first one put a permanently bad task first on
+    /// every retry, so the rest could never move); everything else
+    /// moves, and the error names what did not so the caller can keep
+    /// whatever it was about to remove.
     pub fn move_tasks(
         &self,
         select: impl Fn(&SessionMeta) -> bool,
@@ -789,6 +793,8 @@ impl SessionStore {
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
         let chosen: Vec<SessionMeta> = self.list()?.into_iter().filter(|m| select(m)).collect();
         let mut moved = 0;
+        let mut first_failure: Option<(String, StorageError)> = None;
+        let mut failed = 0;
         for meta in &chosen {
             // Raw load, raw save: neither the format stamp nor updated_at
             // is this path's to change.
@@ -796,17 +802,26 @@ impl SessionStore {
                 raw.profile_id = to.to_string();
                 crate::storage::write_json_atomic(&self.meta_path(&raw.id), &raw)
             });
-            if let Err(source) = written {
-                return Err(StorageError::MoveStopped {
-                    moved,
-                    remaining: chosen.len() - moved,
-                    title: meta.title.clone(),
-                    source: Box::new(source),
-                });
+            match written {
+                Ok(()) => moved += 1,
+                Err(e) => {
+                    failed += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some((meta.title.clone(), e));
+                    }
+                }
             }
-            moved += 1;
         }
-        Ok(moved)
+        match first_failure {
+            None => Ok(moved),
+            Some((title, source)) => Err(StorageError::MoveIncomplete {
+                moved,
+                total: chosen.len(),
+                failed,
+                title,
+                source: Box::new(source),
+            }),
+        }
     }
 
     /// Whether a task is blank: never sent a message. Only such a task
@@ -2523,13 +2538,16 @@ mod tests {
         );
     }
 
-    /// A move that fails part-way must say how far it got and leave what
-    /// moved in place, so the caller can keep the profile and the user
-    /// can retry for the rest.
+    /// Fix-round review: stopping at the first task that cannot be
+    /// written made a permanently bad task block its profile forever —
+    /// newest-first order put it first on every retry, so "try again"
+    /// never progressed. The move carries on past it: everything that
+    /// can move does, the error names what could not, and the caller
+    /// keeps the profile until the rest can follow.
     #[test]
-    fn a_move_that_stops_midway_says_how_far_it_got() {
+    fn a_move_carries_on_past_a_task_it_cannot_write() {
         let (_g, s) = store();
-        let first = blank_in(&s, "work");
+        let oldest = blank_in(&s, "work");
         std::thread::sleep(std::time::Duration::from_millis(2));
         let stuck = s
             .create(
@@ -2548,28 +2566,43 @@ mod tests {
             return; // inconclusive here (see make_unwritable)
         }
         let result = s.move_tasks(|m| m.profile_id == "work", "personal");
-        restore_writable(&dir);
         match result {
-            Err(StorageError::MoveStopped {
+            Err(StorageError::MoveIncomplete {
                 moved,
-                remaining,
+                total,
+                failed,
                 title,
                 ..
             }) => {
-                assert_eq!((moved, remaining), (1, 2));
+                assert_eq!((moved, total, failed), (2, 3, 1));
                 assert_eq!(title, "stuck task");
             }
-            other => panic!("expected the move to stop, got {other:?}"),
+            other => {
+                restore_writable(&dir);
+                panic!("expected an incomplete move, got {other:?}");
+            }
         }
-        // Newest first: the one before the stuck task moved, the rest did not.
+        // Both writable tasks moved — the one before AND the one after
+        // the stuck task; the stuck task is exactly as it was.
         assert_eq!(s.load_meta(&newest.id).unwrap().profile_id, "personal");
+        assert_eq!(s.load_meta(&oldest.id).unwrap().profile_id, "personal");
         assert_eq!(s.load_meta(&stuck.id).unwrap().profile_id, "work");
-        assert_eq!(s.load_meta(&first.id).unwrap().profile_id, "work");
-        // A retry finishes the job.
+        // The persistent case: the same task fails again, nothing else
+        // is left to move, and the caller still gets told.
+        assert!(matches!(
+            s.move_tasks(|m| m.profile_id == "work", "personal"),
+            Err(StorageError::MoveIncomplete {
+                moved: 0,
+                total: 1,
+                ..
+            })
+        ));
+        restore_writable(&dir);
+        // Once it can be written, a retry finishes the job.
         assert_eq!(
             s.move_tasks(|m| m.profile_id == "work", "personal")
                 .unwrap(),
-            2
+            1
         );
     }
 

@@ -63,10 +63,19 @@
   pointer-events: auto;
 }
 
-/* The calm sibling: neutral colour, fades in — and out on its own. */
+/* The calm sibling: neutral colour, fades in — and out on its own,
+   ahead of the 5 s unmount in App.tsx (fix-round review: it vanished in
+   one frame). A newer notice is a new element, so its clock restarts. */
 .ec-app__notice {
   color: var(--text-secondary);
-  animation: ec-notice-in 160ms ease-out;
+  animation:
+    ec-notice-in 160ms ease-out,
+    ec-notice-out 400ms ease-in 4.5s forwards;
+}
+@keyframes ec-notice-out {
+  to {
+    opacity: 0;
+  }
 }
 @keyframes ec-notice-in {
   from {

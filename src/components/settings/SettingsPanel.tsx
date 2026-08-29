@@ -35,6 +35,7 @@ import {
   utf8Length,
 } from "@/lib/instructionsCap";
 import { UNKNOWN_PROFILE } from "@/lib/profilePill";
+import { moveTasksBody, orphanRowText } from "@/lib/moveTasksBody";
 
 export type Pane = "models" | "folders" | "profiles" | "appearance";
 
@@ -689,10 +690,7 @@ function ProfilesPane() {
             <span className="ec-model__static">
               <span className="ec-model__text">
                 <span className="ec-model__label">{UNKNOWN_PROFILE}</span>
-                <span className="ec-model__sub">
-                  {taskCount(orphaned)} belong to a profile that no longer
-                  exists
-                </span>
+                <span className="ec-model__sub">{orphanRowText(orphaned)}</span>
               </span>
             </span>
             <Button onClick={() => setMove({ remove: null })}>
@@ -732,11 +730,7 @@ function ProfilesPane() {
           </Field>
           <Field
             label="Custom instructions"
-            hint={
-              overCap
-                ? INSTRUCTIONS_TRIMMED_HINT
-                : "Added at the start of every task run under this profile."
-            }
+            hint="Added at the start of every task run under this profile."
           >
             <textarea
               className="ec-input"
@@ -747,6 +741,11 @@ function ProfilesPane() {
               }
             />
           </Field>
+          {/* Appended under the field, as the project editor does —
+              never in place of the hint that says what the field is. */}
+          {overCap ? (
+            <p className="ec-settings__hint">{INSTRUCTIONS_TRIMMED_HINT}</p>
+          ) : null}
           {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 
           <div className="ec-editor__actions">
@@ -781,15 +780,17 @@ function ProfilesPane() {
           profiles={profiles}
           activeProfileId={activeProfileId}
           count={move.remove ? tasksIn(move.remove.id) : orphaned}
-          onClose={() => setMove(null)}
+          onClose={(removedId) => {
+            setMove(null);
+            // The editor is inline below the list, so a profile can be
+            // removed while its own editor is open; saving that draft
+            // would re-create the profile (fix-round review).
+            if (removedId && draft?.id === removedId) setDraft(null);
+          }}
         />
       ) : null}
     </>
   );
-}
-
-function taskCount(n: number) {
-  return `${n} ${n === 1 ? "task" : "tasks"}`;
 }
 
 /**
@@ -810,7 +811,8 @@ function MoveTasksDialog({
   profiles: Profile[];
   activeProfileId: string;
   count: number;
-  onClose: () => void;
+  /** Called on cancel, and on success with the id of the removed profile. */
+  onClose: (removedId?: string) => void;
 }) {
   const deleteProfile = useAppStore((s) => s.deleteProfile);
   const adoptOrphanedTasks = useAppStore((s) => s.adoptOrphanedTasks);
@@ -825,16 +827,7 @@ function MoveTasksDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Live run, 2026-08-28: the first message sent after a move still
-  // followed the old profile's instruction — the model was continuing
-  // its own earlier replies, which the move keeps. Say so.
-  const consequence =
-    "They'll move to the profile you choose and keep their history; their next runs use that profile's instructions. Earlier replies stay as they were, so the model may keep a habit for a while.";
-  const body = remove
-    ? count === 0
-      ? `“${remove.name}” will be removed. No tasks belong to it.`
-      : `${taskCount(count)} belong to “${remove.name}”. ${consequence}`
-    : `${taskCount(count)} belong to a profile that no longer exists. ${consequence}`;
+  const body = moveTasksBody(count, remove?.name ?? null);
 
   const confirm = async () => {
     setBusy(true);
@@ -842,10 +835,11 @@ function MoveTasksDialog({
     try {
       if (remove) await deleteProfile(remove.id, target);
       else await adoptOrphanedTasks(target);
-      onClose();
+      onClose(remove?.id);
     } catch (e) {
-      // The dialog stays up with the reason: a stopped move says how far
-      // it got, and confirming again finishes it.
+      // The dialog stays up with the reason: an unfinished move says
+      // what moved and what could not, and confirming again retries
+      // the rest.
       setError(String(e));
     } finally {
       setBusy(false);
@@ -864,6 +858,15 @@ function MoveTasksDialog({
         if (!busy) onClose();
       }}
       onConfirm={() => void confirm()}
+      // The shell's rule for a destructive dialog: focus starts on
+      // Cancel. The picker precedes the buttons in the DOM, so Radix
+      // would land there first (fix-round review).
+      onOpenAutoFocus={(e) => {
+        e.preventDefault();
+        (e.target as HTMLElement | null)
+          ?.querySelector<HTMLElement>(".ec-dialog__actions button")
+          ?.focus();
+      }}
     >
       {count > 0 ? (
         <label className="ec-dialog__field">
