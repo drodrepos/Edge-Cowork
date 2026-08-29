@@ -736,15 +736,20 @@ function ProfilesPane() {
               className="ec-input"
               rows={6}
               value={draft.instructions}
+              aria-describedby={overCap ? "ec-profile-cap" : undefined}
               onChange={(e) =>
                 setDraft({ ...draft, instructions: e.target.value })
               }
             />
           </Field>
           {/* Appended under the field, as the project editor does —
-              never in place of the hint that says what the field is. */}
+              never in place of the hint that says what the field is —
+              and tied to the field for assistive tech, since it sits
+              outside the label. */}
           {overCap ? (
-            <p className="ec-settings__hint">{INSTRUCTIONS_TRIMMED_HINT}</p>
+            <p id="ec-profile-cap" className="ec-settings__hint">
+              {INSTRUCTIONS_TRIMMED_HINT}
+            </p>
           ) : null}
           {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 

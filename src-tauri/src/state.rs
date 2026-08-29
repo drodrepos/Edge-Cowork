@@ -206,11 +206,29 @@ impl AppState {
     /// recorded a choice, in which case the first profile stands in) —
     /// make `move_to`, the profile that took its tasks, the active one.
     /// The tasks themselves are moved by the caller beforehand.
+    ///
+    /// Two writes, in this order (second fix round): the re-aim first,
+    /// so a removal that then fails leaves the profile in place with a
+    /// message that is true, and the setting points at a profile that
+    /// exists. The write itself refuses to empty the list — the
+    /// command's guard sits ahead of an .await, and the invariant
+    /// ("the app always keeps at least one profile so sessions have an
+    /// owner") has to hold where the list changes.
     pub fn remove_profile_record(&self, profile_id: &str, move_to: &str) -> AppResult<()> {
-        let was_active = self.active_profile_id()? == profile_id;
-        self.update_profiles(|profiles| profiles.retain(|p| p.id != profile_id))?;
-        if was_active {
+        if self.active_profile_id()? == profile_id {
             self.update_settings(|s| s.active_profile_id = Some(move_to.to_string()))?;
+        }
+        let removed = self.update_profiles(|profiles| {
+            if profiles.len() <= 1 {
+                return false;
+            }
+            profiles.retain(|p| p.id != profile_id);
+            true
+        })?;
+        if !removed {
+            return Err(AppError::Message(
+                "There has to be at least one profile.".into(),
+            ));
         }
         Ok(())
     }
@@ -317,6 +335,54 @@ mod tests {
             .unwrap();
         state.remove_profile_record(&b.id, &c.id).unwrap();
         assert_eq!(state.active_profile_id().unwrap(), c.id);
+    }
+
+    /// Fix-round review (second round): the record was dropped BEFORE the
+    /// active profile was re-aimed, so a settings write that failed left
+    /// the profile gone while the caller reported it "could not be
+    /// removed" — and the footer fell to whichever profile was first.
+    /// The re-aim goes first: if the removal then fails, the message is
+    /// true and the setting points at a profile that exists.
+    #[test]
+    fn a_failed_removal_leaves_the_profile_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let (a, b) = (Profile::new("Personal"), Profile::new("Work"));
+        state
+            .update_profiles(|p| p.extend([a.clone(), b.clone()]))
+            .unwrap();
+        state
+            .update_settings(|s| s.active_profile_id = Some(a.id.clone()))
+            .unwrap();
+        // Make the settings save fail and nothing else: an atomic write
+        // renames a temp file onto settings.json, which cannot land on a
+        // directory.
+        let settings_path = state.root.root().join("settings.json");
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir(&settings_path).unwrap();
+
+        let result = state.remove_profile_record(&a.id, &b.id);
+        assert!(result.is_err(), "the settings write must fail here");
+        assert!(
+            state.profiles().unwrap().iter().any(|p| p.id == a.id),
+            "a removal that failed must leave the profile in place"
+        );
+    }
+
+    /// Fix-round review (second round): the "at least one profile" guard
+    /// lived only in the command, ahead of an .await; the write itself
+    /// must refuse to empty the list.
+    #[test]
+    fn the_last_profile_cannot_be_removed_at_the_write() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let only = Profile::new("Personal");
+        state.update_profiles(|p| p.push(only.clone())).unwrap();
+        let err = state
+            .remove_profile_record(&only.id, "someone-else")
+            .unwrap_err();
+        assert!(err.to_string().contains("at least one profile"), "{err}");
+        assert_eq!(state.profiles().unwrap().len(), 1);
     }
 
     /// Reviewer reproduction (2026-08-09): every session-only attach ran

@@ -36,6 +36,7 @@ import * as api from "@/ipc/commands";
 import {
   filterSessions,
   holdSessionList,
+  resetFollowChainForTests,
   resetSessionListScheduler,
   useAppStore,
 } from "./appStore";
@@ -64,6 +65,7 @@ beforeEach(() => {
   // The scheduler is module state: a case that leaves a scan in flight would
   // otherwise block every later one.
   resetSessionListScheduler();
+  resetFollowChainForTests();
   useTaskStore.getState().clear();
   // Every field a case can dirty gets reset, or describe-block order
   // decides what later cases see (the projects block leaked
@@ -160,6 +162,40 @@ describe("followTaskProfile", () => {
     );
   });
 
+  it("a follow that never settles does not block the ones after it", async () => {
+    // Fix-round review (second round): one setActiveProfile call that
+    // never resolved wedged the chain, and every later open silently
+    // stopped switching profiles for the rest of the session.
+    vi.useFakeTimers();
+    try {
+      useAppStore.setState({
+        profiles: [
+          profile("p1", "Personal"),
+          profile("p2", "Work"),
+          profile("p3", "Archive"),
+        ],
+        activeProfileId: "p1",
+        sessions: [
+          { ...meta("a", "work task"), profile_id: "p2" },
+          { ...meta("b", "archive task"), profile_id: "p3" },
+        ],
+      });
+      (api.setActiveProfile as Mock)
+        .mockReturnValueOnce(new Promise(() => {}))
+        .mockResolvedValue(undefined);
+      void useAppStore.getState().followTaskProfile("a");
+      const second = useAppStore.getState().followTaskProfile("b");
+      await vi.advanceTimersByTimeAsync(15_000);
+      await second;
+      expect(
+        (api.setActiveProfile as Mock).mock.calls.map((c) => c[0]),
+      ).toEqual(["p2", "p3"]);
+      expect(useAppStore.getState().activeProfileId).toBe("p3");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keys each notice so the same words twice still read as new", () => {
     const { setNotice } = useAppStore.getState();
     setNotice("Switched to the Work profile");
@@ -250,10 +286,12 @@ describe("profile moves", () => {
     expect(useAppStore.getState().profileFilter).toBe("p1");
   });
 
-  it("a move that stopped part-way re-reads the list from disk before rethrowing", async () => {
+  it("a move that stopped part-way re-reads disk before the error is shown", async () => {
     // Fix-round review: the tasks that DID move kept their old owner in
     // the store, so a moved task still wore the removed profile's pill and
-    // opening it switched to that profile.
+    // opening it switched to that profile. Second round: the re-read is
+    // not awaited — the error goes up at once — and it covers profiles
+    // and the active profile too, not just sessions.
     useAppStore.setState({
       profiles: [profile("p1", "Personal"), profile("p2", "Work")],
       activeProfileId: "p1",
@@ -263,21 +301,80 @@ describe("profile moves", () => {
       ],
     });
     (api.deleteProfile as Mock).mockRejectedValue("Moved 1 of 2 tasks…");
-    (api.listSessions as Mock).mockResolvedValue([
-      { ...meta("moved", "moved"), profile_id: "p1" },
-      { ...meta("stuck", "stuck"), profile_id: "p2" },
-    ]);
+    (api.getBootstrap as Mock).mockResolvedValue({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      sessions: [
+        { ...meta("moved", "moved"), profile_id: "p1" },
+        { ...meta("stuck", "stuck"), profile_id: "p2" },
+      ],
+      activeProfileId: "p1",
+    });
     await expect(
       useAppStore.getState().deleteProfile("p2", "p1"),
     ).rejects.toMatch(/Moved 1 of 2/);
-    expect(
-      useAppStore.getState().sessions.map((s) => [s.id, s.profile_id]),
-    ).toEqual([
-      ["moved", "p1"],
-      ["stuck", "p2"],
-    ]);
+    await vi.waitFor(() =>
+      expect(
+        useAppStore.getState().sessions.map((s) => [s.id, s.profile_id]),
+      ).toEqual([
+        ["moved", "p1"],
+        ["stuck", "p2"],
+      ]),
+    );
     // The profile itself was kept, as the backend said.
     expect(useAppStore.getState().profiles).toHaveLength(2);
+  });
+
+  it("a failure after the profile is already gone drops it from the lists", async () => {
+    // Fix-round review (second round): a settings write or the final
+    // list read can fail AFTER the profile is removed on disk; re-reading
+    // only sessions left a ghost profile in the pane and the filter,
+    // and Save on its editor re-created it.
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      activeProfileId: "p1",
+      profileFilter: "p2",
+      sessions: [{ ...meta("a", "a"), profile_id: "p2" }],
+    });
+    (api.deleteProfile as Mock).mockRejectedValue(
+      "Its tasks were moved to “Personal”, but the “Work” profile could not be removed: io. Try again.",
+    );
+    (api.getBootstrap as Mock).mockResolvedValue({
+      profiles: [profile("p1", "Personal")],
+      sessions: [{ ...meta("a", "a"), profile_id: "p1" }],
+      activeProfileId: "p1",
+    });
+    await expect(
+      useAppStore.getState().deleteProfile("p2", "p1"),
+    ).rejects.toMatch(/could not be removed/);
+    await vi.waitFor(() =>
+      expect(useAppStore.getState().profiles.map((p) => p.id)).toEqual(["p1"]),
+    );
+    expect(useAppStore.getState().profileFilter).toBeNull();
+    expect(useAppStore.getState().sessions[0].profile_id).toBe("p1");
+  });
+
+  it("the error goes up even when the re-read never finishes", async () => {
+    // Fix-round review (second round): awaiting the re-read before
+    // rethrowing pinned the move dialog busy — no error, no Cancel —
+    // when the list read hung on the same volume that failed the move.
+    useAppStore.setState({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      activeProfileId: "p1",
+      sessions: [{ ...meta("a", "a"), profile_id: "p2" }],
+    });
+    (api.deleteProfile as Mock).mockRejectedValue("Moved 0 of 1 task…");
+    (api.getBootstrap as Mock).mockReturnValue(new Promise(() => {}));
+    const outcome = await Promise.race([
+      useAppStore
+        .getState()
+        .deleteProfile("p2", "p1")
+        .then(
+          () => "resolved",
+          () => "rejected",
+        ),
+      new Promise<string>((resolve) => setTimeout(() => resolve("hung"), 300)),
+    ]);
+    expect(outcome).toBe("rejected");
   });
 
   it("a refused move leaves the lists as they were and surfaces the reason", async () => {
@@ -287,12 +384,14 @@ describe("profile moves", () => {
       sessions: [{ ...meta("a", "a"), profile_id: "p2" }],
     });
     (api.deleteProfile as Mock).mockRejectedValue(
-      "Moved 0 of 1 tasks to “Personal”; couldn't update “a”: io. The “Work” profile was kept. Try again once that task can be written.",
+      "Moved 0 of 1 task to “Personal”; couldn't update “a”: io. The “Work” profile was kept. Try again once that task can be written.",
     );
     // Nothing moved, so the disk still says what the store says.
-    (api.listSessions as Mock).mockResolvedValue([
-      { ...meta("a", "a"), profile_id: "p2" },
-    ]);
+    (api.getBootstrap as Mock).mockResolvedValue({
+      profiles: [profile("p1", "Personal"), profile("p2", "Work")],
+      sessions: [{ ...meta("a", "a"), profile_id: "p2" }],
+      activeProfileId: "p1",
+    });
     await expect(
       useAppStore.getState().deleteProfile("p2", "p1"),
     ).rejects.toMatch(/was kept/);

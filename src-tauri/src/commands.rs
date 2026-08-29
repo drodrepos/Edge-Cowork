@@ -654,8 +654,9 @@ fn explain_move(e: sessions::StorageError, target: &str, kept: Option<&str>) -> 
                 2 => " and 1 other".to_string(),
                 n => format!(" and {} others", n - 1),
             };
+            let noun = if total == 1 { "task" } else { "tasks" };
             AppError::Message(format!(
-                "Moved {moved} of {total} tasks to “{target}”; couldn't update “{title}”{others}: {source}.\
+                "Moved {moved} of {total} {noun} to “{target}”; couldn't update “{title}”{others}: {source}.\
                  {kept_line} Try again once that task can be written."
             ))
         }

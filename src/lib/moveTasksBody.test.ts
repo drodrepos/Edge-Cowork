@@ -22,6 +22,15 @@ describe("moveTasksBody", () => {
     );
   });
 
+  it("only null means the profile is gone — an empty name is still a name", () => {
+    // Fix-round review (second round): a truthiness check read a profile
+    // named "" as one that no longer exists.
+    expect(moveTasksBody(3, "")).not.toMatch(/no longer exists/);
+    expect(moveTasksBody(0, "")).toBe(
+      "“” will be removed. No tasks belong to it.",
+    );
+  });
+
   it("describes orphaned tasks without a profile name", () => {
     expect(moveTasksBody(1, null)).toMatch(
       /^1 task belongs to a profile that no longer exists\. It'll move/,

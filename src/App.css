@@ -68,13 +68,20 @@
    one frame). A newer notice is a new element, so its clock restarts. */
 .ec-app__notice {
   color: var(--text-secondary);
+  /* Click-through except for its × (second fix round): while it fades it
+     sits, invisible, over the composer. */
+  pointer-events: none;
   animation:
     ec-notice-in 160ms ease-out,
     ec-notice-out 400ms ease-in 4.5s forwards;
 }
+.ec-app__notice .ec-app__errdismiss {
+  pointer-events: auto;
+}
 @keyframes ec-notice-out {
   to {
     opacity: 0;
+    visibility: hidden;
   }
 }
 @keyframes ec-notice-in {

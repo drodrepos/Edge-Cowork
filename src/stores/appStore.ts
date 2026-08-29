@@ -253,8 +253,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       await get().setActiveProfile(profile.id);
       get().setNotice(`Switched to the ${profile.name} profile`);
     });
-    // A failed follow must not stall every later one.
-    followChain = link.catch(() => {});
+    // A failed follow must not stall every later one — nor a follow that
+    // never settles (second fix round): the ones behind it wait a bounded
+    // time, then go ahead.
+    followChain = Promise.race([link.catch(() => {}), sleep(FOLLOW_WAIT_MS)]);
     return link;
   },
 
@@ -316,6 +318,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
 let noticeSeq = 0;
 let followChain: Promise<void> = Promise.resolve();
+/** How long a follow waits on the one before it before going ahead. */
+const FOLLOW_WAIT_MS = 10_000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Test seam: forget a follow left pending between cases. */
+export function resetFollowChainForTests() {
+  followChain = Promise.resolve();
+}
 
 /**
  * Run a profile move and apply its reply: both lists and the active
@@ -324,20 +337,38 @@ let followChain: Promise<void> = Promise.resolve();
  * its tasks. A filter naming a profile that is gone falls back to All
  * (fix-round review: it stayed, and Recents read "No tasks match."
  * behind a blank control). A move that could not finish still changed
- * what it could, so the list is re-read from disk before the error goes
- * up — or moved tasks would keep wearing the old profile's pill.
+ * what it could — tasks, and possibly the profile record too — so disk
+ * is re-read before the error goes up. Not awaited (second fix round):
+ * the error must reach the dialog even if that read hangs on the same
+ * volume that failed the move.
  */
 async function applyProfileChange(move: () => Promise<ProfileChange>) {
   let change: ProfileChange;
   try {
     change = await move();
   } catch (e) {
-    await useAppStore
-      .getState()
-      .refreshSessions()
-      .catch(() => {});
+    void resyncFromDisk();
     throw e;
   }
+  applyLists(change);
+}
+
+/** Profiles, tasks, and the active profile as the disk has them. */
+async function resyncFromDisk() {
+  try {
+    const data = await api.getBootstrap();
+    applyLists({
+      profiles: data.profiles,
+      sessions: data.sessions,
+      activeProfileId: data.activeProfileId,
+    });
+  } catch {
+    // The next run-state change re-reads the list; the pane's next
+    // action re-reads the rest.
+  }
+}
+
+function applyLists(change: ProfileChange) {
   listEpoch += 1;
   const { settings, profileFilter } = useAppStore.getState();
   useAppStore.setState({

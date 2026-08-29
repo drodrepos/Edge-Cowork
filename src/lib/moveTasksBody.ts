@@ -7,11 +7,14 @@
  */
 
 export function moveTasksBody(count: number, removing: string | null): string {
-  if (removing && count === 0) {
+  // Only null means "gone": an empty name is still a name (second fix
+  // round).
+  if (removing !== null && count === 0) {
     return `“${removing}” will be removed. No tasks belong to it.`;
   }
   const one = count === 1;
-  const owner = removing ? `“${removing}”` : "a profile that no longer exists";
+  const owner =
+    removing !== null ? `“${removing}”` : "a profile that no longer exists";
   return (
     `${countWithVerb(count)} to ${owner}. ` +
     `${one ? "It'll" : "They'll"} move to the profile you choose and keep ${one ? "its" : "their"} history; ` +
