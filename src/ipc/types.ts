@@ -75,6 +75,9 @@ export interface ProfileChange {
   profiles: Profile[];
   sessions: SessionMeta[];
   activeProfileId: string;
+  /** Set when the move could not finish: the lists above are still what
+      disk has, and this is the message to show. */
+  problem: string | null;
 }
 
 /** What New task hands back: the fresh task — possibly a recycled blank

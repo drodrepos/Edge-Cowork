@@ -75,8 +75,16 @@
     ec-notice-in 160ms ease-out,
     ec-notice-out 400ms ease-in 4.5s forwards;
 }
+/* The × takes clicks only while the notice is fully there: from the
+   moment the fade starts it is click-through too (third round). */
 .ec-app__notice .ec-app__errdismiss {
   pointer-events: auto;
+  animation: ec-notice-dismiss-off 1ms linear 4.5s forwards;
+}
+@keyframes ec-notice-dismiss-off {
+  to {
+    pointer-events: none;
+  }
 }
 @keyframes ec-notice-out {
   to {

@@ -70,10 +70,15 @@ interface AppStore {
   setProfileFilter: (profileId: string | null) => void;
   saveProfile: (profile: Profile) => Promise<void>;
   setActiveProfile: (profileId: string) => Promise<void>;
-  /** Removes a profile after moving its tasks to `moveTasksTo`. */
-  deleteProfile: (profileId: string, moveTasksTo: string) => Promise<void>;
+  /** Removes a profile after moving its tasks to `moveTasksTo`. Resolves
+      with the problem to show when the move could not finish — the lists
+      are applied either way, as the backend reports them. */
+  deleteProfile: (
+    profileId: string,
+    moveTasksTo: string,
+  ) => Promise<string | null>;
   /** Moves every task whose profile no longer exists into `profileId`. */
-  adoptOrphanedTasks: (profileId: string) => Promise<void>;
+  adoptOrphanedTasks: (profileId: string) => Promise<string | null>;
   /** Opening a task from another profile switches the active profile to
       match, with a notice. The task's own profile never changes. */
   followTaskProfile: (sessionId: string) => Promise<void>;
@@ -229,10 +234,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
   },
 
-  deleteProfile: async (profileId, moveTasksTo) =>
+  deleteProfile: (profileId, moveTasksTo) =>
     applyProfileChange(() => api.deleteProfile(profileId, moveTasksTo)),
 
-  adoptOrphanedTasks: async (profileId) =>
+  adoptOrphanedTasks: (profileId) =>
     applyProfileChange(() => api.adoptOrphanedTasks(profileId)),
 
   // Follows run one after another (fix-round review): two opens within
@@ -253,10 +258,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       await get().setActiveProfile(profile.id);
       get().setNotice(`Switched to the ${profile.name} profile`);
     });
-    // A failed follow must not stall every later one — nor a follow that
-    // never settles (second fix round): the ones behind it wait a bounded
-    // time, then go ahead.
-    followChain = Promise.race([link.catch(() => {}), sleep(FOLLOW_WAIT_MS)]);
+    // A failed follow must not stall every later one. Strictly in order,
+    // with no time bound (third round): a bound let a slow follow land
+    // late and override the newer one — the race this chain exists to
+    // prevent — and set_active_profile is a synchronous command that
+    // returns or takes the process with it.
+    followChain = link.catch(() => {});
     return link;
   },
 
@@ -318,12 +325,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
 let noticeSeq = 0;
 let followChain: Promise<void> = Promise.resolve();
-/** How long a follow waits on the one before it before going ahead. */
-const FOLLOW_WAIT_MS = 10_000;
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 /** Test seam: forget a follow left pending between cases. */
 export function resetFollowChainForTests() {
@@ -334,41 +335,27 @@ export function resetFollowChainForTests() {
  * Run a profile move and apply its reply: both lists and the active
  * profile in one step — the moved tasks changed owner in place (order
  * kept), and removing the active profile re-aims it at the one that took
- * its tasks. A filter naming a profile that is gone falls back to All
- * (fix-round review: it stayed, and Recents read "No tasks match."
- * behind a blank control). A move that could not finish still changed
- * what it could — tasks, and possibly the profile record too — so disk
- * is re-read before the error goes up. Not awaited (second fix round):
- * the error must reach the dialog even if that read hangs on the same
- * volume that failed the move.
+ * its tasks. A filter naming a profile that is gone falls back to All. A
+ * move that could not finish still comes back this way (third round):
+ * the backend reports the lists as disk has them plus the problem, so
+ * nothing here re-reads to work out what a failure left behind — the
+ * problem is handed to the caller to show. A rejection means nothing
+ * changed or the final read failed; the guarded refresh (epoch-checked,
+ * hold-aware) is asked for a fresh list, and the error goes up at once.
  */
-async function applyProfileChange(move: () => Promise<ProfileChange>) {
+async function applyProfileChange(
+  move: () => Promise<ProfileChange>,
+): Promise<string | null> {
   let change: ProfileChange;
   try {
     change = await move();
   } catch (e) {
-    void resyncFromDisk();
+    void useAppStore
+      .getState()
+      .refreshSessions()
+      .catch(() => {});
     throw e;
   }
-  applyLists(change);
-}
-
-/** Profiles, tasks, and the active profile as the disk has them. */
-async function resyncFromDisk() {
-  try {
-    const data = await api.getBootstrap();
-    applyLists({
-      profiles: data.profiles,
-      sessions: data.sessions,
-      activeProfileId: data.activeProfileId,
-    });
-  } catch {
-    // The next run-state change re-reads the list; the pane's next
-    // action re-reads the rest.
-  }
-}
-
-function applyLists(change: ProfileChange) {
   listEpoch += 1;
   const { settings, profileFilter } = useAppStore.getState();
   useAppStore.setState({
@@ -383,6 +370,7 @@ function applyLists(change: ProfileChange) {
       ? { ...settings, active_profile_id: change.activeProfileId }
       : settings,
   });
+  return change.problem;
 }
 
 // Runs change what the sidebar shows — a send can retitle the session, and

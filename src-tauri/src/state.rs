@@ -202,22 +202,26 @@ impl AppState {
     }
 
     /// Drop a profile from the list and, if it was the active one — by
-    /// choice OR by default (fix-round review: settings may never have
-    /// recorded a choice, in which case the first profile stands in) —
-    /// make `move_to`, the profile that took its tasks, the active one.
-    /// The tasks themselves are moved by the caller beforehand.
+    /// choice OR by default (settings may never have recorded a choice,
+    /// in which case the first profile stands in) — make `move_to`, the
+    /// profile that took its tasks, the active one. The tasks themselves
+    /// are moved by the caller beforehand.
     ///
-    /// Two writes, in this order (second fix round): the re-aim first,
-    /// so a removal that then fails leaves the profile in place with a
-    /// message that is true, and the setting points at a profile that
-    /// exists. The write itself refuses to empty the list — the
-    /// command's guard sits ahead of an .await, and the invariant
-    /// ("the app always keeps at least one profile so sessions have an
-    /// owner") has to hold where the list changes.
-    pub fn remove_profile_record(&self, profile_id: &str, move_to: &str) -> AppResult<()> {
-        if self.active_profile_id()? == profile_id {
-            self.update_settings(|s| s.active_profile_id = Some(move_to.to_string()))?;
-        }
+    /// Two writes, and the removal goes first (third round): it is the
+    /// change that matters, so a failure there leaves EVERYTHING as it
+    /// was — the setting included — and "could not be removed" is true.
+    /// The write refuses to empty the list, so the invariant ("the app
+    /// always keeps at least one profile so sessions have an owner")
+    /// holds where the list changes, not only in a guard ahead of an
+    /// .await. A re-aim that fails after a real removal comes back as
+    /// `Ok(Some(error))` for the caller to report as a problem on a
+    /// removal that happened — never as a failure of the removal.
+    pub fn remove_profile_record(
+        &self,
+        profile_id: &str,
+        move_to: &str,
+    ) -> AppResult<Option<String>> {
+        let was_active = self.active_profile_id()? == profile_id;
         let removed = self.update_profiles(|profiles| {
             if profiles.len() <= 1 {
                 return false;
@@ -230,7 +234,13 @@ impl AppState {
                 "There has to be at least one profile.".into(),
             ));
         }
-        Ok(())
+        if !was_active {
+            return Ok(None);
+        }
+        Ok(self
+            .update_settings(|s| s.active_profile_id = Some(move_to.to_string()))
+            .err()
+            .map(|e| e.to_string()))
     }
 
     /// The profile new sessions belong to: the active one, else the first.
@@ -337,14 +347,14 @@ mod tests {
         assert_eq!(state.active_profile_id().unwrap(), c.id);
     }
 
-    /// Fix-round review (second round): the record was dropped BEFORE the
-    /// active profile was re-aimed, so a settings write that failed left
-    /// the profile gone while the caller reported it "could not be
-    /// removed" — and the footer fell to whichever profile was first.
-    /// The re-aim goes first: if the removal then fails, the message is
-    /// true and the setting points at a profile that exists.
+    /// Third round: the removal is the change that matters, so it goes
+    /// first and is guarded; a removal that fails leaves everything as
+    /// it was — the setting included — and the message "could not be
+    /// removed" is true. (The second round re-aimed first, and a failed
+    /// removal then switched the user off the profile the error said was
+    /// kept.)
     #[test]
-    fn a_failed_removal_leaves_the_profile_in_place() {
+    fn a_failed_removal_leaves_the_profile_and_the_setting_in_place() {
         let tmp = TempDir::new().unwrap();
         let state = state_at(&tmp);
         let (a, b) = (Profile::new("Personal"), Profile::new("Work"));
@@ -354,19 +364,47 @@ mod tests {
         state
             .update_settings(|s| s.active_profile_id = Some(a.id.clone()))
             .unwrap();
-        // Make the settings save fail and nothing else: an atomic write
-        // renames a temp file onto settings.json, which cannot land on a
+        // Make the profiles save fail and nothing else: an atomic write
+        // renames a temp file onto profiles.json, which cannot land on a
         // directory.
-        let settings_path = state.root.root().join("settings.json");
-        std::fs::remove_file(&settings_path).unwrap();
-        std::fs::create_dir(&settings_path).unwrap();
+        let profiles_path = state.root.root().join("profiles.json");
+        std::fs::remove_file(&profiles_path).unwrap();
+        std::fs::create_dir(&profiles_path).unwrap();
 
-        let result = state.remove_profile_record(&a.id, &b.id);
-        assert!(result.is_err(), "the settings write must fail here");
+        assert!(state.remove_profile_record(&a.id, &b.id).is_err());
         assert!(
             state.profiles().unwrap().iter().any(|p| p.id == a.id),
             "a removal that failed must leave the profile in place"
         );
+        assert_eq!(
+            state.settings().unwrap().active_profile_id.as_deref(),
+            Some(a.id.as_str()),
+            "and must not have switched the user away from it"
+        );
+    }
+
+    /// The re-aim comes second, and its failure is reported as a
+    /// problem on a removal that DID happen — never as "could not be
+    /// removed". The active profile still resolves to one that exists.
+    #[test]
+    fn a_failed_re_aim_reports_a_problem_on_a_real_removal() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let (a, b) = (Profile::new("Personal"), Profile::new("Work"));
+        state
+            .update_profiles(|p| p.extend([a.clone(), b.clone()]))
+            .unwrap();
+        state
+            .update_settings(|s| s.active_profile_id = Some(a.id.clone()))
+            .unwrap();
+        let settings_path = state.root.root().join("settings.json");
+        std::fs::remove_file(&settings_path).unwrap();
+        std::fs::create_dir(&settings_path).unwrap();
+
+        let problem = state.remove_profile_record(&a.id, &b.id).unwrap();
+        assert!(problem.is_some(), "the failed re-aim must be reported");
+        assert!(state.profiles().unwrap().iter().all(|p| p.id != a.id));
+        assert_eq!(state.active_profile_id().unwrap(), b.id);
     }
 
     /// Fix-round review (second round): the "at least one profile" guard
@@ -383,6 +421,9 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("at least one profile"), "{err}");
         assert_eq!(state.profiles().unwrap().len(), 1);
+        // A refusal writes nothing — the setting must not point at a
+        // profile that does not exist (third round).
+        assert!(!state.root.root().join("settings.json").exists());
     }
 
     /// Reviewer reproduction (2026-08-09): every session-only attach ran

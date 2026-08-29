@@ -615,8 +615,20 @@ function ProfilesPane() {
   // to another one first) and adopting tasks whose profile no longer
   // exists — `remove: null`. Closed when null.
   const [move, setMove] = useState<{ remove: Profile | null } | null>(null);
+  // Which existing profile the editor is editing, if any: the editor is
+  // inline below the list, so that profile can be removed — by this
+  // pane, or by a move whose reply dropped it — while its editor is
+  // open, and saving that draft would re-create it. The draft follows
+  // the list: when its profile is no longer there, the editor closes.
+  const [draftOf, setDraftOf] = useState<string | null>(null);
 
   useEscapeLayer(draft !== null, () => setDraft(null));
+  useEffect(() => {
+    if (draftOf && !profiles.some((p) => p.id === draftOf)) {
+      setDraft(null);
+      setDraftOf(null);
+    }
+  }, [profiles, draftOf]);
 
   // Same contract as the model editor: unsaved instructions must survive a
   // pane switch or get an explicit discard, never a silent one.
@@ -671,7 +683,14 @@ function ProfilesPane() {
                 <span className="ec-model__active">Active</span>
               ) : null}
             </button>
-            <Button onClick={() => setDraft(profile)}>Edit</Button>
+            <Button
+              onClick={() => {
+                setDraft(profile);
+                setDraftOf(profile.id);
+              }}
+            >
+              Edit
+            </Button>
             {/* The app always keeps one profile so tasks have an owner. */}
             <IconButton
               icon={Trash2}
@@ -703,14 +722,15 @@ function ProfilesPane() {
       <Button
         variant="outline"
         icon={Plus}
-        onClick={() =>
+        onClick={() => {
+          setDraftOf(null);
           setDraft({
             id: crypto.randomUUID(),
             name: "",
             instructions: "",
             created_at: Date.now(),
-          })
-        }
+          });
+        }}
       >
         Add a profile
       </Button>
@@ -785,13 +805,7 @@ function ProfilesPane() {
           profiles={profiles}
           activeProfileId={activeProfileId}
           count={move.remove ? tasksIn(move.remove.id) : orphaned}
-          onClose={(removedId) => {
-            setMove(null);
-            // The editor is inline below the list, so a profile can be
-            // removed while its own editor is open; saving that draft
-            // would re-create the profile (fix-round review).
-            if (removedId && draft?.id === removedId) setDraft(null);
-          }}
+          onClose={() => setMove(null)}
         />
       ) : null}
     </>
@@ -816,8 +830,7 @@ function MoveTasksDialog({
   profiles: Profile[];
   activeProfileId: string;
   count: number;
-  /** Called on cancel, and on success with the id of the removed profile. */
-  onClose: (removedId?: string) => void;
+  onClose: () => void;
 }) {
   const deleteProfile = useAppStore((s) => s.deleteProfile);
   const adoptOrphanedTasks = useAppStore((s) => s.adoptOrphanedTasks);
@@ -838,13 +851,19 @@ function MoveTasksDialog({
     setBusy(true);
     setError(null);
     try {
-      if (remove) await deleteProfile(remove.id, target);
-      else await adoptOrphanedTasks(target);
-      onClose(remove?.id);
-    } catch (e) {
-      // The dialog stays up with the reason: an unfinished move says
-      // what moved and what could not, and confirming again retries
+      // The lists are applied as the backend reports them either way; a
+      // problem keeps the dialog up with the reason — an unfinished move
+      // says what moved and what could not, and confirming again retries
       // the rest.
+      const problem = remove
+        ? await deleteProfile(remove.id, target)
+        : await adoptOrphanedTasks(target);
+      if (problem) {
+        setError(problem);
+        return;
+      }
+      onClose();
+    } catch (e) {
       setError(String(e));
     } finally {
       setBusy(false);

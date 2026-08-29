@@ -118,12 +118,19 @@ export function ProjectEditor({
         <textarea
           className="ec-input ec-projed__instructions"
           aria-label="Project instructions"
+          aria-describedby={
+            instructionBytes > PROJECT_INSTRUCTION_BYTES
+              ? "ec-project-cap"
+              : undefined
+          }
           placeholder="Instructions for every task in this project (optional)"
           value={instructions}
           onChange={(e) => setInstructions(e.target.value)}
         />
         {instructionBytes > PROJECT_INSTRUCTION_BYTES ? (
-          <p className="ec-projed__hint">{INSTRUCTIONS_TRIMMED_HINT}</p>
+          <p id="ec-project-cap" className="ec-projed__hint">
+            {INSTRUCTIONS_TRIMMED_HINT}
+          </p>
         ) : null}
 
         <div className="ec-projed__folders">
