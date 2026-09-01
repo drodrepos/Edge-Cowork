@@ -252,7 +252,12 @@ export function TaskView({
     setBranching({
       sessionId,
       entryId,
-      suggested: defaultBranchTitle(session?.title ?? ""),
+      suggested: defaultBranchTitle(
+        session?.title ?? "",
+        sessions
+          .filter((meta) => meta.parent_session_id === sessionId)
+          .map((meta) => meta.title),
+      ),
     });
   };
 

@@ -31,9 +31,21 @@ export function isBranchPoint(item: {
 /**
  * The title the branch dialog opens with. A branch is named at creation,
  * not derived later — this is only the suggestion the user keeps or
- * replaces.
+ * replaces. `siblingTitles` are the parent's existing branches: a second
+ * branch of the same task is offered "— branch 2", then 3, so two kept
+ * suggestions never read the same in the sidebar (live run, 2026-09-01).
+ * A name the user typed is never touched.
  */
-export function defaultBranchTitle(parentTitle: string): string {
+export function defaultBranchTitle(
+  parentTitle: string,
+  siblingTitles: readonly string[] = [],
+): string {
   const title = parentTitle.trim();
-  return title ? `${title} — branch` : "Branch";
+  const base = title ? `${title} — branch` : "Branch";
+  const taken = new Set(siblingTitles.map((t) => t.trim()));
+  if (!taken.has(base)) return base;
+  for (let n = 2; ; n += 1) {
+    const candidate = `${base} ${n}`;
+    if (!taken.has(candidate)) return candidate;
+  }
 }

@@ -35,4 +35,26 @@ describe("defaultBranchTitle", () => {
   it("stands alone when the parent title is blank", () => {
     expect(defaultBranchTitle("  ")).toBe("Branch");
   });
+
+  it("numbers the suggestion past a sibling that kept it", () => {
+    expect(
+      defaultBranchTitle("Quarterly report", ["Quarterly report — branch"]),
+    ).toBe("Quarterly report — branch 2");
+    expect(
+      defaultBranchTitle("Quarterly report", [
+        "Quarterly report — branch",
+        "Quarterly report — branch 2 ",
+      ]),
+    ).toBe("Quarterly report — branch 3");
+    expect(defaultBranchTitle("  ", ["Branch"])).toBe("Branch 2");
+  });
+
+  it("leaves the plain suggestion when no sibling wears it", () => {
+    expect(
+      defaultBranchTitle("Quarterly report", [
+        "Q3 numbers",
+        "Quarterly report — branch 2",
+      ]),
+    ).toBe("Quarterly report — branch");
+  });
 });
