@@ -20,6 +20,7 @@ import {
   needsCardReload,
   useTaskStore,
 } from "@/stores/taskStore";
+import type { TranscriptItem } from "@/stores/taskStore";
 import {
   ConfirmDialog,
   EmptyState,
@@ -414,27 +415,7 @@ export function TaskView({
 
           {settledItems.map((item) =>
             item.kind === "user" ? (
-              <div
-                key={item.key}
-                className={`ec-msg-group ec-msg-group--user${
-                  item.pending ? " ec-msg-group--queued" : ""
-                }`}
-              >
-                <div className="ec-msg ec-msg--user selectable">
-                  {item.text}
-                </div>
-                {item.pending ? (
-                  <span className="ec-msg__note">Queued</span>
-                ) : null}
-                {/* Copy only — no branch on your own messages: cutting at
-                    one would copy it into the child unanswered, so the
-                    only move left is stacking a second message under it.
-                    The useful cut is always the reply above (live run of
-                    2026-08-23). */}
-                <div className="ec-msg__tools">
-                  <CopyButton text={item.text} label="Copy your message" />
-                </div>
-              </div>
+              <UserMessage key={item.key} item={item} />
             ) : (
               // Same group/tools structure as user messages on purpose: the
               // copy control's reveal CSS then has one branch, not two that
@@ -542,16 +523,7 @@ export function TaskView({
           ) : null}
 
           {waitingItems.map((item) => (
-            <div
-              key={item.key}
-              className="ec-msg-group ec-msg-group--user ec-msg-group--queued"
-            >
-              <div className="ec-msg ec-msg--user selectable">{item.text}</div>
-              <span className="ec-msg__note">Queued</span>
-              <div className="ec-msg__tools">
-                <CopyButton text={item.text} label="Copy your message" />
-              </div>
-            </div>
+            <UserMessage key={item.key} item={item} />
           ))}
 
           {lastRun && !running ? (
@@ -731,6 +703,31 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       className={`ec-msg__tool ec-msg__copy${copied ? " is-copied" : ""}`}
       onClick={() => void copy()}
     />
+  );
+}
+
+/**
+ * One of the user's messages, wherever it sits — in the flow, or below
+ * the streaming reply while it is still queued. One definition for both
+ * places (fix-round review: the two hand copies would have drifted).
+ * Copy only — no branch on your own messages: cutting at one would copy
+ * it into the child unanswered, so the only move left is stacking a
+ * second message under it. The useful cut is always the reply above
+ * (live run of 2026-08-23).
+ */
+function UserMessage({ item }: { item: TranscriptItem }) {
+  return (
+    <div
+      className={`ec-msg-group ec-msg-group--user${
+        item.pending ? " ec-msg-group--queued" : ""
+      }`}
+    >
+      <div className="ec-msg ec-msg--user selectable">{item.text}</div>
+      {item.pending ? <span className="ec-msg__note">Queued</span> : null}
+      <div className="ec-msg__tools">
+        <CopyButton text={item.text} label="Copy your message" />
+      </div>
+    </div>
   );
 }
 

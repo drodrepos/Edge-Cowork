@@ -191,12 +191,13 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
 
     // Blast-radius state for the run in flight. A non-queued user message
     // is a run boundary (queued ones are consumed mid-run); the gate resets
-    // there, so the replayed state must too — but only once a step has
-    // answered that message. Until then nothing has run for it, and the
-    // counters are the previous run's: a message sent to a session the
-    // app crashed out of must not refill the budget a remembered rule had
-    // already spent (queueing unit review: it did, and twenty more writes
-    // went unasked before the pause card).
+    // there, so the replayed state must too. The two halves reset at
+    // different moments, by their safety polarity: "keep approving" ends
+    // at the fresh message itself — a run the app crashed out of must not
+    // lend its resume to the user's next request — while the spent count
+    // holds until a step has answered that message, so the same crash
+    // cannot refill a budget a remembered rule had already used (queueing
+    // unit reviews, both rounds).
     let mut unattended_calls: Vec<ToolCall> = Vec::new();
     let mut bulk_resumed = false;
 
@@ -219,6 +220,9 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     // message a finished step did not see) goes first.
                     flush_held(&mut held, &mut messages, &mut placed);
                     placed.push(&mut messages, id, content, *queued);
+                }
+                if !queued {
+                    bulk_resumed = false;
                 }
             }
             SessionEntry::Assistant {
@@ -254,10 +258,9 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
 
                 // Everything placed since the last step was in this one's
                 // request: answered by it. A fresh message among them is
-                // the run boundary the gate resets at.
+                // the run boundary the spent count resets at.
                 if placed.fresh_since_step {
                     unattended_calls.clear();
-                    bulk_resumed = false;
                     placed.fresh_since_step = false;
                 }
                 for user_id in placed.since_step.drain(..) {
@@ -1311,6 +1314,50 @@ mod tests {
         assert!(
             replay(&answered).unattended_calls.is_empty(),
             "once a step answers the fresh message, the run it started has a fresh budget"
+        );
+    }
+
+    /// "Keep approving" ends at the fresh message itself, while the spent
+    /// count waits for the answering step: a run the app crashed out of
+    /// lends its count to the pause card, never its resume.
+    #[test]
+    fn a_fresh_message_drops_keep_approving_at_once_but_keeps_the_count() {
+        let pause = |id: &str, call_id: &str| {
+            let mut r = request(id, call_id);
+            if let SessionEntry::ApprovalRequest { paused_after, .. } = &mut r {
+                *paused_after = Some(20);
+            }
+            r
+        };
+        let log = vec![
+            user("u1", "tidy the folder"),
+            through(
+                assistant_calls(
+                    "a1",
+                    vec![call("c1", "write_file"), call("c2", "write_file")],
+                ),
+                "u1",
+            ),
+            tool_ok("c1", "write_file"),
+            pause("r2", "c2"),
+            decision("r2", ApprovalOutcome::Approved, false),
+            tool_ok("c2", "write_file"),
+        ];
+        let mid_run = replay(&log);
+        assert!(mid_run.bulk_resumed, "the pause card was approved");
+        assert_eq!(mid_run.unattended_calls.len(), 1);
+
+        let mut after_crash = log.clone();
+        after_crash.push(user("u2", "now clean out the drafts"));
+        let state = replay(&after_crash);
+        assert!(
+            !state.bulk_resumed,
+            "the next request gets its pause card back"
+        );
+        assert_eq!(
+            state.unattended_calls.len(),
+            1,
+            "the count still holds until a step answers the fresh message"
         );
     }
 

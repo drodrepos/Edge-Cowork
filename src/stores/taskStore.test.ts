@@ -1934,6 +1934,72 @@ describe("running a turn", () => {
     await second;
   });
 
+  it("a fresh send waits for the previous drive's settle, not just its return", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    // The first run's command returns, but its settle's log read is slow.
+    const slow = deferred<Transcript>();
+    (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
+    run.resolve("idle");
+    await vi.waitFor(() => expect(api.getTranscript).toHaveBeenCalledTimes(2));
+
+    // A fresh send in that window must not drive until the settle lands:
+    // driven earlier, the settle's `streaming: ""` wiped the new run.
+    (api.runTurn as Mock).mockClear();
+    let emitB: (event: AgentEvent) => void = () => {};
+    const runB = deferred<string>();
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emitB = onEvent;
+      return runB.promise;
+    });
+    const second = useTaskStore.getState().send("again");
+    await vi.waitFor(() =>
+      expect(api.sendMessage).toHaveBeenLastCalledWith("A", "again"),
+    );
+    await Promise.resolve();
+    expect(api.runTurn).not.toHaveBeenCalled();
+
+    slow.resolve(transcript([]));
+    await sending;
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(1));
+    emitB({ type: "textDelta", delta: "second run" });
+    expect(useTaskStore.getState().streaming).toBe("second run");
+    runB.resolve("idle");
+    await second;
+  });
+
+  it("a send waiting on a forgotten task's record is released when that drive returns", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    // A fresh send captures the record and waits on it.
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    const second = useTaskStore.getState().send("again");
+    await vi.waitFor(() =>
+      expect(api.sendMessage).toHaveBeenLastCalledWith("A", "again"),
+    );
+    // The task is deleted while both are in flight: the record goes.
+    useTaskStore.getState().forget("A");
+    (api.runTurn as Mock).mockClear();
+    (api.runTurn as Mock).mockResolvedValue("idle");
+    run.resolve("idle");
+    await sending;
+    // The waiter is released by the first drive's end, not stranded.
+    await second;
+    expect(api.runTurn).toHaveBeenCalledTimes(1);
+  });
+
   it("a message sent while the store shows a run is drawn as queued from the start", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");

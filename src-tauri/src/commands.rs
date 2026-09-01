@@ -204,7 +204,9 @@ pub fn rename_session(
 #[tauri::command]
 pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
     state.cancel_run(&session_id);
-    Ok(state.sessions.delete(&session_id)?)
+    state.sessions.delete(&session_id)?;
+    state.forget_session_lock(&session_id);
+    Ok(())
 }
 
 /// Branch: a new session holding the parent's history up to and including
@@ -400,10 +402,6 @@ async fn drive(
     });
 
     let mut how = Some(how);
-    // The message a post-Stop continuation was started for: each such
-    // continuation needs a NEWER message, so a reply that keeps failing
-    // (a dead model server) cannot loop on the same one.
-    let mut continued_for: Option<String> = None;
     let outcome = loop {
         // The first pass settles the interaction the call is about; every
         // later pass (a message found at the end) just continues.
@@ -444,25 +442,23 @@ async fn drive(
                 }
             }),
             // Parked, or finished inside by a stop or an error: the status
-            // is on disk. A message logged AFTER the stopped or failed
-            // reply landed was sent after the run ended, and was marked
-            // queued only because this claim was still listed: drive on
-            // for it, under a fresh stop handle, rather than release and
-            // leave it queued behind a run that is gone. One queued before
-            // that reply waits for the next send, as a Stop promises.
+            // is on disk. A message sent AFTER the run ended — newer than
+            // the one the engine's finish recorded — was marked queued
+            // only because this claim was still listed: drive on for it
+            // rather than release and leave it queued behind a run that is
+            // gone. Everything the finish already saw waits for the next
+            // send, as a Stop promises; and each finish records anew, so
+            // a reply that keeps failing cannot loop on the same message.
+            // A Stop spent the token: the run drives on under a fresh one,
+            // handed to the run table; an error left it live, and it stays.
             Ok(RunOutcome::Ended(status)) => state.end_run(&claim, || {
-                if status != SessionStatus::Idle {
+                if status != SessionStatus::Idle || runtime.user_sent_after_finish()?.is_none() {
                     return Ok(Some(status));
                 }
-                match runtime.newest_user_after_last_step()? {
-                    Some(id) if continued_for.as_ref() != Some(&id) => {
-                        continued_for = Some(id);
-                        let token = runtime.restart_cancel();
-                        state.renew_token(&claim, token)?;
-                        Ok(None)
-                    }
-                    _ => Ok(Some(status)),
+                if runtime.cancel_token().is_cancelled() {
+                    state.renew_token(&claim, || runtime.restart_cancel())?;
                 }
+                Ok(None)
             }),
             Err(e) => {
                 let _ = state.end_run(&claim, || Ok(Some(SessionStatus::Idle)));

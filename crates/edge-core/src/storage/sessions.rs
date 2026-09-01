@@ -1145,20 +1145,19 @@ impl SessionStore {
         // Only a cut at a reply has messages the reply never saw; a cut
         // at a user message keeps every message before it (the first
         // version dropped them — queueing unit review). One clone and
-        // one replay in the common case: the copy is re-judged only when
-        // the cut actually changed it.
+        // one replay on every path: dropping user messages cannot change
+        // what the child wakes up as (pending and unresolved calls come
+        // from steps, results, and cards alone), so the copy is filtered
+        // in place and the first judgement stands.
         let mut child_entries: Vec<SessionEntry> =
             copied.iter().map(|&i| entries[i].clone()).collect();
-        let mut woken = crate::storage::replay::replay(&child_entries);
+        let woken = crate::storage::replay::replay(&child_entries);
         if matches!(entries[cut], SessionEntry::Assistant { .. })
             && !woken.unanswered_users.is_empty()
         {
-            let unanswered = std::mem::take(&mut woken.unanswered_users);
-            copied.retain(|&i| {
-                !matches!(&entries[i], SessionEntry::User { id, .. } if unanswered.contains(id))
-            });
-            child_entries = copied.iter().map(|&i| entries[i].clone()).collect();
-            woken = crate::storage::replay::replay(&child_entries);
+            let unseen = |e: &SessionEntry| matches!(e, SessionEntry::User { id, .. } if woken.unanswered_users.contains(id));
+            copied.retain(|&i| !unseen(&entries[i]));
+            child_entries.retain(|e| !unseen(e));
         }
         if woken.pending.is_some() || !woken.unresolved_calls.is_empty() {
             return Err(StorageError::BranchUnsettled(entry_id.to_string()));

@@ -218,14 +218,22 @@ interface LiveRun {
   answersThrough: string | null;
   /** The drive that made this record; only it removes it. */
   owner: object;
-  /** Settles when that drive's command has returned and the record is
-      gone — what a fresh send waits for before it drives, so two drives
-      never share one record (queueing unit review: the backend releases
-      its claim before its reply lands, and a send in that window is
-      fresh while the record is still here). */
-  done: Promise<void>;
 }
 const liveRuns = new Map<string, LiveRun>();
+
+/**
+ * Drives in flight, by session: each settles when its drive is entirely
+ * over — the command returned AND its own transcript read applied. A
+ * fresh send waits on this before it drives, so two drives never share
+ * one record and a late settle never wipes the next run's rows
+ * (queueing unit reviews: the backend releases its claim before its
+ * reply lands, so a send in that window is fresh while the previous
+ * drive is still returning; and the run record is removed BEFORE the
+ * settle, so the record cannot be what the send waits on). Settled by
+ * the drive whatever happened, so a task deleted mid-run never leaves a
+ * waiter hanging.
+ */
+const driving = new Map<string, Promise<void>>();
 
 /**
  * Mark the queued items a request has taken as no longer pending: every
@@ -278,6 +286,7 @@ function noteEnding(sessionId: string, patch: Ending): void {
     next test's "already working" refusal. Not for the app. */
 export function forgetRunsForTests(): void {
   liveRuns.clear();
+  driving.clear();
   afterglow.clear();
   forgotten.clear();
   flushScheduled = false;
@@ -584,7 +593,11 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // belongs to a run in flight, and only the drive that made a record
     // removes it (fix-round review).
     const owner = {};
-    let settleDone = () => {};
+    let over = () => {};
+    const inFlight = new Promise<void>((resolve) => {
+      over = resolve;
+    });
+    driving.set(sessionId, inFlight);
     if (!liveRuns.has(sessionId)) {
       liveRuns.set(sessionId, {
         text: "",
@@ -594,9 +607,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         status: "running",
         answersThrough: null,
         owner,
-        done: new Promise<void>((resolve) => {
-          settleDone = resolve;
-        }),
       });
     }
     afterglow.delete(sessionId);
@@ -616,12 +626,19 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       }
       if (isCurrent(sessionId)) set({ error: String(e) });
     } finally {
-      if (liveRuns.get(sessionId)?.owner === owner) {
-        liveRuns.delete(sessionId);
-        settleDone();
-      }
+      if (liveRuns.get(sessionId)?.owner === owner) liveRuns.delete(sessionId);
     }
-    return { ok, sawLog: await settle(sessionId, status) };
+    // The drive is over only once its own read of the log has applied:
+    // a send released any earlier would start a run this settle then
+    // wiped. Released whatever happened, so no waiter is left hanging.
+    let sawLog = false;
+    try {
+      sawLog = await settle(sessionId, status);
+    } finally {
+      over();
+      if (driving.get(sessionId) === inFlight) driving.delete(sessionId);
+    }
+    return { ok, sawLog };
   };
 
   /**
@@ -856,12 +873,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       }
       if (sent.queued) return;
 
-      // A fresh message, but a drive's record may still be here: the
+      // A fresh message, but a drive may still be in flight here: the
       // backend released that run's claim before its reply reached the
-      // drive. Wait for the drive to return rather than start a second
-      // one over its record.
-      const prior = liveRuns.get(sessionId);
-      if (prior) await prior.done;
+      // drive. Wait for that drive to be entirely over rather than start
+      // a second one over its record or under its settle.
+      const prior = driving.get(sessionId);
+      if (prior) await prior;
       await drive(sessionId, (onEvent) => api.runTurn(sessionId, onEvent));
     },
 

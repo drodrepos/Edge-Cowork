@@ -393,9 +393,15 @@ impl AppState {
 
     /// Hand the run table a fresh stop handle for a claim that drives on
     /// after a Stop: the old token is spent, and Stop must still reach the
-    /// run. A claim the table no longer lists (a newer run took the slot)
-    /// changes nothing.
-    pub fn renew_token(&self, claim: &RunGuard, token: CancellationToken) -> AppResult<()> {
+    /// run. The token is minted under the table lock, so a Stop cannot
+    /// land between the mint and the hand-over and cancel a token about
+    /// to be discarded. A claim the table no longer lists (a newer run
+    /// took the slot) mints nothing.
+    pub fn renew_token(
+        &self,
+        claim: &RunGuard,
+        fresh: impl FnOnce() -> CancellationToken,
+    ) -> AppResult<()> {
         let mut table = self
             .running
             .lock()
@@ -403,9 +409,16 @@ impl AppState {
         if let Some(entry) = table.get_mut(&claim.session_id)
             && entry.0 == claim.id
         {
-            entry.1 = token;
+            entry.1 = fresh();
         }
         Ok(())
+    }
+
+    /// Drop a deleted task's lock entry; the map otherwise only grows.
+    pub fn forget_session_lock(&self, session_id: &str) {
+        if let Ok(mut map) = self.locks.lock() {
+            map.remove(session_id);
+        }
     }
 
     /// Cancel an in-flight run. Returns false when nothing was running.
@@ -704,7 +717,8 @@ mod tests {
         let claim = state.register_run(&id, spent.clone()).unwrap();
         spent.cancel();
         let fresh = CancellationToken::new();
-        state.renew_token(&claim, fresh.clone()).unwrap();
+        let handed = fresh.clone();
+        state.renew_token(&claim, move || handed).unwrap();
         assert!(state.cancel_run(&id), "the run is still listed");
         assert!(fresh.is_cancelled(), "Stop reached the renewed token");
 
@@ -715,7 +729,14 @@ mod tests {
         let newer_token = CancellationToken::new();
         let _newer = state.register_run(&id, newer_token.clone()).unwrap();
         let stray = CancellationToken::new();
-        state.renew_token(&claim, stray.clone()).unwrap();
+        let minted = std::cell::Cell::new(false);
+        state
+            .renew_token(&claim, || {
+                minted.set(true);
+                stray.clone()
+            })
+            .unwrap();
+        assert!(!minted.get(), "a lost claim mints nothing");
         assert!(state.cancel_run(&id));
         assert!(newer_token.is_cancelled() && !stray.is_cancelled());
     }
@@ -750,6 +771,17 @@ mod tests {
         release_tx.send(()).unwrap();
         finishing.join().unwrap();
         assert!(!state.appender().append_user(&a, "after").unwrap().queued);
+    }
+
+    #[test]
+    fn a_deleted_task_s_lock_entry_is_dropped() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        state.appender().append_user(&id, "hello").unwrap();
+        assert_eq!(state.locks.lock().unwrap().len(), 1);
+        state.forget_session_lock(&id);
+        assert!(state.locks.lock().unwrap().is_empty());
     }
 
     #[test]

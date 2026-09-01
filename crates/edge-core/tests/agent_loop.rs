@@ -1045,10 +1045,44 @@ async fn acting_on_an_approval_sets_running_before_the_tool_starts() {
 }
 
 /// The host's question after a run ends: was a message sent AFTER the
-/// last step landed? One queued while the reply streamed sits before the
-/// step and waits on purpose; one sent after a Stop is a fresh request.
+/// finish? The finish records the log's newest message; only a newer one
+/// counts. One queued while the reply streamed or a tool ran sits inside
+/// the mark and waits; so does the very message a Stop cut short before
+/// any step landed (the first version re-drove it — fix-round review).
 #[tokio::test]
-async fn a_message_after_the_last_step_is_told_apart_from_one_queued_before_it() {
+async fn only_a_message_newer_than_the_finish_mark_counts_as_sent_after_the_run() {
+    // A Stop before any step: the stopped message is inside the mark.
+    let mut h = Harness::start(
+        vec![MockTurn::text("never requested")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("reorganise the folder").unwrap();
+    h.rt.cancel_token().cancel();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert!(
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::Assistant { .. })),
+        "no step landed"
+    );
+    assert_eq!(h.server.requests().await.len(), 0);
+    assert_eq!(
+        h.rt.user_sent_after_finish().unwrap(),
+        None,
+        "the stopped message is not re-driven"
+    );
+
+    // A message sent after the finish is newer than the mark.
+    h.append(&queued_entry("sent after the stop"));
+    let ids = user_ids(&h.entries());
+    assert_eq!(
+        h.rt.user_sent_after_finish().unwrap().as_deref(),
+        Some(ids[1].as_str())
+    );
+
+    // A message queued while the reply streamed, then a Stop: inside the
+    // mark, so it waits for the next send.
     let mut h = Harness::start(
         vec![MockTurn::slow_text("this reply gets stopped", 60)],
         PermissionMode::AskToMakeChanges,
@@ -1068,21 +1102,62 @@ async fn a_message_after_the_last_step_is_told_apart_from_one_queued_before_it()
     });
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
     side.await.unwrap();
-    assert_eq!(
-        h.rt.newest_user_after_last_step().unwrap(),
-        None,
-        "queued before the stopped step: waits for the next send"
-    );
+    assert_eq!(h.rt.user_sent_after_finish().unwrap(), None);
 
-    h.append(&queued_entry("sent after the stop"));
-    let after = h.rt.newest_user_after_last_step().unwrap();
-    let ids = user_ids(&h.entries());
-    assert_eq!(after.as_deref(), Some(ids[2].as_str()));
-
-    // Driving on needs a live token, and the host gets the new one.
+    // Driving on after a Stop needs a live token, and the host gets it.
     let fresh = h.rt.restart_cancel();
     assert!(!fresh.is_cancelled());
     assert!(!h.rt.cancel_token().is_cancelled());
+}
+
+/// A resolution that fails before its point of no return — here the
+/// decision entry cannot be written — leaves the status parked, as the
+/// log still is; "running" is written only once the decision is on disk.
+#[tokio::test]
+async fn a_failed_resolution_leaves_the_status_parked() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("doc.md").to_string_lossy(), "content": "hello"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    h.rt.send_message("write doc.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    let log = h.log_path();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let failed = h.rt.resolve_approval(None, true, None, false).await;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(failed.is_err(), "the decision could not be written");
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::AwaitingApproval,
+        "the card is still open, on disk as in the log"
+    );
+
+    // The retry goes through, and running is written on the way.
+    h.drain_events();
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(h.drain_events().iter().any(|e| matches!(
+        e,
+        AgentEvent::TaskState {
+            state: SessionStatus::Running
+        }
+    )));
 }
 
 /// A crash mid-run, then the user's next message: the budget a

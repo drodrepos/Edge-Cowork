@@ -241,6 +241,15 @@ pub struct SessionRuntime {
     orphaned_calls: Vec<ToolCall>,
     plan: Option<PlanArgs>,
     run_start: Option<Instant>,
+    /// Recorded by [`Self::finish_run`]: the newest user message in the
+    /// log at the moment the run ended (`Some(None)` when there was none;
+    /// `None` when no finish has been recorded, or its log read failed).
+    /// The host compares the log's newest user message against this to
+    /// tell a message sent after the run ended from one queued before —
+    /// a fact recorded here, at the finish, never reconstructed from log
+    /// position (the first version did, and a Stop before any step
+    /// re-drove the stopped message; fix-round review).
+    finish_mark: Option<Option<String>>,
     run_actions: u32,
 }
 
@@ -283,6 +292,7 @@ impl SessionRuntime {
             orphaned_calls: Vec::new(),
             plan: None,
             run_start: None,
+            finish_mark: None,
             run_actions: 0,
         }
     }
@@ -505,21 +515,19 @@ impl SessionRuntime {
         Ok(turn_needed(&replay::replay(&entries)))
     }
 
-    /// The newest user message logged after the run's last step, in log
-    /// order — one sent after a stopped or failed reply landed, as opposed
-    /// to one queued while it streamed (logged before it, and waiting on
-    /// purpose). The host drives on for such a message rather than leave
-    /// it queued behind a run that has ended.
-    pub fn newest_user_after_last_step(&self) -> Result<Option<String>, RuntimeError> {
-        let entries = self.store.entries(&self.meta.id)?;
-        let last_step = entries
-            .iter()
-            .rposition(|e| matches!(e, SessionEntry::Assistant { .. }))
-            .map_or(0, |i| i + 1);
-        Ok(entries[last_step..].iter().rev().find_map(|e| match e {
-            SessionEntry::User { id, .. } => Some(id.clone()),
-            _ => None,
-        }))
+    /// A user message sent after this run ended: the log's newest user
+    /// message when it differs from the one the finish recorded. Such a
+    /// message was marked queued only because the run's claim was still
+    /// listed, so the host drives on for it. Anything the finish already
+    /// saw — queued while the reply streamed or a tool ran, or the very
+    /// message a Stop cut short — waits for the next send, as a Stop
+    /// promises. `None` also when no finish was recorded.
+    pub fn user_sent_after_finish(&self) -> Result<Option<String>, RuntimeError> {
+        let Some(mark) = &self.finish_mark else {
+            return Ok(None);
+        };
+        let newest = newest_user_id(&self.store.entries(&self.meta.id)?);
+        Ok(if newest != *mark { newest } else { None })
     }
 
     /// Install a fresh cancellation token for a run the host drives on
@@ -591,6 +599,14 @@ impl SessionRuntime {
     /// for the next one. Public for the host's locked finish (see
     /// [`Self::run_until_quiet`]).
     pub fn finish_run(&mut self) -> Result<SessionStatus, RuntimeError> {
+        // The mark first: a message appended after this read is one the
+        // run ended without, whatever else happens below. A failed read
+        // leaves no mark, and the host then never drives on.
+        self.finish_mark = self
+            .store
+            .entries(&self.meta.id)
+            .ok()
+            .map(|entries| newest_user_id(&entries));
         self.set_status(SessionStatus::Idle)?;
         if let Some(start) = self.run_start.take() {
             self.emit(AgentEvent::TurnFinished {
@@ -1538,13 +1554,6 @@ impl SessionRuntime {
                 .into(),
             ));
         };
-        // Executing again: the status says so from here, not from the next
-        // model turn. A quit while the approved tool ran left the meta
-        // parked over a settled log, and every later send queued behind a
-        // card that no longer existed (queueing unit review). Should the
-        // card fail to consume below, the log still holds it open and a
-        // rebuilt runtime reads the park from there.
-        self.set_status(SessionStatus::Running)?;
         // The one lookup this resolution needs: the degradation checks,
         // the forfeit bookkeeping, and the execution all speak about the
         // same call.
@@ -1878,6 +1887,14 @@ impl SessionRuntime {
             });
             return Err(e.into());
         }
+        // The decision is on disk and nothing below hands the card back:
+        // executing again, and the status says so from here rather than
+        // from the next model turn. A quit while the approved tool ran
+        // used to leave the meta parked over a settled log, and every
+        // later send queued behind a card that no longer existed; written
+        // any earlier, a resolution that failed its checks left "running"
+        // over a card still open (queueing unit reviews, both rounds).
+        self.set_status(SessionStatus::Running)?;
         let ApprovalCard {
             call,
             remaining,
@@ -2151,8 +2168,6 @@ impl SessionRuntime {
                 .into(),
             ));
         };
-        // Executing again from here (see resolve_approval_step).
-        self.set_status(SessionStatus::Running)?;
         let result = match answers {
             Some(a) => json!({"answers": a}),
             None => {
@@ -2167,6 +2182,9 @@ impl SessionRuntime {
             self.pending = Some(Pending::Question { call, remaining });
             return Err(e);
         }
+        // The answer is on disk: executing again from here (see
+        // resolve_approval_step).
+        self.set_status(SessionStatus::Running)?;
 
         let outcome = self.dispatch_calls(remaining).await?;
         self.carry_on(outcome).await
@@ -2238,6 +2256,14 @@ impl SessionRuntime {
             None => self.run_until_quiet().await,
         }
     }
+}
+
+/// The newest user message in a log, by entry id.
+fn newest_user_id(entries: &[SessionEntry]) -> Option<String> {
+    entries.iter().rev().find_map(|e| match e {
+        SessionEntry::User { id, .. } => Some(id.clone()),
+        _ => None,
+    })
 }
 
 /// Anything left for the model to react to? User input, or fresh tool
