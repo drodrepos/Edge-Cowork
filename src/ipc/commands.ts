@@ -22,9 +22,9 @@ import type {
   Project,
   ProjectsListing,
   SentMessage,
-  SessionEntry,
   SessionMeta,
   SessionStatus,
+  Transcript,
 } from "./types";
 
 export const getBootstrap = () => invoke<Bootstrap>("get_bootstrap");
@@ -63,7 +63,7 @@ export const branchSession = (
 ) => invoke<SessionMeta>("branch_session", { sessionId, entryId, title });
 
 export const getTranscript = (sessionId: string) =>
-  invoke<SessionEntry[]>("get_transcript", { sessionId });
+  invoke<Transcript>("get_transcript", { sessionId });
 
 // -- runs
 

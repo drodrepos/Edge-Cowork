@@ -450,11 +450,16 @@ impl SessionRuntime {
         Ok(())
     }
 
-    /// Append a user message. Queued if a run is in flight or parked; the
-    /// message joins the next model turn either way (the log tail IS the
-    /// queue — it survives restarts).
+    /// Append a user message — the tests' path; the app appends through
+    /// its own appender. The rule is the app's: queued when a card is
+    /// parked (a run in flight cannot be asked, since this takes `&mut
+    /// self`); anything else, an interrupted run included, is a fresh
+    /// message that starts a run.
     pub fn send_message(&mut self, content: &str) -> Result<(), RuntimeError> {
-        let queued = self.status != SessionStatus::Idle;
+        let queued = matches!(
+            self.status,
+            SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
+        );
         self.store.append(
             &self.meta.id,
             &SessionEntry::User {
@@ -500,6 +505,31 @@ impl SessionRuntime {
         Ok(turn_needed(&replay::replay(&entries)))
     }
 
+    /// The newest user message logged after the run's last step, in log
+    /// order — one sent after a stopped or failed reply landed, as opposed
+    /// to one queued while it streamed (logged before it, and waiting on
+    /// purpose). The host drives on for such a message rather than leave
+    /// it queued behind a run that has ended.
+    pub fn newest_user_after_last_step(&self) -> Result<Option<String>, RuntimeError> {
+        let entries = self.store.entries(&self.meta.id)?;
+        let last_step = entries
+            .iter()
+            .rposition(|e| matches!(e, SessionEntry::Assistant { .. }))
+            .map_or(0, |i| i + 1);
+        Ok(entries[last_step..].iter().rev().find_map(|e| match e {
+            SessionEntry::User { id, .. } => Some(id.clone()),
+            _ => None,
+        }))
+    }
+
+    /// Install a fresh cancellation token for a run the host drives on
+    /// after a Stop, and hand it back so the host's run table holds the
+    /// live one.
+    pub fn restart_cancel(&mut self) -> CancellationToken {
+        self.cancel = CancellationToken::new();
+        self.cancel.clone()
+    }
+
     /// Drive the loop until the log has nothing left for the model, or the
     /// session parks or stops. A quiet log is not yet a finished run: a
     /// message can land between the loop's last read and the finish, so
@@ -518,10 +548,16 @@ impl SessionRuntime {
         if self.run_start.is_none() {
             self.run_start = Some(Instant::now());
         }
-        // A Stop only ends the run it interrupted; the next one starts with a
-        // live token, or every later turn would abort before reading a byte.
+        // A Stop ends the run, wherever it landed. The token is only
+        // watched while a reply streams, so a Stop pressed during a tool
+        // arrives here, after the tool: the run ends now instead of going
+        // on to the next request. The token is never replaced in place —
+        // the host's run table holds a clone, and a swap left Stop dead
+        // for the rest of the drive (queueing unit review). A new run gets
+        // a new runtime, or the host installs a fresh token itself
+        // (`restart_cancel`).
         if self.cancel.is_cancelled() {
-            self.cancel = CancellationToken::new();
+            return Ok(RunOutcome::Ended(self.finish_run()?));
         }
 
         // Finish anything a crash left dispatched-but-unexecuted before
@@ -1502,6 +1538,13 @@ impl SessionRuntime {
                 .into(),
             ));
         };
+        // Executing again: the status says so from here, not from the next
+        // model turn. A quit while the approved tool ran left the meta
+        // parked over a settled log, and every later send queued behind a
+        // card that no longer existed (queueing unit review). Should the
+        // card fail to consume below, the log still holds it open and a
+        // rebuilt runtime reads the park from there.
+        self.set_status(SessionStatus::Running)?;
         // The one lookup this resolution needs: the degradation checks,
         // the forfeit bookkeeping, and the execution all speak about the
         // same call.
@@ -2108,6 +2151,8 @@ impl SessionRuntime {
                 .into(),
             ));
         };
+        // Executing again from here (see resolve_approval_step).
+        self.set_status(SessionStatus::Running)?;
         let result = match answers {
             Some(a) => json!({"answers": a}),
             None => {

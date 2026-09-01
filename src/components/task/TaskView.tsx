@@ -31,6 +31,7 @@ import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
 import { composerState } from "./composerState";
+import { splitTrailingPending } from "./transcriptLayout";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import "./TaskView.css";
@@ -126,15 +127,15 @@ export function TaskView({
     liveActions,
   );
   // A queued message no request has taken yet is shown where the model
-  // will meet it: below whatever is streaming now. The store's markers
-  // decide, so a message moves up into the flow the moment a request
-  // holds it.
-  const settledItems = shownItems.filter((item) => !item.pending);
-  const waitingItems = shownItems.filter((item) => item.pending);
+  // will meet it: the trailing ones below whatever is streaming now, an
+  // earlier one in its place. The store's markers decide, so a message
+  // moves up into the flow the moment a request holds it.
+  const { settled: settledItems, waiting: waitingItems } =
+    splitTrailingPending(shownItems);
   const composer = composerState({
     status,
     parked,
-    waiting: waitingItems.length,
+    waiting: shownItems.filter((item) => item.pending).length,
   });
 
   // Opening a task restores its own draft and starts at the bottom.
@@ -413,10 +414,18 @@ export function TaskView({
 
           {settledItems.map((item) =>
             item.kind === "user" ? (
-              <div key={item.key} className="ec-msg-group ec-msg-group--user">
+              <div
+                key={item.key}
+                className={`ec-msg-group ec-msg-group--user${
+                  item.pending ? " ec-msg-group--queued" : ""
+                }`}
+              >
                 <div className="ec-msg ec-msg--user selectable">
                   {item.text}
                 </div>
+                {item.pending ? (
+                  <span className="ec-msg__note">Queued</span>
+                ) : null}
                 {/* Copy only — no branch on your own messages: cutting at
                     one would copy it into the child unanswered, so the
                     only move left is stacking a second message under it.

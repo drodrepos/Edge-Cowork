@@ -13,6 +13,7 @@ import type {
   SentMessage,
   SessionEntry,
   SessionStatus,
+  Transcript,
 } from "@/ipc/types";
 
 vi.mock("@/ipc/commands", () => ({
@@ -41,6 +42,14 @@ globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
   cb(0);
   return 0;
 }) as typeof globalThis.requestAnimationFrame;
+
+/** What the transcript command returns: the log, and the engine's own
+    account of which step answered each message. Tests that do not care
+    about queued placement pass the entries alone. */
+const transcript = (
+  entries: Array<SessionEntry | Record<string, unknown>>,
+  answered: Record<string, string> = {},
+): Transcript => ({ entries: entries as SessionEntry[], answered });
 
 /** The backend's reply to a message that starts a run. */
 let sentSeq = 0;
@@ -122,6 +131,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   useTaskStore.getState().clear();
   forgetRunsForTests();
+  sentSeq = 0;
 });
 
 describe("toItems", () => {
@@ -326,61 +336,49 @@ describe("toItems", () => {
     expect(items).toHaveLength(1);
     expect(items[0].kind).toBe("user");
   });
-  it("places a queued message the step never saw after the step, still pending", () => {
-    const items = toItems([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 3,
-        content: "Written.",
-        model: "m",
-        interrupted: false,
-        answers_through: "u1",
-      },
-    ]);
+  it("draws a queued message the step never saw after that step, still pending", () => {
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 3,
+          content: "Written.",
+          model: "m",
+          interrupted: false,
+        },
+      ],
+      { u1: "a1" },
+    );
     expect(items.map((i) => i.key)).toEqual(["u1", "a1", "u2"]);
     expect(items[2]).toMatchObject({ queued: true, pending: true });
     expect(items[0].pending).toBeUndefined();
   });
 
-  it("keeps a queued message the step saw before it, no longer pending", () => {
-    const items = toItems([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 3,
-        content: "Written, with a title.",
-        model: "m",
-        interrupted: false,
-        answers_through: "u2",
-      },
-    ]);
+  it("draws a queued message right before the step the engine says answered it", () => {
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 3,
+          content: "Written, with a title.",
+          model: "m",
+          interrupted: false,
+        },
+      ],
+      { u1: "a1", u2: "a1" },
+    );
     expect(items.map((i) => i.key)).toEqual(["u1", "u2", "a1"]);
     expect(items[1]).toMatchObject({ queued: true, pending: false });
   });
 
-  it("reads a step without a marker as having seen everything before it", () => {
-    const items = toItems([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 3,
-        content: "Written.",
-        model: "m",
-        interrupted: false,
-      },
-    ]);
-    expect(items.map((i) => i.key)).toEqual(["u1", "u2", "a1"]);
-    expect(items[1].pending).toBe(false);
-  });
-
-  it("a fresh message after a stop follows what was queued behind it, and a later step takes both", () => {
+  it("keeps a fresh message in place, and a queued one after the last step before it", () => {
+    // After a Stop, then a fresh message: the queued one stays above it.
     const log: SessionEntry[] = [
       { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
       { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
@@ -391,65 +389,82 @@ describe("toItems", () => {
         content: "Writ",
         model: "m",
         interrupted: true,
-        answers_through: "u1",
       },
       { t: "user", id: "u3", ts: 4, content: "never mind", queued: false },
     ];
-    const stopped = toItems(log);
+    const stopped = toItems(log, { u1: "a1" });
     expect(stopped.map((i) => i.key)).toEqual(["u1", "a1", "u2", "u3"]);
     expect(stopped[2].pending).toBe(true);
     expect(stopped[3].pending).toBeUndefined();
 
-    const answered = toItems([
-      ...log,
-      {
-        t: "assistant",
-        id: "a2",
-        ts: 5,
-        content: "Dropped the title.",
-        model: "m",
-        interrupted: false,
-        answers_through: "u3",
-      },
-    ]);
+    const answered = toItems(
+      [
+        ...log,
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 5,
+          content: "Dropped the title.",
+          model: "m",
+          interrupted: false,
+        },
+      ],
+      { u1: "a1", u2: "a2", u3: "a2" },
+    );
     expect(answered.map((i) => i.key)).toEqual(["u1", "a1", "u2", "u3", "a2"]);
     expect(answered[2].pending).toBe(false);
   });
 
-  it("an unseen queued message follows the step's actions, and a marker naming an older message takes nothing", () => {
-    const items = toItems([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 3,
-        content: null,
-        tool_calls: [{ id: "c1", name: "write_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-        answers_through: "u1",
-      },
-      {
-        t: "tool",
-        call_id: "c1",
-        ts: 4,
-        name: "write_file",
-        status: "ok",
-        result: {},
-      },
-      {
-        t: "assistant",
-        id: "a2",
-        ts: 5,
-        content: "Written.",
-        model: "m",
-        interrupted: false,
-        answers_through: "u1",
-      },
-    ]);
+  it("an unanswered queued message follows the last step, actions and all", () => {
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 3,
+          content: null,
+          tool_calls: [{ id: "c1", name: "write_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        {
+          t: "tool",
+          call_id: "c1",
+          ts: 4,
+          name: "write_file",
+          status: "ok",
+          result: {},
+        },
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 5,
+          content: "Written.",
+          model: "m",
+          interrupted: false,
+        },
+      ],
+      { u1: "a1" },
+    );
     expect(items.map((i) => i.key)).toEqual(["u1", "a1", "a2", "u2"]);
     expect(items[3].pending).toBe(true);
+  });
+
+  it("a queued message logged after the last step stays where it is", () => {
+    // Typed while a card was up: nothing to move past.
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write a.md"),
+        { t: "user", id: "u2", ts: 4, content: "and a footer", queued: true },
+      ],
+      { u1: "a1" },
+    );
+    expect(items.map((i) => i.key)).toEqual(["u1", "a1", "u2"]);
+    expect(items[2].pending).toBe(true);
   });
 });
 
@@ -592,38 +607,44 @@ describe("open", () => {
     // result only after: while an approved slow tool runs, the request
     // has no result yet but is answered — reopening must not offer the
     // card again (fifth review).
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      assistantWithCall("a1", "c1"),
-      approvalRequest("r1", "c1", "Write report.md"),
-      {
-        t: "approval_decision",
-        request_id: "r1",
-        ts: 2,
-        decision: "approved",
-        remember: false,
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+        {
+          t: "approval_decision",
+          request_id: "r1",
+          ts: 2,
+          decision: "approved",
+          remember: false,
+        },
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingApproval).toBeNull();
     expect(useTaskStore.getState().status).toBe("idle");
   });
 
   it("discards a slow read when a newer session has been opened", async () => {
-    const slow = deferred<SessionEntry[]>();
+    const slow = deferred<Transcript>();
     (api.getTranscript as Mock)
       .mockImplementationOnce(() => slow.promise)
-      .mockResolvedValueOnce([
-        { t: "user", id: "b1", ts: 1, content: "from B", queued: false },
-      ]);
+      .mockResolvedValueOnce(
+        transcript([
+          { t: "user", id: "b1", ts: 1, content: "from B", queued: false },
+        ]),
+      );
 
     const first = useTaskStore.getState().open("A");
     await useTaskStore.getState().open("B");
 
     // A's read now lands, late.
-    slow.resolve([
-      { t: "user", id: "a1", ts: 1, content: "from A", queued: false },
-    ]);
+    slow.resolve(
+      transcript([
+        { t: "user", id: "a1", ts: 1, content: "from A", queued: false },
+      ]),
+    );
     await first;
 
     expect(useTaskStore.getState().sessionId).toBe("B");
@@ -635,24 +656,28 @@ describe("open", () => {
   it("clear() closes the view and discards the closed task's late read", async () => {
     // Home (the brand mark) closes whatever is open; a transcript read
     // still in flight for it must not land on the empty screen.
-    const slow = deferred<SessionEntry[]>();
+    const slow = deferred<Transcript>();
     (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
     const opening = useTaskStore.getState().open("A");
     useTaskStore.getState().clear();
-    slow.resolve([
-      { t: "user", id: "a1", ts: 1, content: "from A", queued: false },
-    ]);
+    slow.resolve(
+      transcript([
+        { t: "user", id: "a1", ts: 1, content: "from A", queued: false },
+      ]),
+    );
     await opening;
     expect(useTaskStore.getState().sessionId).toBeNull();
     expect(useTaskStore.getState().items).toEqual([]);
   });
 
   it("restores a parked approval card from the log", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      assistantWithCall("a1", "c1"),
-      approvalRequest("r1", "c1", "Write report.md"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -664,28 +689,30 @@ describe("open", () => {
   it("restores a parked escalation card with its boundary", async () => {
     // Quitting on an escalation card must bring back the same visibly
     // special card — the lifted boundary and its reason included.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "run it", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [{ id: "c1", name: "run_command", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      {
-        t: "approval_request",
-        ts: 3,
-        id: "r1",
-        call_id: "c1",
-        tool: "run_command",
-        summary: "Run: echo hi",
-        risk: "shell",
-        escalation: 'a sandbox path cannot be safely quoted: /g/he"llo',
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "run it", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [{ id: "c1", name: "run_command", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        {
+          t: "approval_request",
+          ts: 3,
+          id: "r1",
+          call_id: "c1",
+          tool: "run_command",
+          summary: "Run: echo hi",
+          risk: "shell",
+          escalation: 'a sandbox path cannot be safely quoted: /g/he"llo',
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -697,11 +724,19 @@ describe("open", () => {
   it("restores a parked blast-radius pause card with its count", async () => {
     // Quitting on the pause card must bring the same card back — including
     // the batch size, and without the "Always allow" the rule already has.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write them all", queued: false },
-      assistantWithCall("a1", "c1"),
-      { ...approvalRequest("r1", "c1", "Write file21.md"), paused_after: 20 },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "user",
+          id: "u1",
+          ts: 1,
+          content: "write them all",
+          queued: false,
+        },
+        assistantWithCall("a1", "c1"),
+        { ...approvalRequest("r1", "c1", "Write file21.md"), paused_after: 20 },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -713,13 +748,15 @@ describe("open", () => {
   it("restores the newer card when a call id repeats", async () => {
     // The engine parks on the second request; the UI must show its card
     // rather than treating the first call's result as an answer.
-    (api.getTranscript as Mock).mockResolvedValue([
-      assistantWithCall("a1", "c1"),
-      approvalRequest("r1", "c1", "Write first.md"),
-      toolResult("c1", "write_file"),
-      assistantWithCall("a2", "c1"),
-      approvalRequest("r2", "c1", "Write second.md"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write first.md"),
+        toolResult("c1", "write_file"),
+        assistantWithCall("a2", "c1"),
+        approvalRequest("r2", "c1", "Write second.md"),
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -732,16 +769,18 @@ describe("open", () => {
     // degrades at approve time (a swept baseline, a failed re-take). The
     // later request for the same still-open call carries the warning; a
     // relaunch must restore THAT card, not the clean-looking original.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      assistantWithCall("a1", "c1"),
-      approvalRequest("r1", "c1", "Write report.md"),
-      {
-        ...approvalRequest("r2", "c1", "Write report.md"),
-        backup_error: "its earlier backup was cleared or expired",
-        backup_rearm: true,
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+        {
+          ...approvalRequest("r2", "c1", "Write report.md"),
+          backup_error: "its earlier backup was cleared or expired",
+          backup_rearm: true,
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -756,14 +795,16 @@ describe("open", () => {
     // Pre-release log policy (2026-08-11): no meaning is inferred from an
     // absent field; approving such a card runs bare, and protection
     // re-arms behind the NEXT card — the safe direction.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      assistantWithCall("a1", "c1"),
-      {
-        ...approvalRequest("r1", "c1", "Write report.md"),
-        backup_error: "could not back up",
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        {
+          ...approvalRequest("r1", "c1", "Write report.md"),
+          backup_error: "could not back up",
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingApproval?.backupRearm).toBe(false);
@@ -772,35 +813,37 @@ describe("open", () => {
   it("restores a parked question card from the log", async () => {
     // The engine parks on ask_user and the frontend rebuilt only approvals,
     // so the session reopened looking idle with no way to answer.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "help me", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          {
-            id: "q1",
-            name: "ask_user",
-            arguments: {
-              questions: [
-                {
-                  question: "Which format?",
-                  header: "Format",
-                  options: [
-                    { label: "PDF", description: "Portable" },
-                    { label: "DOCX", description: "Editable" },
-                  ],
-                },
-              ],
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "help me", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            {
+              id: "q1",
+              name: "ask_user",
+              arguments: {
+                questions: [
+                  {
+                    question: "Which format?",
+                    header: "Format",
+                    options: [
+                      { label: "PDF", description: "Portable" },
+                      { label: "DOCX", description: "Editable" },
+                    ],
+                  },
+                ],
+              },
             },
-          },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+          ],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -817,36 +860,38 @@ describe("open", () => {
     // A flat id set treated the question as answered: the task reopened idle
     // with no card while the backend was still awaiting_answer, so the
     // question could never be answered at all.
-    (api.getTranscript as Mock).mockResolvedValue([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          { id: "c1", name: "read_file", arguments: {} },
-          {
-            id: "c1",
-            name: "ask_user",
-            arguments: {
-              questions: [
-                {
-                  question: "Which format?",
-                  header: "Format",
-                  options: [
-                    { label: "PDF", description: "Portable" },
-                    { label: "DOCX", description: "Editable" },
-                  ],
-                },
-              ],
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            { id: "c1", name: "read_file", arguments: {} },
+            {
+              id: "c1",
+              name: "ask_user",
+              arguments: {
+                questions: [
+                  {
+                    question: "Which format?",
+                    header: "Format",
+                    options: [
+                      { label: "PDF", description: "Portable" },
+                      { label: "DOCX", description: "Editable" },
+                    ],
+                  },
+                ],
+              },
             },
-          },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-    ]);
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -859,22 +904,24 @@ describe("open", () => {
   it("keeps an approval parked when a sibling call shares its id", async () => {
     // Same class, approval side: the ungated read's result answers the read,
     // not the gated write the request was about.
-    (api.getTranscript as Mock).mockResolvedValue([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          { id: "c1", name: "read_file", arguments: {} },
-          { id: "c1", name: "write_file", arguments: {} },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-      approvalRequest("r1", "c1", "Write report.md"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            { id: "c1", name: "read_file", arguments: {} },
+            { id: "c1", name: "write_file", arguments: {} },
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+        approvalRequest("r1", "c1", "Write report.md"),
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
@@ -886,34 +933,36 @@ describe("open", () => {
     // The engine's validator (AskUserArgs::validate) does not require option
     // labels to be non-empty. Being stricter here discarded a payload the
     // engine had parked on: card gone, backend still waiting.
-    (api.getTranscript as Mock).mockResolvedValue([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          {
-            id: "q1",
-            name: "ask_user",
-            arguments: {
-              questions: [
-                {
-                  question: "Which format?",
-                  header: "Format",
-                  options: [
-                    { label: "", description: "Portable" },
-                    { label: "DOCX", description: "Editable" },
-                  ],
-                },
-              ],
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            {
+              id: "q1",
+              name: "ask_user",
+              arguments: {
+                questions: [
+                  {
+                    question: "Which format?",
+                    header: "Format",
+                    options: [
+                      { label: "", description: "Portable" },
+                      { label: "DOCX", description: "Editable" },
+                    ],
+                  },
+                ],
+              },
             },
-          },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+          ],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("awaiting_answer");
@@ -924,31 +973,33 @@ describe("open", () => {
     // Rebuilding from the log skips the engine's validator, so a payload it
     // would have rejected — here a question with one option and no text —
     // must not become a card the user cannot meaningfully answer.
-    (api.getTranscript as Mock).mockResolvedValue([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          {
-            id: "q1",
-            name: "ask_user",
-            arguments: {
-              questions: [
-                {
-                  question: "",
-                  header: "",
-                  options: [{ label: "", description: "" }],
-                },
-              ],
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            {
+              id: "q1",
+              name: "ask_user",
+              arguments: {
+                questions: [
+                  {
+                    question: "",
+                    header: "",
+                    options: [{ label: "", description: "" }],
+                  },
+                ],
+              },
             },
-          },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+          ],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingQuestions).toBeNull();
@@ -956,20 +1007,22 @@ describe("open", () => {
   });
 
   it("treats an answered question as settled", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          { id: "q1", name: "ask_user", arguments: { questions: [] } },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("q1", "ask_user"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            { id: "q1", name: "ask_user", arguments: { questions: [] } },
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("q1", "ask_user"),
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("idle");
@@ -977,39 +1030,41 @@ describe("open", () => {
   });
 
   it("marks a pending deletion as destructive and not rememberable", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: null,
-        tool_calls: [
-          {
-            id: "c1",
-            name: "delete_path",
-            arguments: { paths: ["/g/old.md", "/g/drafts"], reason: "stale" },
-          },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-      {
-        t: "approval_request",
-        ts: 0,
-        id: "r1",
-        call_id: "c1",
-        tool: "delete_path",
-        summary: "Move 2 items to Trash",
-        risk: "delete",
-        trash_detail: {
-          reason: "stale",
-          items: [
-            { path: "/g/old.md", kind: "file", bytes: 10 },
-            { path: "/g/drafts", kind: "folder", bytes: 5, items: 2 },
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            {
+              id: "c1",
+              name: "delete_path",
+              arguments: { paths: ["/g/old.md", "/g/drafts"], reason: "stale" },
+            },
           ],
+          model: "m",
+          interrupted: false,
         },
-      },
-    ]);
+        {
+          t: "approval_request",
+          ts: 0,
+          id: "r1",
+          call_id: "c1",
+          tool: "delete_path",
+          summary: "Move 2 items to Trash",
+          risk: "delete",
+          trash_detail: {
+            reason: "stale",
+            items: [
+              { path: "/g/old.md", kind: "file", bytes: 10 },
+              { path: "/g/drafts", kind: "folder", bytes: 5, items: 2 },
+            ],
+          },
+        },
+      ]),
+    );
 
     await useTaskStore.getState().open("A");
     const pending = useTaskStore.getState().pendingApproval;
@@ -1036,7 +1091,7 @@ describe("running a turn", () => {
   // Fifth review (engine-marker round).
 
   it("a marker for a step the view already shows takes effect at once", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1065,28 +1120,30 @@ describe("running a turn", () => {
     useTaskStore.getState().clear();
 
     // The read lands between the engine's append of a2 and its marker.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "step one",
-        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-      {
-        t: "assistant",
-        id: "a2",
-        ts: 3,
-        content: " step two",
-        tool_calls: [],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "step one",
+          tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 3,
+          content: " step two",
+          tool_calls: [],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
     await useTaskStore.getState().open("A");
     emit({ type: "stepPersisted", entryId: "a2" });
     expect(useTaskStore.getState().streaming).toBe("");
@@ -1096,7 +1153,7 @@ describe("running a turn", () => {
   });
 
   it("a refused duplicate drive leaves no ending behind", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     const run = deferred<string>();
     (api.sendMessage as Mock).mockResolvedValue(fresh());
@@ -1147,7 +1204,7 @@ describe("running a turn", () => {
       },
       approvalRequest("r1", "c1", "Write report.md"),
     ];
-    (api.getTranscript as Mock).mockResolvedValue(parked);
+    (api.getTranscript as Mock).mockResolvedValue(transcript(parked));
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingApproval?.requestId).toBe("r1");
 
@@ -1184,19 +1241,21 @@ describe("running a turn", () => {
     });
     useTaskStore.getState().clear();
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      ...parked,
-      toolResult("c1", "write_file"),
-      {
-        t: "assistant",
-        id: "a2",
-        ts: 3,
-        content: "Written. Now the tests.",
-        tool_calls: [{ id: "c2", name: "run_command", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        ...parked,
+        toolResult("c1", "write_file"),
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 3,
+          content: "Written. Now the tests.",
+          tool_calls: [{ id: "c2", name: "run_command", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
     await useTaskStore.getState().open("A");
     const state = useTaskStore.getState();
     expect(state.items.map((i) => i.text)).toEqual([
@@ -1213,7 +1272,7 @@ describe("running a turn", () => {
   });
 
   it("a running call that reuses a finished call's id stays on screen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1250,19 +1309,21 @@ describe("running a turn", () => {
     useTaskStore.getState().clear();
 
     // The snapshot predates the second step.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "reading",
-        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "reading",
+          tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().streaming).toBe(" writing");
     {
@@ -1276,7 +1337,7 @@ describe("running a turn", () => {
   });
 
   it("an ending hidden by a failed read waits for the next open", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1299,15 +1360,17 @@ describe("running a turn", () => {
     (api.getTranscript as Mock).mockRejectedValueOnce(new Error("locked"));
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().error).toContain("locked");
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().error).toBe("the model refused the request");
   });
 
   it("forget() drops the run record too, so a cancelled run leaves no ending", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     (api.sendMessage as Mock).mockResolvedValue(fresh());
     let cancel: (e: Error) => void = () => {};
@@ -1333,7 +1396,7 @@ describe("running a turn", () => {
   // what a reopened view already shows.
 
   it("a step ended by a rejected call is not painted twice on reopen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1351,19 +1414,21 @@ describe("running a turn", () => {
     emit({ type: "textDelta", delta: " Trying again." });
     useTaskStore.getState().clear();
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "I'll check the folder.",
-        tool_calls: [{ id: "x1", name: "nope", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("x1", "nope", "error"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "I'll check the folder.",
+          tool_calls: [{ id: "x1", name: "nope", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("x1", "nope", "error"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().streaming).toBe(" Trying again.");
     run.resolve("idle");
@@ -1371,7 +1436,7 @@ describe("running a turn", () => {
   });
 
   it("a rejected command's ending shows once, not on every reopen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockRejectedValue(new Error("channel closed"));
@@ -1379,18 +1444,20 @@ describe("running a turn", () => {
     useTaskStore.getState().clear();
     await sending;
     // The turn did land; the IPC promise is what failed.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "done",
-        tool_calls: [],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "done",
+          tool_calls: [],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().error).toContain("channel closed");
     await useTaskStore.getState().open("A");
@@ -1398,7 +1465,7 @@ describe("running a turn", () => {
   });
 
   it("a fresher read failure is not masked by an old ending", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1420,7 +1487,7 @@ describe("running a turn", () => {
   });
 
   it("reloading after a failed read reconciles the run instead of painting it twice", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1452,19 +1519,21 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().streaming).toBe("step one step two");
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "step one",
-        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "step one",
+          tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+      ]),
+    );
     await useTaskStore.getState().reloadCard();
     expect(useTaskStore.getState().streaming).toBe(" step two");
     {
@@ -1476,7 +1545,7 @@ describe("running a turn", () => {
   });
 
   it("a step persisted during the transcript read stays on screen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1490,7 +1559,7 @@ describe("running a turn", () => {
     emit({ type: "textDelta", delta: "step one" });
     useTaskStore.getState().clear();
 
-    const slow = deferred<SessionEntry[]>();
+    const slow = deferred<Transcript>();
     (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
     const reopening = useTaskStore.getState().open("A");
     // The step ends while the read is in flight: the engine persists it
@@ -1503,9 +1572,11 @@ describe("running a turn", () => {
       summary: "Read a.txt",
     });
     emit({ type: "textDelta", delta: " step two" });
-    slow.resolve([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-    ]);
+    slow.resolve(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      ]),
+    );
     await reopening;
     expect(useTaskStore.getState().streaming).toBe("step one step two");
     run.resolve("idle");
@@ -1513,7 +1584,7 @@ describe("running a turn", () => {
   });
 
   it("forget() drops a task's ending", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1536,7 +1607,7 @@ describe("running a turn", () => {
   // Second fix round (review of d6df7bb).
 
   it("keeps the whole run text when the transcript read fails on reopen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1570,7 +1641,7 @@ describe("running a turn", () => {
   });
 
   it("a run rejected while the view was elsewhere explains itself on reopen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockRejectedValue(new Error("storage failed"));
@@ -1582,7 +1653,7 @@ describe("running a turn", () => {
   });
 
   it("finished actions already in the log are not restored as live rows", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1615,22 +1686,24 @@ describe("running a turn", () => {
     });
     useTaskStore.getState().clear();
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "text",
-        tool_calls: [
-          { id: "c1", name: "read_file", arguments: {} },
-          { id: "c2", name: "read_file", arguments: {} },
-        ],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "text",
+          tool_calls: [
+            { id: "c1", name: "read_file", arguments: {} },
+            { id: "c2", name: "read_file", arguments: {} },
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     // Only the call still awaiting its result stays live; the finished
     // one is the log's row now.
@@ -1646,7 +1719,7 @@ describe("running a turn", () => {
   });
 
   it("a step ended by a plan update is not painted twice on reopen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1665,19 +1738,21 @@ describe("running a turn", () => {
     emit({ type: "textDelta", delta: " Next." });
     useTaskStore.getState().clear();
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "Here's the plan.",
-        tool_calls: [{ id: "p1", name: "update_plan", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("p1", "update_plan"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "Here's the plan.",
+          tool_calls: [{ id: "p1", name: "update_plan", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("p1", "update_plan"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().streaming).toBe(" Next.");
     run.resolve("idle");
@@ -1685,7 +1760,7 @@ describe("running a turn", () => {
   });
 
   it("an error seen live stays with the task after navigating away", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1707,7 +1782,7 @@ describe("running a turn", () => {
   });
 
   it("queues a send while this task's run is recorded, leaving the run intact", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1724,7 +1799,7 @@ describe("running a turn", () => {
     // Reopen with a slow transcript read: the view is working from the
     // first paint, and a send in that window is queued behind the run —
     // the backend says so — not driven, and not refused.
-    const slow = deferred<SessionEntry[]>();
+    const slow = deferred<Transcript>();
     (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
     const reopening = useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("running");
@@ -1739,7 +1814,7 @@ describe("running a turn", () => {
       { key: "u2", kind: "user", text: "again", queued: true, pending: true },
     ]);
 
-    slow.resolve([]);
+    slow.resolve(transcript([]));
     await reopening;
     expect(useTaskStore.getState().status).toBe("running");
     expect(useTaskStore.getState().streaming).toBe("so far");
@@ -1750,7 +1825,7 @@ describe("running a turn", () => {
   });
 
   it("a queued message keeps the live reply on screen and loses its mark when a request takes it", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1795,12 +1870,106 @@ describe("running a turn", () => {
     await sending;
   });
 
+  it("a marker that arrives before the send's reply still takes the message", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    // The backend appends, releases its lock, and the run's next request
+    // takes the message before the send's reply reaches the store.
+    const reply = deferred<SentMessage>();
+    (api.sendMessage as Mock).mockImplementation(() => reply.promise);
+    const queueing = useTaskStore.getState().send("also a title");
+    emit({ type: "turnStarted", turnId: "t2", answersThrough: "u2" });
+    reply.resolve(queued("u2"));
+    await queueing;
+    expect(useTaskStore.getState().items.at(-1)).toMatchObject({
+      key: "u2",
+      queued: true,
+      pending: false,
+    });
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a fresh send waits for the drive still returning before it drives", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "textDelta", delta: "so far" });
+
+    // The backend has released its claim (the reply says fresh) while the
+    // first drive's command is still in flight.
+    (api.runTurn as Mock).mockClear();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    const second = useTaskStore.getState().send("again");
+    await vi.waitFor(() =>
+      expect(api.sendMessage).toHaveBeenLastCalledWith("A", "again"),
+    );
+    await Promise.resolve();
+    expect(api.runTurn).not.toHaveBeenCalled();
+    expect(useTaskStore.getState().streaming).toBe("so far");
+
+    run.resolve("idle");
+    await sending;
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(1));
+    expect(useTaskStore.getState().error).toBeNull();
+    run.resolve("idle");
+    await second;
+  });
+
+  it("a message sent while the store shows a run is drawn as queued from the start", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    const reply = deferred<SentMessage>();
+    (api.sendMessage as Mock).mockImplementation(() => reply.promise);
+    const queueing = useTaskStore.getState().send("also");
+    expect(useTaskStore.getState().items.at(-1)).toMatchObject({
+      text: "also",
+      queued: true,
+      pending: true,
+    });
+    reply.resolve(queued("u2"));
+    await queueing;
+    expect(useTaskStore.getState().items.at(-1)).toMatchObject({
+      key: "u2",
+      queued: true,
+      pending: true,
+    });
+    run.resolve("idle");
+    await sending;
+  });
+
   it("a send while a card is parked queues and leaves the card up", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-      assistantWithCall("a1", "c1"),
-      approvalRequest("r1", "c1", "Write a.md"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write a.md"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("awaiting_approval");
     (api.sendMessage as Mock).mockResolvedValue(queued("u2"));
@@ -1817,9 +1986,11 @@ describe("running a turn", () => {
   });
 
   it("a rejected send drops only its own bubble", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      ]),
+    );
     await useTaskStore.getState().open("A");
     (api.sendMessage as Mock).mockRejectedValue(new Error("disk full"));
     await expect(useTaskStore.getState().send("more")).rejects.toThrow(
@@ -1830,7 +2001,7 @@ describe("running a turn", () => {
   });
 
   it("reopening a working task applies the run's turn-start marker to the log's queued message", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1847,19 +2018,23 @@ describe("running a turn", () => {
     emit({ type: "turnStarted", turnId: "t2", answersThrough: "u2" });
     useTaskStore.getState().clear();
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "sent-1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "First.",
-        model: "m",
-        interrupted: false,
-        answers_through: "sent-1",
-      },
-      { t: "user", id: "u2", ts: 3, content: "also", queued: true },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "sent-1", ts: 1, content: "hello", queued: false },
+          {
+            t: "assistant",
+            id: "a1",
+            ts: 2,
+            content: "First.",
+            model: "m",
+            interrupted: false,
+          },
+          { t: "user", id: "u2", ts: 3, content: "also", queued: true },
+        ],
+        { "sent-1": "a1" },
+      ),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().items.at(-1)).toMatchObject({
       key: "u2",
@@ -1871,7 +2046,7 @@ describe("running a turn", () => {
   });
 
   it("a run starting while another task is open leaves that task idle", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     const sent = deferred<SentMessage>();
     (api.sendMessage as Mock).mockImplementation(() => sent.promise);
@@ -1890,7 +2065,7 @@ describe("running a turn", () => {
   });
 
   it("reopening mid-run shows only the text the log does not already hold", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -1913,19 +2088,21 @@ describe("running a turn", () => {
     emit({ type: "textDelta", delta: " The file says X." });
     useTaskStore.getState().clear();
 
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "Let me check that file.",
-        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "Let me check that file.",
+          tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
       "hello",
@@ -1947,7 +2124,7 @@ describe("running a turn", () => {
       return 1;
     }) as typeof globalThis.requestAnimationFrame;
     try {
-      (api.getTranscript as Mock).mockResolvedValue([]);
+      (api.getTranscript as Mock).mockResolvedValue(transcript([]));
       (api.sendMessage as Mock).mockResolvedValue(fresh());
       await useTaskStore.getState().open("A");
       let emitA: (event: AgentEvent) => void = () => {};
@@ -1984,7 +2161,7 @@ describe("running a turn", () => {
   });
 
   it("an error and receipt that landed while the view was elsewhere show on reopen", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
@@ -2002,9 +2179,11 @@ describe("running a turn", () => {
       recoverable: false,
     });
     emit({ type: "turnFinished", durationMs: 1200, actionCount: 0 });
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+      ]),
+    );
     run.resolve("idle");
     await sending;
 
@@ -2027,7 +2206,7 @@ describe("running a turn", () => {
     // coming back showed an idle composer over a run the backend then
     // refused to double — the run's events were dropped for good once
     // the view token changed, so nothing could show the task working.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2064,19 +2243,21 @@ describe("running a turn", () => {
     // made the call is in the log by now (the engine persists it before
     // dispatching), so the reopened view shows it as a settled bubble and
     // streams only what came after.
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "part one",
-        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "part one",
+          tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+      ]),
+    );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("running");
     expect(useTaskStore.getState().items.map((i) => i.text)).toEqual([
@@ -2094,28 +2275,30 @@ describe("running a turn", () => {
     // not the one the run began under.
     emit({ type: "textDelta", delta: ", part three" });
     expect(useTaskStore.getState().streaming).toBe(", part two, part three");
-    (api.getTranscript as Mock).mockResolvedValue([
-      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
-      {
-        t: "assistant",
-        id: "a1",
-        ts: 2,
-        content: "part one",
-        tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
-        model: "m",
-        interrupted: false,
-      },
-      toolResult("c1", "read_file"),
-      {
-        t: "assistant",
-        id: "a2",
-        ts: 3,
-        content: ", part two, part three",
-        tool_calls: [],
-        model: "m",
-        interrupted: false,
-      },
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "part one",
+          tool_calls: [{ id: "c1", name: "read_file", arguments: {} }],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 3,
+          content: ", part two, part three",
+          tool_calls: [],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
     run.resolve("idle");
     await sending;
     expect(useTaskStore.getState().status).toBe("idle");
@@ -2128,7 +2311,7 @@ describe("running a turn", () => {
   });
 
   it("ignores events from a session the user has navigated away from", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2184,7 +2367,7 @@ describe("running a turn", () => {
     // Models reuse ids. Matching every row made a finished action flip to a
     // later action's outcome — a completed read turning red because a write
     // failed afterwards.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2234,12 +2417,14 @@ describe("running a turn", () => {
     // The post-run settle re-reads the log, and the log always holds the
     // request the engine parked on (it is appended before the event).
     (api.getTranscript as Mock)
-      .mockResolvedValueOnce([])
-      .mockResolvedValue([
-        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-        assistantWithCall("a1", "c1"),
-        approvalRequest("r1", "c1", "Write report.md"),
-      ]);
+      .mockResolvedValueOnce(transcript([]))
+      .mockResolvedValue(
+        transcript([
+          { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Write report.md"),
+        ]),
+      );
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2273,7 +2458,7 @@ describe("running a turn", () => {
   });
 
   it("clears the card and resumes when an approval is answered", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     useTaskStore.setState({
       pendingApproval: {
@@ -2308,7 +2493,7 @@ describe("running a turn", () => {
     // Seventh round: a rejected respond whose follow-up log read also
     // fails must not strand a parked session cardless and idle — the
     // engine may still be holding the card.
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
     useTaskStore.setState({
       pendingApproval: {
@@ -2337,7 +2522,7 @@ describe("running a turn", () => {
     // question; a transient transcript failure afterwards must not
     // restore the consumed approval card as a ghost over the live
     // question, nor force the status back to awaiting_approval.
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
     useTaskStore.setState({
       pendingApproval: {
@@ -2381,7 +2566,7 @@ describe("running a turn", () => {
     // must cover the question card too — an IPC hiccup plus a failed log
     // read otherwise leaves the session idle and cardless while the
     // engine still holds the unanswered question.
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
     const questions = ask("Which tone?");
     const card = { callId: "q1", questions };
@@ -2407,7 +2592,7 @@ describe("running a turn", () => {
     // consumed card must not come back (the ghost bug), so the view knows
     // only "parked, card unknown" — needsCardReload must say so, and the
     // reload path (open) restores the real card once the log is readable.
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
     const questions = ask("Which tone?");
     const card = { callId: "q1", questions };
@@ -2442,13 +2627,15 @@ describe("running a turn", () => {
     // Tenth round: the affordance's handler itself, success direction —
     // the log has healed and holds the parked request; reloading brings
     // the true card back without resetting the view.
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
     useTaskStore.setState({ status: "awaiting_approval" });
-    (api.getTranscript as Mock).mockResolvedValue([
-      assistantWithCall("a1", "c1"),
-      approvalRequest("r1", "c1", "Write report.md"),
-    ]);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+      ]),
+    );
 
     await useTaskStore.getState().reloadCard();
 
@@ -2464,7 +2651,7 @@ describe("running a turn", () => {
     // Tenth round: the failure direction — a repeat read failure must NOT
     // erase the parked status; the notice and the affordance stay, so the
     // click can never make the view lie harder than before it.
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
     useTaskStore.setState({ status: "awaiting_answer" });
     (api.getTranscript as Mock).mockRejectedValue("log unreadable");
@@ -2484,7 +2671,7 @@ describe("running a turn", () => {
     // rule approvals have carried since the sixth round. A submit bound
     // to a superseded question card must not reach the engine as the
     // answer to the replacement.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     const staleCard = { callId: "q1", questions: ask("Which tone?") };
     const questions = ask("Delete which folder?");
@@ -2508,7 +2695,7 @@ describe("running a turn", () => {
     // engine's identity rule accepts byte-identical sets; a reference
     // comparison made the frontend stricter than the rule it enforces,
     // silently swallowing the submit — a dead Submit click.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     // The card the user rendered…
     const sawCard = { callId: "q1", questions: ask("Which tone?") };
@@ -2535,7 +2722,7 @@ describe("running a turn", () => {
     // a submit racing a card swap attest the REPLACEMENT's questions to
     // the engine as "what the user saw". The identity is the render-bound
     // card object itself; anything else is stale.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     // The card the user rendered and answered…
     const sawCard = { callId: "q1", questions: ask("Which tone?") };
@@ -2577,7 +2764,7 @@ describe("running a turn", () => {
       // had no coverage at all and could be deleted with the suite green.
       // That gap is how the multi_select defect below survived a round
       // (thirteenth).
-      (api.getTranscript as Mock).mockResolvedValue([]);
+      (api.getTranscript as Mock).mockResolvedValue(transcript([]));
       await useTaskStore.getState().open("A");
       const sawCard = { callId: "q1", questions: ask("Which tone?") };
       useTaskStore.setState({
@@ -2627,7 +2814,7 @@ describe("running a turn", () => {
         },
       ],
     };
-    (api.getTranscript as Mock).mockResolvedValue([asked]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([asked]));
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("awaiting_answer");
     (api.answerQuestion as Mock).mockResolvedValue("idle");
@@ -2649,7 +2836,7 @@ describe("running a turn", () => {
     // session with a card that can never load; rendering it as idle makes
     // a run that is still waiting look finished. Consecutive rounds
     // shipped both. Neither guess is right — surface it.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     (api.getTranscript as Mock).mockRejectedValue(new Error("no log"));
     (api.runTurn as Mock).mockResolvedValue("awaiting_grant");
@@ -2665,7 +2852,7 @@ describe("running a turn", () => {
     // one of only two places an engine-supplied status is written to the
     // store straight through, and it was the one the first version of
     // this fix missed.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2693,7 +2880,7 @@ describe("running a turn", () => {
     // Sixteenth round: the notice was set but never cleared, so one
     // unknown status left a healthy session looking broken for the rest
     // of the view — through successful turns, approvals and refreshes.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2721,7 +2908,7 @@ describe("running a turn", () => {
   it("keeps a real error when a known state arrives", async () => {
     // The clearing is scoped to the notice: an error the user still needs
     // must survive the next status event.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
@@ -2757,7 +2944,7 @@ describe("running a turn", () => {
     // Sixth round: a decision names the card it answers. A respond bound
     // to a superseded card must not reach the engine as an answer to the
     // replacement.
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     useTaskStore.setState({
       pendingApproval: {
@@ -2780,7 +2967,7 @@ describe("running a turn", () => {
   });
 
   it("drops the optimistic bubble and rethrows when the send is rejected", async () => {
-    (api.getTranscript as Mock).mockResolvedValue([]);
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     (api.sendMessage as Mock).mockRejectedValue("No model is configured yet.");
 
@@ -2793,7 +2980,7 @@ describe("running a turn", () => {
   });
 
   it("recovers when the transcript re-read fails mid-run", async () => {
-    (api.getTranscript as Mock).mockResolvedValueOnce([]);
+    (api.getTranscript as Mock).mockResolvedValueOnce(transcript([]));
     await useTaskStore.getState().open("A");
 
     (api.sendMessage as Mock).mockResolvedValue(fresh());

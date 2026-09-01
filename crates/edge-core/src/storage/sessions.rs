@@ -1142,16 +1142,24 @@ impl SessionStore {
         // parent's next exchange and stays there — copied, it would wake
         // the child with a message the cut reply never answered. The cut
         // entry itself is never dropped.
-        let prefix: Vec<SessionEntry> = copied.iter().map(|&i| entries[i].clone()).collect();
-        let unanswered = crate::storage::replay::replay(&prefix).unanswered_users;
-        if !unanswered.is_empty() {
+        // Only a cut at a reply has messages the reply never saw; a cut
+        // at a user message keeps every message before it (the first
+        // version dropped them — queueing unit review). One clone and
+        // one replay in the common case: the copy is re-judged only when
+        // the cut actually changed it.
+        let mut child_entries: Vec<SessionEntry> =
+            copied.iter().map(|&i| entries[i].clone()).collect();
+        let mut woken = crate::storage::replay::replay(&child_entries);
+        if matches!(entries[cut], SessionEntry::Assistant { .. })
+            && !woken.unanswered_users.is_empty()
+        {
+            let unanswered = std::mem::take(&mut woken.unanswered_users);
             copied.retain(|&i| {
-                i == cut
-                    || !matches!(&entries[i], SessionEntry::User { id, .. } if unanswered.contains(id))
+                !matches!(&entries[i], SessionEntry::User { id, .. } if unanswered.contains(id))
             });
+            child_entries = copied.iter().map(|&i| entries[i].clone()).collect();
+            woken = crate::storage::replay::replay(&child_entries);
         }
-        let child_entries: Vec<SessionEntry> = copied.iter().map(|&i| entries[i].clone()).collect();
-        let woken = crate::storage::replay::replay(&child_entries);
         if woken.pending.is_some() || !woken.unresolved_calls.is_empty() {
             return Err(StorageError::BranchUnsettled(entry_id.to_string()));
         }
@@ -3021,6 +3029,61 @@ mod tests {
         .unwrap();
         let child2 = s.branch(&parent2.id, "a1", "b2").unwrap();
         assert_eq!(s.entries(&child2.id).unwrap().len(), 3, "u1, u2, a1");
+    }
+
+    /// A cut at a user message (not offered by the UI, accepted by the
+    /// store) keeps every message before it: only a reply has messages it
+    /// never saw.
+    #[test]
+    fn a_cut_at_a_user_message_keeps_the_earlier_unanswered_ones() {
+        let (_g, s) = store();
+        let parent = s
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        s.append(&parent.id, &user_entry("write it")).unwrap();
+        let u1 = s.entries(&parent.id).unwrap()[0].id().unwrap().to_string();
+        s.append(
+            &parent.id,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 2,
+                content: Some("Written.".into()),
+                tool_calls: vec![],
+                model: "m".into(),
+                usage: None,
+                stop: Some(StopReason::EndTurn),
+                interrupted: false,
+                answers_through: Some(u1),
+            },
+        )
+        .unwrap();
+        for (id, text) in [("u2", "and a title"), ("u3", "and a footer")] {
+            s.append(
+                &parent.id,
+                &SessionEntry::User {
+                    id: id.into(),
+                    ts: 3,
+                    content: text.into(),
+                    queued: false,
+                },
+            )
+            .unwrap();
+        }
+        let child = s.branch(&parent.id, "u3", "b").unwrap();
+        let ids: Vec<String> = s
+            .entries(&child.id)
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.id().map(String::from))
+            .collect();
+        assert_eq!(ids[1..], ["a1", "u2", "u3"], "u1, a1, u2, u3: {ids:?}");
     }
 
     /// Two calls in one turn wearing the same id (models reuse ids) with

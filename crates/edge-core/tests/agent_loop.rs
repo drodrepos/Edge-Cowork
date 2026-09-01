@@ -756,9 +756,13 @@ fn markers(entries: &[SessionEntry]) -> Vec<Option<String>> {
 /// read back as already answered.
 #[tokio::test]
 async fn message_sent_while_the_reply_streams_joins_the_next_turn() {
+    // Each fragment waits 250 ms, so the stream is open for about a
+    // second; the append lands at 150 ms. The log order is asserted
+    // below, so a slip of the timing fails loudly instead of passing on
+    // the ordinary post-step case (queueing unit review).
     let mut h = Harness::start(
         vec![
-            MockTurn::slow_text("first reply, streaming slowly", 60),
+            MockTurn::slow_text("first reply, streaming slowly", 250),
             MockTurn::text("second reply, with the title"),
         ],
         PermissionMode::AskToMakeChanges,
@@ -782,6 +786,18 @@ async fn message_sent_while_the_reply_streams_joins_the_next_turn() {
     let entries = h.entries();
     let ids = user_ids(&entries);
     assert_eq!(ids.len(), 2);
+    let queued_at = entries
+        .iter()
+        .position(|e| matches!(e, SessionEntry::User { queued: true, .. }))
+        .unwrap();
+    let first_step_at = entries
+        .iter()
+        .position(|e| matches!(e, SessionEntry::Assistant { .. }))
+        .unwrap();
+    assert!(
+        queued_at < first_step_at,
+        "the queued message landed before the first reply's entry: {entries:?}"
+    );
     assert_eq!(
         markers(&entries),
         vec![Some(ids[0].clone()), Some(ids[1].clone())],
@@ -855,8 +871,10 @@ async fn a_stop_leaves_the_queued_message_for_the_next_run() {
         "the queued message is still waiting"
     );
 
-    // The next run — a fresh message, as the composer sends one — answers
-    // both, the queued one first.
+    // The next run — a fresh message, as the composer sends one, in a
+    // runtime rebuilt as the app rebuilds one per drive — answers both,
+    // the queued one first.
+    h.reload(PermissionMode::AskToMakeChanges);
     h.rt.send_message("and a footer").unwrap();
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
     let requests = h.server.requests().await;
@@ -927,6 +945,200 @@ async fn a_quiet_run_is_finished_by_the_host_after_a_last_look_at_the_log() {
         "one receipt, for the whole run"
     );
     h.assert_no_rejections().await;
+}
+
+/// A Stop pressed while an approved tool runs is honoured once the tool
+/// is done: the run ends there instead of going on to the next request,
+/// and the token is not swapped out under the host's copy.
+#[tokio::test]
+async fn a_stop_during_an_approved_tool_ends_the_run_after_it() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("doc.md").to_string_lossy(), "content": "hello"}),
+            ),
+            MockTurn::text("never requested"),
+        ]
+    })
+    .await;
+    h.rt.send_message("write doc.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    // The host's clone of the token: Stop lands while the tool runs.
+    let token = h.rt.cancel_token();
+    token.cancel();
+    h.drain_events();
+
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(
+        h.grant.path().join("doc.md").exists(),
+        "the approved write ran"
+    );
+    assert_eq!(
+        h.server.requests().await.len(),
+        1,
+        "the run did not go on to another request"
+    );
+    let events = h.drain_events();
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnFinished { .. })),
+        "the run ended with its receipt"
+    );
+    assert!(
+        h.rt.cancel_token().is_cancelled(),
+        "the host's token still names this run"
+    );
+}
+
+/// From the moment an approval is acted on, the status says running — a
+/// quit while the tool works must read as interrupted, not as a card
+/// still up over a settled log.
+#[tokio::test]
+async fn acting_on_an_approval_sets_running_before_the_tool_starts() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("doc.md").to_string_lossy(), "content": "hello"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    h.rt.send_message("write doc.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    h.drain_events();
+    h.rt.resolve_approval(None, true, None, false)
+        .await
+        .unwrap();
+    let events = h.drain_events();
+    let running = events.iter().position(|e| {
+        matches!(
+            e,
+            AgentEvent::TaskState {
+                state: SessionStatus::Running
+            }
+        )
+    });
+    let started = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ToolStarted { .. }));
+    assert!(
+        matches!((running, started), (Some(r), Some(t)) if r < t),
+        "running is announced before the tool starts: {events:?}"
+    );
+}
+
+/// The host's question after a run ends: was a message sent AFTER the
+/// last step landed? One queued while the reply streamed sits before the
+/// step and waits on purpose; one sent after a Stop is a fresh request.
+#[tokio::test]
+async fn a_message_after_the_last_step_is_told_apart_from_one_queued_before_it() {
+    let mut h = Harness::start(
+        vec![MockTurn::slow_text("this reply gets stopped", 60)],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("write doc.md").unwrap();
+    let store = h.store.clone();
+    let session = h.session_id.clone();
+    let token = h.rt.cancel_token();
+    let side = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store
+            .append(&session, &queued_entry("also add a title"))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        token.cancel();
+    });
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    side.await.unwrap();
+    assert_eq!(
+        h.rt.newest_user_after_last_step().unwrap(),
+        None,
+        "queued before the stopped step: waits for the next send"
+    );
+
+    h.append(&queued_entry("sent after the stop"));
+    let after = h.rt.newest_user_after_last_step().unwrap();
+    let ids = user_ids(&h.entries());
+    assert_eq!(after.as_deref(), Some(ids[2].as_str()));
+
+    // Driving on needs a live token, and the host gets the new one.
+    let fresh = h.rt.restart_cancel();
+    assert!(!fresh.is_cancelled());
+    assert!(!h.rt.cancel_token().is_cancelled());
+}
+
+/// A crash mid-run, then the user's next message: the budget a
+/// remembered rule already spent is restored, not refilled (queueing
+/// unit review — the new queued rule made that message a run boundary
+/// before any run had started for it).
+#[tokio::test]
+async fn a_message_after_a_crash_does_not_refill_the_blast_radius_budget() {
+    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+    let write = |id: &str| ToolCall {
+        id: id.into(),
+        name: "write_file".into(),
+        arguments: json!({"path": h.grant_path("a.md"), "content": "x"}),
+    };
+    let calls = vec![write("c1"), write("c2"), write("c3")];
+    h.rt.send_message("tidy up").unwrap();
+    let u1 = user_ids(&h.entries())[0].clone();
+    h.append(&SessionEntry::Assistant {
+        id: "a1".into(),
+        ts: 2,
+        content: None,
+        tool_calls: calls,
+        model: "mock-model".into(),
+        usage: None,
+        stop: None,
+        interrupted: false,
+        answers_through: Some(u1),
+    });
+    for id in ["c1", "c2", "c3"] {
+        h.append(&SessionEntry::Tool {
+            call_id: id.into(),
+            ts: 3,
+            name: "write_file".into(),
+            status: ToolResultStatus::Ok,
+            result: json!({"ok": true}),
+        });
+    }
+    // The crash: status left running. Then the user's fresh message.
+    h.store
+        .set_status(&h.session_id, SessionStatus::Running)
+        .unwrap();
+    h.rt.send_message("and now this").unwrap();
+    assert!(
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::User { queued: true, .. })),
+        "a message to a crashed session is fresh"
+    );
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.status(), SessionStatus::Interrupted);
+    assert_eq!(
+        h.rt.gate().rule_mutations(),
+        3,
+        "the three unattended writes still count toward the pause card"
+    );
 }
 
 #[tokio::test]
@@ -1379,7 +1591,9 @@ async fn session_still_works_after_a_stop() {
     });
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
 
-    // The next message must actually reach the model and produce a reply.
+    // The next message must actually reach the model and produce a reply
+    // — in a runtime rebuilt as the app rebuilds one per drive.
+    h.reload(PermissionMode::AskToMakeChanges);
     h.rt.send_message("second").unwrap();
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
 
@@ -1422,6 +1636,7 @@ async fn empty_interrupted_entry_does_not_poison_later_turns() {
             if content.is_none() && tool_calls.is_empty()
     )));
 
+    h.reload(PermissionMode::AskToMakeChanges);
     h.rt.send_message("try again").unwrap();
     assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
     h.assert_no_rejections().await;

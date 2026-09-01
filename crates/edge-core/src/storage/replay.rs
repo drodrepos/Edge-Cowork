@@ -97,6 +97,12 @@ pub struct ReplayState {
     /// behind outstanding calls. The transcript marks these as queued; a
     /// branch cut leaves them with the parent.
     pub unanswered_users: Vec<String>,
+    /// Which step answered each user message (user entry id → assistant
+    /// entry id), for every message some step's request has contained.
+    /// The transcript draws a queued message right before the step that
+    /// answered it; this is the engine's own answer, so the screen never
+    /// re-derives placement from the markers.
+    pub answered: HashMap<String, String>,
     /// Calls the user approved with "always allow", so the gate can be
     /// rebuilt after a restart.
     pub remembered_calls: Vec<ToolCall>,
@@ -181,10 +187,16 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     // Where placed messages are recorded: the newest, and those placed
     // since the last step (the ones no request has contained yet).
     let mut placed = Placed::default();
+    let mut answered: HashMap<String, String> = HashMap::new();
 
     // Blast-radius state for the run in flight. A non-queued user message
     // is a run boundary (queued ones are consumed mid-run); the gate resets
-    // there, so the replayed state must too.
+    // there, so the replayed state must too — but only once a step has
+    // answered that message. Until then nothing has run for it, and the
+    // counters are the previous run's: a message sent to a session the
+    // app crashed out of must not refill the budget a remembered rule had
+    // already spent (queueing unit review: it did, and twenty more writes
+    // went unasked before the pause card).
     let mut unattended_calls: Vec<ToolCall> = Vec::new();
     let mut bulk_resumed = false;
 
@@ -200,19 +212,17 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     held.push(HeldUser {
                         id: id.clone(),
                         content: content.clone(),
+                        queued: *queued,
                     });
                 } else {
                     // Log order is wire order: anything held (a queued
                     // message a finished step did not see) goes first.
                     flush_held(&mut held, &mut messages, &mut placed);
-                    placed.push(&mut messages, id, content);
-                }
-                if !queued {
-                    unattended_calls.clear();
-                    bulk_resumed = false;
+                    placed.push(&mut messages, id, content, *queued);
                 }
             }
             SessionEntry::Assistant {
+                id: step_id,
                 content,
                 tool_calls,
                 interrupted,
@@ -242,12 +252,23 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 };
                 messages.push(ChatMessage::assistant(wire_content, tool_calls.clone()));
 
+                // Everything placed since the last step was in this one's
+                // request: answered by it. A fresh message among them is
+                // the run boundary the gate resets at.
+                if placed.fresh_since_step {
+                    unattended_calls.clear();
+                    bulk_resumed = false;
+                    placed.fresh_since_step = false;
+                }
+                for user_id in placed.since_step.drain(..) {
+                    answered.insert(user_id, step_id.clone());
+                }
+
                 // Reset every per-turn derivation together.
                 resolved.clear();
                 claimed.clear();
                 turn_requests_from = requests.len();
                 turn_calls = tool_calls.clone();
-                placed.since_step.clear();
 
                 // What the step did not see follows it — at once when it
                 // has no calls to wait for, else once their results land.
@@ -483,6 +504,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         has_user_tail,
         last_user_id: placed.last,
         unanswered_users,
+        answered,
         remembered_calls,
         unattended_calls,
         bulk_resumed,
@@ -493,6 +515,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
 struct HeldUser {
     id: String,
     content: String,
+    queued: bool,
 }
 
 /// Bookkeeping for user messages placed on the wire.
@@ -503,20 +526,25 @@ struct Placed {
     /// Entry ids placed since the last assistant message — the messages
     /// no request has contained yet.
     since_step: Vec<String>,
+    /// A non-queued message is among them: the next step starts a run.
+    fresh_since_step: bool,
 }
 
 impl Placed {
-    fn push(&mut self, messages: &mut Vec<ChatMessage>, id: &str, content: &str) {
+    fn push(&mut self, messages: &mut Vec<ChatMessage>, id: &str, content: &str, queued: bool) {
         messages.push(ChatMessage::user(content.to_string()));
         self.last = Some(id.to_string());
         self.since_step.push(id.to_string());
+        if !queued {
+            self.fresh_since_step = true;
+        }
     }
 }
 
 /// Place every held message, in log order.
 fn flush_held(held: &mut Vec<HeldUser>, messages: &mut Vec<ChatMessage>, placed: &mut Placed) {
     for h in held.drain(..) {
-        placed.push(messages, &h.id, &h.content);
+        placed.push(messages, &h.id, &h.content, h.queued);
     }
 }
 
@@ -1250,6 +1278,65 @@ mod tests {
                 "[This reply was cut off here.]",
             ]
         );
+    }
+
+    /// The blast-radius counters reset at a fresh message only once a step
+    /// has answered it. A fresh message with no step yet — the tail of a
+    /// log the app crashed out of — leaves the crashed run's count in
+    /// place, so the pause card the user was owed still comes up.
+    #[test]
+    fn a_fresh_message_no_step_has_answered_keeps_the_previous_run_s_counters() {
+        let log = vec![
+            user("u1", "tidy the folder"),
+            through(
+                assistant_calls(
+                    "a1",
+                    vec![call("c1", "write_file"), call("c2", "write_file")],
+                ),
+                "u1",
+            ),
+            tool_ok("c1", "write_file"),
+            tool_ok("c2", "write_file"),
+            user("u2", "and now this"),
+        ];
+        let state = replay(&log);
+        assert_eq!(
+            state.unattended_calls.len(),
+            2,
+            "nothing has run for u2 yet: the crashed run's two unattended writes still count"
+        );
+
+        let mut answered = log.clone();
+        answered.push(through(assistant_text("a2", "Done."), "u2"));
+        assert!(
+            replay(&answered).unattended_calls.is_empty(),
+            "once a step answers the fresh message, the run it started has a fresh budget"
+        );
+    }
+
+    /// The engine's own account of which step answered each message —
+    /// what the transcript draws from.
+    #[test]
+    fn answered_names_the_step_that_took_each_message() {
+        let state = replay(&[
+            user("u1", "write it"),
+            queued("u2", "also a title"),
+            through(assistant_text("a1", "Written."), "u1"),
+            queued("u3", "and a footer"),
+            through(assistant_text("a2", "Title and footer added."), "u3"),
+            user("u4", "thanks"),
+        ]);
+        let mut pairs: Vec<(String, String)> = state.answered.into_iter().collect();
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("u1".to_string(), "a1".to_string()),
+                ("u2".to_string(), "a2".to_string()),
+                ("u3".to_string(), "a2".to_string()),
+            ]
+        );
+        assert_eq!(state.unanswered_users, vec!["u4".to_string()]);
     }
 
     /// A message queued while the reply streamed is logged BEFORE that

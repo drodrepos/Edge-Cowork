@@ -50,6 +50,7 @@ import type { GrantRecord } from "./generated/GrantRecord";
 import type { Profile } from "./generated/Profile";
 import type { Project } from "./generated/Project";
 import type { RiskTier } from "./generated/RiskTier";
+import type { SessionEntry } from "./generated/SessionEntry";
 import type { SessionMeta } from "./generated/SessionMeta";
 import type { TrashDetail } from "./generated/TrashDetail";
 
@@ -78,6 +79,14 @@ export interface ProfileChange {
   /** Set when the move could not finish: the lists above are still what
       disk has, and this is the message to show. */
   problem: string | null;
+}
+
+/** A task's log with the engine's own account of which step answered
+    each user message (user entry id → assistant entry id). A queued
+    message absent from `answered` is still waiting. */
+export interface Transcript {
+  entries: SessionEntry[];
+  answered: Record<string, string>;
 }
 
 /** What a send hands back: the entry's id, and whether the message is

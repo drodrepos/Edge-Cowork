@@ -223,6 +223,18 @@ pub async fn branch_session(
         .map_err(join_err)?
 }
 
+/// A session's log, with the engine's own account of which step answered
+/// each user message — so the transcript draws a queued message where the
+/// model met it without re-deriving replay's placement rule (queueing
+/// unit review: two definitions of one rule, in two languages).
+#[derive(Debug, Serialize)]
+pub struct Transcript {
+    pub entries: Vec<SessionEntry>,
+    /// User entry id → the assistant entry that answered it. A queued
+    /// message absent here is still waiting.
+    pub answered: std::collections::HashMap<String, String>,
+}
+
 /// Read a session's full log. On a blocking thread because transcripts grow
 /// without bound and this runs on every session open — a synchronous command
 /// would do that file read on the main thread.
@@ -230,11 +242,15 @@ pub async fn branch_session(
 pub async fn get_transcript(
     state: State<'_, AppState>,
     session_id: String,
-) -> AppResult<Vec<SessionEntry>> {
+) -> AppResult<Transcript> {
     let sessions = state.sessions.clone();
-    tokio::task::spawn_blocking(move || Ok(sessions.entries(&session_id)?))
-        .await
-        .map_err(join_err)?
+    tokio::task::spawn_blocking(move || {
+        let entries = sessions.entries(&session_id)?;
+        let answered = edge_core::storage::replay::replay(&entries).answered;
+        Ok(Transcript { entries, answered })
+    })
+    .await
+    .map_err(join_err)?
 }
 
 // ------------------------------------------------------------------- runs
@@ -384,6 +400,10 @@ async fn drive(
     });
 
     let mut how = Some(how);
+    // The message a post-Stop continuation was started for: each such
+    // continuation needs a NEWER message, so a reply that keeps failing
+    // (a dead model server) cannot loop on the same one.
+    let mut continued_for: Option<String> = None;
     let outcome = loop {
         // The first pass settles the interaction the call is about; every
         // later pass (a message found at the end) just continues.
@@ -424,8 +444,26 @@ async fn drive(
                 }
             }),
             // Parked, or finished inside by a stop or an error: the status
-            // is on disk; only the claim is left to release.
-            Ok(RunOutcome::Ended(status)) => state.end_run(&claim, || Ok(Some(status))),
+            // is on disk. A message logged AFTER the stopped or failed
+            // reply landed was sent after the run ended, and was marked
+            // queued only because this claim was still listed: drive on
+            // for it, under a fresh stop handle, rather than release and
+            // leave it queued behind a run that is gone. One queued before
+            // that reply waits for the next send, as a Stop promises.
+            Ok(RunOutcome::Ended(status)) => state.end_run(&claim, || {
+                if status != SessionStatus::Idle {
+                    return Ok(Some(status));
+                }
+                match runtime.newest_user_after_last_step()? {
+                    Some(id) if continued_for.as_ref() != Some(&id) => {
+                        continued_for = Some(id);
+                        let token = runtime.restart_cancel();
+                        state.renew_token(&claim, token)?;
+                        Ok(None)
+                    }
+                    _ => Ok(Some(status)),
+                }
+            }),
             Err(e) => {
                 let _ = state.end_run(&claim, || Ok(Some(SessionStatus::Idle)));
                 break Err(AppError::from(e));

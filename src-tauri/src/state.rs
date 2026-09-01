@@ -46,6 +46,25 @@ pub struct RunId(u64);
 /// cannot evict a newer run's handle.
 type RunTable = Arc<Mutex<HashMap<String, (RunId, CancellationToken)>>>;
 
+/// One lock per session for the two things that must not interleave on
+/// a session: appending a message and deciding whether it is queued, and
+/// a run's final look at the log before its claim is released. Per
+/// session, so the log read at the end of one task's turn never stalls
+/// Stop or a send in another (queueing unit review: the run-table mutex
+/// used to be held across the read). Lock order is always the session
+/// lock first, then the run table, briefly.
+type SessionLocks = Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>;
+
+fn session_lock(locks: &SessionLocks, session_id: &str) -> AppResult<Arc<Mutex<()>>> {
+    let mut map = locks
+        .lock()
+        .map_err(|_| AppError::Message("session lock table poisoned".into()))?;
+    Ok(Arc::clone(
+        map.entry(session_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    ))
+}
+
 /// Proof that this run owns its session's slot in the run table. The claim
 /// is released on drop, so no path out of a run — early return, `?`, panic
 /// unwind — can leave the session stuck reporting "already working".
@@ -80,11 +99,12 @@ pub struct SentMessage {
 #[derive(Clone)]
 pub struct Appender {
     running: RunTable,
+    locks: SessionLocks,
     sessions: SessionStore,
 }
 
 impl Appender {
-    /// Append a user message, deciding under the run-table lock whether it
+    /// Append a user message, deciding under the session's lock whether it
     /// is queued. Behind a run live in this process it is: the run's own
     /// final check ([`AppState::end_run`]) takes the same lock, so a run
     /// that is still listed will read the log again before it ends and
@@ -93,12 +113,15 @@ impl Appender {
     /// it. Anything else — idle, interrupted, or a "running" left behind
     /// by a crash — is a fresh message, and the caller starts the run.
     pub fn append_user(&self, session_id: &str, content: &str) -> AppResult<SentMessage> {
-        let table = self
+        let lock = session_lock(&self.locks, session_id)?;
+        let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let live = self
             .running
             .lock()
-            .map_err(|_| AppError::Message("run table lock poisoned".into()))?;
+            .map_err(|_| AppError::Message("run table lock poisoned".into()))?
+            .contains_key(session_id);
         let meta = self.sessions.load_meta(session_id)?;
-        let queued = table.contains_key(session_id)
+        let queued = live
             || matches!(
                 meta.status,
                 SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
@@ -113,7 +136,6 @@ impl Appender {
                 queued,
             },
         )?;
-        drop(table);
         Ok(SentMessage { id, queued })
     }
 }
@@ -126,6 +148,7 @@ pub struct AppState {
     profiles: Mutex<Vec<Profile>>,
     grants: Mutex<Vec<GrantRecord>>,
     running: RunTable,
+    locks: SessionLocks,
     next_run_id: AtomicU64,
 }
 
@@ -162,6 +185,7 @@ impl AppState {
             profiles: Mutex::new(profiles),
             grants: Mutex::new(grants),
             running: Arc::new(Mutex::new(HashMap::new())),
+            locks: Arc::new(Mutex::new(HashMap::new())),
             next_run_id: AtomicU64::new(1),
             root,
         })
@@ -334,11 +358,12 @@ impl AppState {
     pub fn appender(&self) -> Appender {
         Appender {
             running: Arc::clone(&self.running),
+            locks: Arc::clone(&self.locks),
             sessions: self.sessions.clone(),
         }
     }
 
-    /// The end of a drive, under the run-table lock. `decide` reads the
+    /// The end of a drive, under the session's lock. `decide` reads the
     /// log again and finishes the run when nothing is left, returning the
     /// status to report — or `None` to keep the claim and drive on,
     /// because a message landed after the run's last read. The claim is
@@ -351,17 +376,36 @@ impl AppState {
         claim: &RunGuard,
         decide: impl FnOnce() -> AppResult<Option<SessionStatus>>,
     ) -> AppResult<Option<SessionStatus>> {
+        let lock = session_lock(&self.locks, &claim.session_id)?;
+        let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let decided = decide();
+        if !matches!(decided, Ok(None)) {
+            let mut table = self
+                .running
+                .lock()
+                .map_err(|_| AppError::Message("run table lock poisoned".into()))?;
+            if table.get(&claim.session_id).map(|(id, _)| *id) == Some(claim.id) {
+                table.remove(&claim.session_id);
+            }
+        }
+        decided
+    }
+
+    /// Hand the run table a fresh stop handle for a claim that drives on
+    /// after a Stop: the old token is spent, and Stop must still reach the
+    /// run. A claim the table no longer lists (a newer run took the slot)
+    /// changes nothing.
+    pub fn renew_token(&self, claim: &RunGuard, token: CancellationToken) -> AppResult<()> {
         let mut table = self
             .running
             .lock()
             .map_err(|_| AppError::Message("run table lock poisoned".into()))?;
-        let decided = decide();
-        if !matches!(decided, Ok(None))
-            && table.get(&claim.session_id).map(|(id, _)| *id) == Some(claim.id)
+        if let Some(entry) = table.get_mut(&claim.session_id)
+            && entry.0 == claim.id
         {
-            table.remove(&claim.session_id);
+            entry.1 = token;
         }
-        decided
+        Ok(())
     }
 
     /// Cancel an in-flight run. Returns false when nothing was running.
@@ -395,6 +439,7 @@ mod tests {
             profiles: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             running: Arc::new(Mutex::new(HashMap::new())),
+            locks: Arc::new(Mutex::new(HashMap::new())),
             next_run_id: AtomicU64::new(1),
             root,
         }
@@ -646,6 +691,65 @@ mod tests {
                 .queued,
             "the newer run is still listed"
         );
+    }
+
+    /// A run that drives on after a Stop gets a fresh stop handle in the
+    /// table; a claim that lost its slot cannot re-arm the newer run.
+    #[test]
+    fn a_renewed_token_is_what_stop_cancels() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        let spent = CancellationToken::new();
+        let claim = state.register_run(&id, spent.clone()).unwrap();
+        spent.cancel();
+        let fresh = CancellationToken::new();
+        state.renew_token(&claim, fresh.clone()).unwrap();
+        assert!(state.cancel_run(&id), "the run is still listed");
+        assert!(fresh.is_cancelled(), "Stop reached the renewed token");
+
+        // A late claim cannot re-arm a newer run.
+        state
+            .end_run(&claim, || Ok(Some(SessionStatus::Idle)))
+            .unwrap();
+        let newer_token = CancellationToken::new();
+        let _newer = state.register_run(&id, newer_token.clone()).unwrap();
+        let stray = CancellationToken::new();
+        state.renew_token(&claim, stray.clone()).unwrap();
+        assert!(state.cancel_run(&id));
+        assert!(newer_token.is_cancelled() && !stray.is_cancelled());
+    }
+
+    /// One task's end-of-run decision (a log read) must not stall a send
+    /// in another task: the locks are per session.
+    #[test]
+    fn a_slow_finish_in_one_task_does_not_block_a_send_in_another() {
+        let tmp = TempDir::new().unwrap();
+        let state = Arc::new(state_at(&tmp));
+        let a = task(&state);
+        let b = task(&state);
+        let claim = state.register_run(&a, CancellationToken::new()).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let finishing = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                state
+                    .end_run(&claim, || {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        Ok(Some(SessionStatus::Idle))
+                    })
+                    .unwrap();
+            })
+        };
+        started_rx.recv().unwrap();
+        // A's decision is in progress; B's send goes through at once.
+        let sent = state.appender().append_user(&b, "hello from b").unwrap();
+        assert!(!sent.queued);
+        release_tx.send(()).unwrap();
+        finishing.join().unwrap();
+        assert!(!state.appender().append_user(&a, "after").unwrap().queued);
     }
 
     #[test]
