@@ -210,6 +210,16 @@ pub enum SessionEntry {
         stop: Option<StopReason>,
         #[serde(default)]
         interrupted: bool,
+        /// The newest user message the request behind this step contained,
+        /// by entry id. A user message logged after it and before this step
+        /// (typed while the reply streamed) was not seen by the model:
+        /// replay places it after the step and its tool results, and the
+        /// transcript keeps it marked queued. Absent in logs from before
+        /// this existed, where a step is taken to have seen everything
+        /// logged before it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        answers_through: Option<String>,
     },
     Tool {
         call_id: String,
@@ -1124,6 +1134,22 @@ impl SessionStore {
         // read as a barrier, duplicate call ids vouching for each other,
         // and user-entry cuts skipping the check entirely; first Opus
         // review round). Refused before anything is created.
+        //
+        // First, the same judge decides what the cut reply never saw: a
+        // message queued while that reply streamed sits BEFORE it in the
+        // log, but its `answers_through` marker says the request did not
+        // contain it. Like a message typed while a card was up, it is the
+        // parent's next exchange and stays there — copied, it would wake
+        // the child with a message the cut reply never answered. The cut
+        // entry itself is never dropped.
+        let prefix: Vec<SessionEntry> = copied.iter().map(|&i| entries[i].clone()).collect();
+        let unanswered = crate::storage::replay::replay(&prefix).unanswered_users;
+        if !unanswered.is_empty() {
+            copied.retain(|&i| {
+                i == cut
+                    || !matches!(&entries[i], SessionEntry::User { id, .. } if unanswered.contains(id))
+            });
+        }
         let child_entries: Vec<SessionEntry> = copied.iter().map(|&i| entries[i].clone()).collect();
         let woken = crate::storage::replay::replay(&child_entries);
         if woken.pending.is_some() || !woken.unresolved_calls.is_empty() {
@@ -1674,6 +1700,7 @@ mod tests {
                 }),
                 stop: Some(StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
             SessionEntry::ApprovalRequest {
                 id: "apr1".into(),
@@ -1714,6 +1741,7 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::EndTurn),
                 interrupted: false,
+                answers_through: None,
             },
             SessionEntry::Event {
                 kind: "title_set".into(),
@@ -2890,6 +2918,111 @@ mod tests {
         );
     }
 
+    /// A message queued while the cut reply STREAMED sits before that
+    /// reply in the log, but the reply's marker says its request never
+    /// held it. It is the parent's next exchange — copied, the child
+    /// would wake with a message its last reply never answered.
+    #[test]
+    fn a_message_the_cut_reply_never_saw_stays_with_the_parent() {
+        let (_g, s) = store();
+        let parent = s
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        s.append(&parent.id, &user_entry("write it")).unwrap();
+        let first = s.entries(&parent.id).unwrap();
+        let u1 = first[0].id().unwrap().to_string();
+        s.append(
+            &parent.id,
+            &SessionEntry::User {
+                id: "u2".into(),
+                ts: 2,
+                content: "also a title".into(),
+                queued: true,
+            },
+        )
+        .unwrap();
+        s.append(
+            &parent.id,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 3,
+                content: Some("Written.".into()),
+                tool_calls: vec![],
+                model: "m".into(),
+                usage: None,
+                stop: Some(StopReason::EndTurn),
+                interrupted: false,
+                answers_through: Some(u1),
+            },
+        )
+        .unwrap();
+
+        let child = s.branch(&parent.id, "a1", "b").unwrap();
+        let copied = s.entries(&child.id).unwrap();
+        assert_eq!(copied.len(), 2, "u1 and a1 only: {copied:?}");
+        assert!(
+            !copied
+                .iter()
+                .any(|e| matches!(e, SessionEntry::User { id, .. } if id == "u2")),
+            "the unseen message belongs to the parent's next exchange"
+        );
+        assert!(
+            s.entries(&parent.id)
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SessionEntry::User { id, .. } if id == "u2")),
+            "the parent keeps it"
+        );
+
+        // The same message when the reply's request DID hold it rides
+        // along: it is part of the exchange the cut completes.
+        let parent2 = s
+            .create(
+                "parent2",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        s.append(&parent2.id, &user_entry("write it")).unwrap();
+        s.append(
+            &parent2.id,
+            &SessionEntry::User {
+                id: "u2".into(),
+                ts: 2,
+                content: "also a title".into(),
+                queued: true,
+            },
+        )
+        .unwrap();
+        s.append(
+            &parent2.id,
+            &SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 3,
+                content: Some("Written, with a title.".into()),
+                tool_calls: vec![],
+                model: "m".into(),
+                usage: None,
+                stop: Some(StopReason::EndTurn),
+                interrupted: false,
+                answers_through: Some("u2".into()),
+            },
+        )
+        .unwrap();
+        let child2 = s.branch(&parent2.id, "a1", "b2").unwrap();
+        assert_eq!(s.entries(&child2.id).unwrap().len(), 3, "u1, u2, a1");
+    }
+
     /// Two calls in one turn wearing the same id (models reuse ids) with
     /// only one recorded result: NOT settled. One result must not vouch
     /// for both calls, or the child re-dispatches the unexecuted one.
@@ -2929,6 +3062,7 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -3022,6 +3156,7 @@ mod tests {
                 usage: None,
                 stop: None,
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();

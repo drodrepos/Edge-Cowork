@@ -120,6 +120,11 @@
   font-size: 11px;
   color: var(--text-tertiary);
 }
+/* A queued message's note sits under its bubble, on the bubble's side. */
+.ec-msg-group--queued .ec-msg__note {
+  display: block;
+  text-align: right;
+}
 
 /* A message and the copy control under it move as one block; the control
    sits close to its message, not halfway to the next one. User and
@@ -439,4 +444,14 @@ button.ec-task__branched:hover {
 }
 .ec-composer__send.is-stop {
   background: var(--accent);
+}
+/* Queue is the composer's control while a run works or a card is up: the
+   message waits rather than going now, so it wears the raised surface with
+   the accent, not the accent fill Send and Stop have. */
+.ec-composer__send.is-queue {
+  background: var(--bg-raised);
+  color: var(--accent);
+}
+.ec-composer__send.is-queue:disabled {
+  color: var(--text-tertiary);
 }

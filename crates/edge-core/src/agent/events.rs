@@ -23,6 +23,13 @@ use crate::tools::trash::TrashDetail;
 pub enum AgentEvent {
     TurnStarted {
         turn_id: String,
+        /// The newest user message this turn's request contains, by entry
+        /// id — the same marker the step it produces will carry. A queued
+        /// message at or before it is with the model now; one after it is
+        /// still waiting.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        answers_through: Option<String>,
     },
     TextDelta {
         delta: String,
@@ -125,8 +132,9 @@ mod tests {
             (
                 AgentEvent::TurnStarted {
                     turn_id: "t1".into(),
+                    answers_through: Some("u1".into()),
                 },
-                r#"{"type":"turnStarted","turnId":"t1"}"#,
+                r#"{"type":"turnStarted","turnId":"t1","answersThrough":"u1"}"#,
             ),
             (
                 AgentEvent::TextDelta { delta: "hi".into() },

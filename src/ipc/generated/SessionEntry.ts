@@ -16,7 +16,17 @@ export type SessionEntry = { "t": "user", id: string, ts: number, content: strin
  * True if this message was sent while a run was in flight (UI
  * renders it as queued); replay treats it like any other user turn.
  */
-queued: boolean, } | { "t": "assistant", id: string, ts: number, content?: string | null, tool_calls?: Array<ToolCall>, model: string, usage?: Usage | null, stop?: StopReason | null, interrupted: boolean, } | { "t": "tool", call_id: string, ts: number, name: string, status: ToolResultStatus, result: unknown, } | { "t": "approval_request", id: string, ts: number, call_id: string, tool: string, summary: string, risk: RiskTier, 
+queued: boolean, } | { "t": "assistant", id: string, ts: number, content?: string | null, tool_calls?: Array<ToolCall>, model: string, usage?: Usage | null, stop?: StopReason | null, interrupted: boolean, 
+/**
+ * The newest user message the request behind this step contained,
+ * by entry id. A user message logged after it and before this step
+ * (typed while the reply streamed) was not seen by the model:
+ * replay places it after the step and its tool results, and the
+ * transcript keeps it marked queued. Absent in logs from before
+ * this existed, where a step is taken to have seen everything
+ * logged before it.
+ */
+answers_through?: string, } | { "t": "tool", call_id: string, ts: number, name: string, status: ToolResultStatus, result: unknown, } | { "t": "approval_request", id: string, ts: number, call_id: string, tool: string, summary: string, risk: RiskTier, 
 /**
  * Set when this card is the blast-radius pause: how many mutations
  * a remembered rule had auto-approved this run before the gate

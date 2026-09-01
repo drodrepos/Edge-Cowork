@@ -13,7 +13,7 @@ use edge_core::keychain::{KeychainStore, SecretStore};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::profiles::{self, Profile};
-use edge_core::storage::sessions::SessionStore;
+use edge_core::storage::sessions::{SessionEntry, SessionStatus, SessionStore};
 use edge_core::storage::settings::{self, AppSettings, Appearance};
 use tauri::{AppHandle, Runtime};
 use tokio_util::sync::CancellationToken;
@@ -62,6 +62,59 @@ impl Drop for RunGuard {
         {
             table.remove(&self.session_id);
         }
+    }
+}
+
+/// What a send hands back: the entry's id, and whether the message is
+/// queued — behind a run live in this process, or behind a parked card —
+/// rather than the start of a run. The caller drives only when it is not.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SentMessage {
+    pub id: String,
+    pub queued: bool,
+}
+
+/// The pieces a send needs, detached from [`AppState`] so the file work
+/// can run on a blocking thread.
+#[derive(Clone)]
+pub struct Appender {
+    running: RunTable,
+    sessions: SessionStore,
+}
+
+impl Appender {
+    /// Append a user message, deciding under the run-table lock whether it
+    /// is queued. Behind a run live in this process it is: the run's own
+    /// final check ([`AppState::end_run`]) takes the same lock, so a run
+    /// that is still listed will read the log again before it ends and
+    /// find the message. Behind a parked card it is too: nothing runs
+    /// until the card is answered, and the message joins the turn after
+    /// it. Anything else — idle, interrupted, or a "running" left behind
+    /// by a crash — is a fresh message, and the caller starts the run.
+    pub fn append_user(&self, session_id: &str, content: &str) -> AppResult<SentMessage> {
+        let table = self
+            .running
+            .lock()
+            .map_err(|_| AppError::Message("run table lock poisoned".into()))?;
+        let meta = self.sessions.load_meta(session_id)?;
+        let queued = table.contains_key(session_id)
+            || matches!(
+                meta.status,
+                SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
+            );
+        let id = edge_core::storage::new_id();
+        self.sessions.append(
+            session_id,
+            &SessionEntry::User {
+                id: id.clone(),
+                ts: edge_core::storage::now_ms(),
+                content: content.to_string(),
+                queued,
+            },
+        )?;
+        drop(table);
+        Ok(SentMessage { id, queued })
     }
 }
 
@@ -278,6 +331,39 @@ impl AppState {
         })
     }
 
+    pub fn appender(&self) -> Appender {
+        Appender {
+            running: Arc::clone(&self.running),
+            sessions: self.sessions.clone(),
+        }
+    }
+
+    /// The end of a drive, under the run-table lock. `decide` reads the
+    /// log again and finishes the run when nothing is left, returning the
+    /// status to report — or `None` to keep the claim and drive on,
+    /// because a message landed after the run's last read. The claim is
+    /// released in the same critical section as the finish (an error
+    /// releases it too), so a message appended afterwards is decided
+    /// against a table that no longer lists this run — never queued behind
+    /// a run that will not come back for it.
+    pub fn end_run(
+        &self,
+        claim: &RunGuard,
+        decide: impl FnOnce() -> AppResult<Option<SessionStatus>>,
+    ) -> AppResult<Option<SessionStatus>> {
+        let mut table = self
+            .running
+            .lock()
+            .map_err(|_| AppError::Message("run table lock poisoned".into()))?;
+        let decided = decide();
+        if !matches!(decided, Ok(None))
+            && table.get(&claim.session_id).map(|(id, _)| *id) == Some(claim.id)
+        {
+            table.remove(&claim.session_id);
+        }
+        decided
+    }
+
     /// Cancel an in-flight run. Returns false when nothing was running.
     pub fn cancel_run(&self, session_id: &str) -> bool {
         let Ok(guard) = self.running.lock() else {
@@ -430,6 +516,138 @@ mod tests {
     /// grants::touch (a no-op for unpersisted folders) and still rewrote —
     /// and first created — grants.json for users who never chose "Always
     /// allow".
+    fn task(state: &AppState) -> String {
+        state
+            .sessions
+            .create(
+                "t",
+                "p",
+                edge_core::permission::PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap()
+            .id
+    }
+
+    fn queued_flag(state: &AppState, id: &str) -> Vec<bool> {
+        state
+            .sessions
+            .entries(id)
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                SessionEntry::User { queued, .. } => Some(*queued),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A message behind a live run is queued; the run's end sees it (the
+    /// decision says "drive on") and keeps its claim; once the run is
+    /// released the next message is fresh.
+    #[test]
+    fn a_message_behind_a_live_run_is_queued_until_the_run_is_released() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        let claim = state.register_run(&id, CancellationToken::new()).unwrap();
+
+        let sent = state.appender().append_user(&id, "also this").unwrap();
+        assert!(sent.queued, "a run is live in this process");
+        assert_eq!(sent.id.len(), 26, "the entry's own id comes back");
+
+        // The run's final check finds the message: it drives on, claim kept.
+        let kept = state.end_run(&claim, || Ok(None)).unwrap();
+        assert_eq!(kept, None);
+        assert!(
+            state.register_run(&id, CancellationToken::new()).is_err(),
+            "the claim is still held"
+        );
+
+        // Now the run really ends: released in the same critical section.
+        let done = state
+            .end_run(&claim, || Ok(Some(SessionStatus::Idle)))
+            .unwrap();
+        assert_eq!(done, Some(SessionStatus::Idle));
+        let sent = state.appender().append_user(&id, "and now").unwrap();
+        assert!(!sent.queued, "nothing is live: the caller starts the run");
+        assert_eq!(queued_flag(&state, &id), vec![true, false]);
+        drop(claim);
+        assert!(state.register_run(&id, CancellationToken::new()).is_ok());
+    }
+
+    /// Parked on a card: queued (it joins the turn after the answer).
+    /// A stale "running" left by a crash, with nothing live: fresh.
+    #[test]
+    fn a_message_is_queued_behind_a_card_but_not_behind_a_stale_running() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        for parked in [
+            SessionStatus::AwaitingApproval,
+            SessionStatus::AwaitingAnswer,
+        ] {
+            state.sessions.set_status(&id, parked).unwrap();
+            assert!(
+                state
+                    .appender()
+                    .append_user(&id, "while parked")
+                    .unwrap()
+                    .queued
+            );
+        }
+        for not_parked in [
+            SessionStatus::Running,
+            SessionStatus::Interrupted,
+            SessionStatus::Idle,
+        ] {
+            state.sessions.set_status(&id, not_parked).unwrap();
+            assert!(
+                !state.appender().append_user(&id, "fresh").unwrap().queued,
+                "{not_parked:?} with no live run starts a run"
+            );
+        }
+    }
+
+    /// An error in the decision releases the claim too: a run that failed
+    /// is over, and nothing must queue behind it.
+    #[test]
+    fn a_failed_decision_still_releases_the_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        let claim = state.register_run(&id, CancellationToken::new()).unwrap();
+        let err = state.end_run(&claim, || Err(AppError::Message("log gone".into())));
+        assert!(err.is_err());
+        assert!(!state.appender().append_user(&id, "next").unwrap().queued);
+    }
+
+    /// A late finisher's end_run must not evict a newer run's claim.
+    #[test]
+    fn a_late_finisher_does_not_release_a_newer_claim() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        let old = state.register_run(&id, CancellationToken::new()).unwrap();
+        state
+            .end_run(&old, || Ok(Some(SessionStatus::Idle)))
+            .unwrap();
+        let _new = state.register_run(&id, CancellationToken::new()).unwrap();
+        state
+            .end_run(&old, || Ok(Some(SessionStatus::Idle)))
+            .unwrap();
+        assert!(
+            state
+                .appender()
+                .append_user(&id, "still live")
+                .unwrap()
+                .queued,
+            "the newer run is still listed"
+        );
+    }
+
     #[test]
     fn update_grants_skips_the_write_when_nothing_changed() {
         let tmp = TempDir::new().unwrap();

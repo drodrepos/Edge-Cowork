@@ -6,13 +6,11 @@
  */
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-// The backend's refusal, read as text so the binding test below can
-// compare the two copies of the sentence.
-import stateRs from "../../src-tauri/src/state.rs?raw";
 import type { Mock } from "vitest";
 import type {
   AgentEvent,
   AskUserArgs,
+  SentMessage,
   SessionEntry,
   SessionStatus,
 } from "@/ipc/types";
@@ -35,7 +33,7 @@ import {
   toItems,
   useTaskStore,
   forgetRunsForTests,
-  ALREADY_WORKING,
+  answeredThrough,
 } from "./taskStore";
 
 // Flush streaming buffers synchronously so assertions do not race a frame.
@@ -43,6 +41,12 @@ globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
   cb(0);
   return 0;
 }) as typeof globalThis.requestAnimationFrame;
+
+/** The backend's reply to a message that starts a run. */
+let sentSeq = 0;
+const fresh = (): SentMessage => ({ id: `sent-${++sentSeq}`, queued: false });
+/** …and to one queued behind a live run or a parked card. */
+const queued = (id: string): SentMessage => ({ id, queued: true });
 
 /** A promise whose resolution the test controls. */
 function deferred<T>() {
@@ -321,6 +325,131 @@ describe("toItems", () => {
     ]);
     expect(items).toHaveLength(1);
     expect(items[0].kind).toBe("user");
+  });
+  it("places a queued message the step never saw after the step, still pending", () => {
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 3,
+        content: "Written.",
+        model: "m",
+        interrupted: false,
+        answers_through: "u1",
+      },
+    ]);
+    expect(items.map((i) => i.key)).toEqual(["u1", "a1", "u2"]);
+    expect(items[2]).toMatchObject({ queued: true, pending: true });
+    expect(items[0].pending).toBeUndefined();
+  });
+
+  it("keeps a queued message the step saw before it, no longer pending", () => {
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 3,
+        content: "Written, with a title.",
+        model: "m",
+        interrupted: false,
+        answers_through: "u2",
+      },
+    ]);
+    expect(items.map((i) => i.key)).toEqual(["u1", "u2", "a1"]);
+    expect(items[1]).toMatchObject({ queued: true, pending: false });
+  });
+
+  it("reads a step without a marker as having seen everything before it", () => {
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 3,
+        content: "Written.",
+        model: "m",
+        interrupted: false,
+      },
+    ]);
+    expect(items.map((i) => i.key)).toEqual(["u1", "u2", "a1"]);
+    expect(items[1].pending).toBe(false);
+  });
+
+  it("a fresh message after a stop follows what was queued behind it, and a later step takes both", () => {
+    const log: SessionEntry[] = [
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 3,
+        content: "Writ",
+        model: "m",
+        interrupted: true,
+        answers_through: "u1",
+      },
+      { t: "user", id: "u3", ts: 4, content: "never mind", queued: false },
+    ];
+    const stopped = toItems(log);
+    expect(stopped.map((i) => i.key)).toEqual(["u1", "a1", "u2", "u3"]);
+    expect(stopped[2].pending).toBe(true);
+    expect(stopped[3].pending).toBeUndefined();
+
+    const answered = toItems([
+      ...log,
+      {
+        t: "assistant",
+        id: "a2",
+        ts: 5,
+        content: "Dropped the title.",
+        model: "m",
+        interrupted: false,
+        answers_through: "u3",
+      },
+    ]);
+    expect(answered.map((i) => i.key)).toEqual(["u1", "a1", "u2", "u3", "a2"]);
+    expect(answered[2].pending).toBe(false);
+  });
+
+  it("an unseen queued message follows the step's actions, and a marker naming an older message takes nothing", () => {
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      { t: "user", id: "u2", ts: 2, content: "also a title", queued: true },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 3,
+        content: null,
+        tool_calls: [{ id: "c1", name: "write_file", arguments: {} }],
+        model: "m",
+        interrupted: false,
+        answers_through: "u1",
+      },
+      {
+        t: "tool",
+        call_id: "c1",
+        ts: 4,
+        name: "write_file",
+        status: "ok",
+        result: {},
+      },
+      {
+        t: "assistant",
+        id: "a2",
+        ts: 5,
+        content: "Written.",
+        model: "m",
+        interrupted: false,
+        answers_through: "u1",
+      },
+    ]);
+    expect(items.map((i) => i.key)).toEqual(["u1", "a1", "a2", "u2"]);
+    expect(items[3].pending).toBe(true);
   });
 });
 
@@ -911,7 +1040,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -970,7 +1099,7 @@ describe("running a turn", () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation(() => run.promise);
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
@@ -988,7 +1117,11 @@ describe("running a turn", () => {
         canRemember: false,
       },
     });
-    (api.resolveApproval as Mock).mockRejectedValue(new Error(ALREADY_WORKING));
+    (api.resolveApproval as Mock).mockRejectedValue(
+      new Error(
+        "This task is already working. Wait for it to finish, or stop it first.",
+      ),
+    );
     await useTaskStore.getState().respondToApproval("r-stale", true, {});
     run.resolve("idle");
     await sending;
@@ -1084,7 +1217,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1147,7 +1280,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1176,7 +1309,7 @@ describe("running a turn", () => {
   it("forget() drops the run record too, so a cancelled run leaves no ending", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     let cancel: (e: Error) => void = () => {};
     (api.runTurn as Mock).mockImplementation(
       () =>
@@ -1204,7 +1337,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1240,7 +1373,7 @@ describe("running a turn", () => {
   it("a rejected command's ending shows once, not on every reopen", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockRejectedValue(new Error("channel closed"));
     const sending = useTaskStore.getState().send("hello");
     useTaskStore.getState().clear();
@@ -1269,7 +1402,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1291,7 +1424,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1347,7 +1480,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1384,7 +1517,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1407,7 +1540,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1439,7 +1572,7 @@ describe("running a turn", () => {
   it("a run rejected while the view was elsewhere explains itself on reopen", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockRejectedValue(new Error("storage failed"));
     const sending = useTaskStore.getState().send("hello");
     useTaskStore.getState().clear(); // elsewhere before the rejection lands
@@ -1453,7 +1586,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1517,7 +1650,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1556,7 +1689,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1573,18 +1706,12 @@ describe("running a turn", () => {
     expect(useTaskStore.getState().error).toBe("stream died");
   });
 
-  it("the local refusal is the backend's own sentence", () => {
-    // Nothing exports the string from Rust; this binds the two copies so
-    // a reword on either side fails here, naming both files.
-    expect(stateRs).toContain(ALREADY_WORKING);
-  });
-
-  it("refuses a send while this task's run is recorded, leaving the run intact", async () => {
+  it("queues a send while this task's run is recorded, leaving the run intact", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1595,19 +1722,22 @@ describe("running a turn", () => {
     useTaskStore.getState().clear();
 
     // Reopen with a slow transcript read: the view is working from the
-    // first paint, and a send in that window is refused locally.
+    // first paint, and a send in that window is queued behind the run —
+    // the backend says so — not driven, and not refused.
     const slow = deferred<SessionEntry[]>();
     (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
     const reopening = useTaskStore.getState().open("A");
     expect(useTaskStore.getState().status).toBe("running");
     (api.sendMessage as Mock).mockClear();
-    // Rejected, not merely refused: the composer clears its draft before
-    // awaiting and gives it back only on rejection (second fix round).
-    await expect(useTaskStore.getState().send("again")).rejects.toThrow(
-      "already working",
-    );
-    expect(api.sendMessage).not.toHaveBeenCalled();
-    expect(useTaskStore.getState().error).toContain("already working");
+    (api.sendMessage as Mock).mockResolvedValue(queued("u2"));
+    (api.runTurn as Mock).mockClear();
+    await useTaskStore.getState().send("again");
+    expect(api.sendMessage).toHaveBeenCalledWith("A", "again");
+    expect(api.runTurn).not.toHaveBeenCalled();
+    expect(useTaskStore.getState().error).toBeNull();
+    expect(useTaskStore.getState().items).toEqual([
+      { key: "u2", kind: "user", text: "again", queued: true, pending: true },
+    ]);
 
     slow.resolve([]);
     await reopening;
@@ -1619,17 +1749,138 @@ describe("running a turn", () => {
     await sending;
   });
 
+  it("a queued message keeps the live reply on screen and loses its mark when a request takes it", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "turnStarted", turnId: "t1", answersThrough: "sent-1" });
+    emit({ type: "textDelta", delta: "Writing" });
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "write_file",
+      summary: "Write a.md",
+    });
+
+    (api.sendMessage as Mock).mockResolvedValue(queued("u2"));
+    await useTaskStore.getState().send("also a title");
+    const s = useTaskStore.getState();
+    expect(s.streaming).toBe("Writing");
+    expect(s.liveActions).toHaveLength(1);
+    expect(s.status).toBe("running");
+    expect(s.items.at(-1)).toEqual({
+      key: "u2",
+      kind: "user",
+      text: "also a title",
+      queued: true,
+      pending: true,
+    });
+
+    // A turn start naming an OLDER message takes nothing.
+    emit({ type: "turnStarted", turnId: "t2", answersThrough: "sent-1" });
+    expect(useTaskStore.getState().items.at(-1)?.pending).toBe(true);
+    // One naming it (or a later message) takes it.
+    emit({ type: "turnStarted", turnId: "t3", answersThrough: "u2" });
+    expect(useTaskStore.getState().items.at(-1)?.pending).toBe(false);
+    expect(api.runTurn).toHaveBeenCalledTimes(1);
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a send while a card is parked queues and leaves the card up", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+      assistantWithCall("a1", "c1"),
+      approvalRequest("r1", "c1", "Write a.md"),
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().status).toBe("awaiting_approval");
+    (api.sendMessage as Mock).mockResolvedValue(queued("u2"));
+    await useTaskStore.getState().send("and a footer");
+    const s = useTaskStore.getState();
+    expect(api.runTurn).not.toHaveBeenCalled();
+    expect(s.status).toBe("awaiting_approval");
+    expect(s.pendingApproval?.requestId).toBe("r1");
+    expect(s.items.at(-1)).toMatchObject({
+      key: "u2",
+      queued: true,
+      pending: true,
+    });
+  });
+
+  it("a rejected send drops only its own bubble", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "u1", ts: 1, content: "hello", queued: false },
+    ]);
+    await useTaskStore.getState().open("A");
+    (api.sendMessage as Mock).mockRejectedValue(new Error("disk full"));
+    await expect(useTaskStore.getState().send("more")).rejects.toThrow(
+      "disk full",
+    );
+    expect(useTaskStore.getState().items.map((i) => i.key)).toEqual(["u1"]);
+    expect(useTaskStore.getState().error).toBe("Error: disk full");
+  });
+
+  it("reopening a working task applies the run's turn-start marker to the log's queued message", async () => {
+    (api.getTranscript as Mock).mockResolvedValue([]);
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    (api.sendMessage as Mock).mockResolvedValue(queued("u2"));
+    await useTaskStore.getState().send("also");
+    // The next request holds it; its step has not landed yet.
+    emit({ type: "turnStarted", turnId: "t2", answersThrough: "u2" });
+    useTaskStore.getState().clear();
+
+    (api.getTranscript as Mock).mockResolvedValue([
+      { t: "user", id: "sent-1", ts: 1, content: "hello", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "First.",
+        model: "m",
+        interrupted: false,
+        answers_through: "sent-1",
+      },
+      { t: "user", id: "u2", ts: 3, content: "also", queued: true },
+    ]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().items.at(-1)).toMatchObject({
+      key: "u2",
+      queued: true,
+      pending: false,
+    });
+    run.resolve("idle");
+    await sending;
+  });
+
   it("a run starting while another task is open leaves that task idle", async () => {
     (api.getTranscript as Mock).mockResolvedValue([]);
     await useTaskStore.getState().open("A");
-    const sent = deferred<void>();
+    const sent = deferred<SentMessage>();
     (api.sendMessage as Mock).mockImplementation(() => sent.promise);
     const run = deferred<string>();
     (api.runTurn as Mock).mockImplementation(() => run.promise);
     const sending = useTaskStore.getState().send("hello");
     // The user opens B while A's sendMessage is still in flight.
     await useTaskStore.getState().open("B");
-    sent.resolve();
+    sent.resolve(fresh());
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     expect(useTaskStore.getState().sessionId).toBe("B");
     expect(useTaskStore.getState().status).toBe("idle");
@@ -1643,7 +1894,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1697,7 +1948,7 @@ describe("running a turn", () => {
     }) as typeof globalThis.requestAnimationFrame;
     try {
       (api.getTranscript as Mock).mockResolvedValue([]);
-      (api.sendMessage as Mock).mockResolvedValue(undefined);
+      (api.sendMessage as Mock).mockResolvedValue(fresh());
       await useTaskStore.getState().open("A");
       let emitA: (event: AgentEvent) => void = () => {};
       const runA = deferred<string>();
@@ -1737,7 +1988,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1781,7 +2032,7 @@ describe("running a turn", () => {
 
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1882,7 +2133,7 @@ describe("running a turn", () => {
 
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -1937,7 +2188,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return new Promise(() => {}); // stays running
@@ -1992,7 +2243,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
 
     let emit: (event: AgentEvent) => void = () => {};
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       emit({
@@ -2419,7 +2670,7 @@ describe("running a turn", () => {
 
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -2447,7 +2698,7 @@ describe("running a turn", () => {
 
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -2475,7 +2726,7 @@ describe("running a turn", () => {
 
     let emit: (event: AgentEvent) => void = () => {};
     const run = deferred<string>();
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       emit = onEvent;
       return run.promise;
@@ -2545,7 +2796,7 @@ describe("running a turn", () => {
     (api.getTranscript as Mock).mockResolvedValueOnce([]);
     await useTaskStore.getState().open("A");
 
-    (api.sendMessage as Mock).mockResolvedValue(undefined);
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockResolvedValue("idle");
     // The session is deleted while the run finishes.
     (api.getTranscript as Mock).mockRejectedValue("session not found");
@@ -2555,5 +2806,33 @@ describe("running a turn", () => {
     // The view must settle rather than freezing on "Working…".
     expect(useTaskStore.getState().status).toBe("idle");
     expect(useTaskStore.getState().streaming).toBe("");
+  });
+});
+
+describe("answeredThrough", () => {
+  const items = [
+    { key: "u1", kind: "user" as const, text: "a" },
+    {
+      key: "u2",
+      kind: "user" as const,
+      text: "b",
+      queued: true,
+      pending: true,
+    },
+    {
+      key: "u3",
+      kind: "user" as const,
+      text: "c",
+      queued: true,
+      pending: true,
+    },
+  ];
+  it("takes every pending item up to the one named", () => {
+    const next = answeredThrough(items, "u2");
+    expect(next.map((i) => i.pending)).toEqual([undefined, false, true]);
+  });
+  it("takes nothing for a marker it cannot find, and returns the same list", () => {
+    expect(answeredThrough(items, "u9")).toBe(items);
+    expect(answeredThrough(items, null)).toBe(items);
   });
 });

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use edge_core::agent::events::AgentEvent;
-use edge_core::agent::runtime::{AnsweredQuestions, RuntimeConfig, SessionRuntime};
+use edge_core::agent::runtime::{AnsweredQuestions, RunOutcome, RuntimeConfig, SessionRuntime};
 use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
 use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
@@ -719,6 +719,216 @@ async fn message_sent_while_parked_is_queued_and_joins_next_turn() {
     h.assert_no_rejections().await;
 }
 
+/// A queued user entry, as the host appends one behind a live run.
+fn queued_entry(content: &str) -> SessionEntry {
+    SessionEntry::User {
+        id: edge_core::storage::new_id(),
+        ts: edge_core::storage::now_ms(),
+        content: content.into(),
+        queued: true,
+    }
+}
+
+fn user_ids(entries: &[SessionEntry]) -> Vec<String> {
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::User { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn markers(entries: &[SessionEntry]) -> Vec<Option<String>> {
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::Assistant {
+                answers_through, ..
+            } => Some(answers_through.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A message sent while the reply STREAMS lands in the log before that
+/// reply's entry, which never saw it. It must join the next turn — not be
+/// read back as already answered.
+#[tokio::test]
+async fn message_sent_while_the_reply_streams_joins_the_next_turn() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::slow_text("first reply, streaming slowly", 60),
+            MockTurn::text("second reply, with the title"),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("write doc.md").unwrap();
+
+    // The host appends the queued message mid-stream.
+    let store = h.store.clone();
+    let session = h.session_id.clone();
+    let appended = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        store
+            .append(&session, &queued_entry("also add a title"))
+            .unwrap();
+    });
+    let status = h.rt.run_until_blocked().await.unwrap();
+    appended.await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    let entries = h.entries();
+    let ids = user_ids(&entries);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(
+        markers(&entries),
+        vec![Some(ids[0].clone()), Some(ids[1].clone())],
+        "each step records the newest message its request held"
+    );
+
+    let requests = h.server.requests().await;
+    assert_eq!(requests.len(), 2, "the queued message earned a second turn");
+    let second = requests[1]["messages"].as_array().unwrap();
+    let roles: Vec<&str> = second.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(
+        &roles[1..],
+        ["user", "assistant", "user"],
+        "the queued message follows the reply that never saw it"
+    );
+    assert_eq!(second.last().unwrap()["content"], "also add a title");
+
+    // The turn-start events announce what each request held.
+    let announced: Vec<Option<String>> = h
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::TurnStarted {
+                answers_through, ..
+            } => Some(answers_through),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, vec![Some(ids[0].clone()), Some(ids[1].clone())]);
+    h.assert_no_rejections().await;
+}
+
+/// A Stop ends the run it interrupted and nothing more: what was queued
+/// behind the stopped reply waits, and the next run answers it.
+#[tokio::test]
+async fn a_stop_leaves_the_queued_message_for_the_next_run() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::slow_text("this reply gets stopped", 60),
+            MockTurn::text("now the title"),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("write doc.md").unwrap();
+
+    let store = h.store.clone();
+    let session = h.session_id.clone();
+    let token = h.rt.cancel_token();
+    let side = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        store
+            .append(&session, &queued_entry("also add a title"))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        token.cancel();
+    });
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    side.await.unwrap();
+
+    let entries = h.entries();
+    let ids = user_ids(&entries);
+    assert!(
+        matches!(entries.last(), Some(SessionEntry::Assistant { interrupted: true, answers_through: Some(m), .. }) if *m == ids[0]),
+        "the stopped step still records what it saw: {entries:?}"
+    );
+    assert_eq!(h.server.requests().await.len(), 1, "a Stop does not run on");
+    assert_eq!(
+        edge_core::storage::replay::replay(&entries).unanswered_users,
+        vec![ids[1].clone()],
+        "the queued message is still waiting"
+    );
+
+    // The next run — a fresh message, as the composer sends one — answers
+    // both, the queued one first.
+    h.rt.send_message("and a footer").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    let second = requests[1]["messages"].as_array().unwrap();
+    let tail: Vec<&str> = second[second.len() - 3..]
+        .iter()
+        .map(|m| m["content"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "this reply gets stopped\n\n[This reply was cut off here.]",
+            "also add a title",
+            "and a footer"
+        ],
+        "the stopped reply is marked cut off; the queued message follows it"
+    );
+    h.assert_no_rejections().await;
+}
+
+/// The host finishes a quiet run itself, so it can do so under the lock its
+/// message appends take. A message that lands between the loop's last
+/// read and that finish is found by `needs_turn` and answered by the same
+/// run; only a run that is truly quiet is finished — with its receipt.
+#[tokio::test]
+async fn a_quiet_run_is_finished_by_the_host_after_a_last_look_at_the_log() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("first"), MockTurn::text("second")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    assert_eq!(h.rt.run_until_quiet().await.unwrap(), RunOutcome::Quiet);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Running,
+        "quiet is not finished: the status is the host's to settle"
+    );
+    assert!(
+        !h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnFinished { .. })),
+        "no receipt before the host's decision"
+    );
+
+    // The race: a message appended after the last read, before the finish.
+    h.append(&queued_entry("one more thing"));
+    assert!(h.rt.needs_turn().unwrap(), "the last look finds it");
+    assert_eq!(h.rt.run_until_quiet().await.unwrap(), RunOutcome::Quiet);
+    assert_eq!(
+        h.server.requests().await.len(),
+        2,
+        "the same run answered it"
+    );
+
+    assert!(!h.rt.needs_turn().unwrap());
+    assert_eq!(h.rt.finish_run().unwrap(), SessionStatus::Idle);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        h.drain_events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::TurnFinished { .. }))
+            .count(),
+        1,
+        "one receipt, for the whole run"
+    );
+    h.assert_no_rejections().await;
+}
+
 #[tokio::test]
 async fn cancellation_persists_partial_output_as_interrupted() {
     let h = Harness::start(
@@ -854,6 +1064,7 @@ async fn crash_window_read_reruns_silently() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -957,6 +1168,7 @@ async fn crash_window_write_reasks_the_user() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -1057,6 +1269,7 @@ async fn crash_window_denied_completes_the_record() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -1259,6 +1472,7 @@ async fn crash_between_calls_finishes_the_orphaned_call() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -1362,6 +1576,7 @@ async fn remembered_approval_survives_restart_and_stays_scoped() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -1485,6 +1700,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         usage: None,
         stop: None,
         interrupted: false,
+        answers_through: None,
     });
     // The rule came from an explicit click on the first call's card…
     h.append(&SessionEntry::ApprovalRequest {
@@ -1587,6 +1803,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         usage: None,
         stop: None,
         interrupted: false,
+        answers_through: None,
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert!(h.rt.gate().is_bulk_resumed());
@@ -1609,6 +1826,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         usage: None,
         stop: None,
         interrupted: false,
+        answers_through: None,
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 0);
@@ -1641,6 +1859,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         usage: None,
         stop: None,
         interrupted: false,
+        answers_through: None,
     });
     write_result(&h, "c30");
     h.append(&SessionEntry::ApprovalRequest {
@@ -1702,6 +1921,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 usage: None,
                 stop: None,
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();
@@ -3880,6 +4100,7 @@ async fn only_the_tools_that_record_digests_count_as_a_look() {
         usage: None,
         stop: Some(edge_core::protocol::StopReason::ToolCalls),
         interrupted: false,
+        answers_through: None,
     });
     h.append(&SessionEntry::Tool {
         call_id: "s1".into(),
@@ -5447,6 +5668,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                answers_through: None,
             },
         )
         .unwrap();

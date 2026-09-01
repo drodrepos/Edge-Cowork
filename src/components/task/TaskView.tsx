@@ -30,6 +30,7 @@ import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
+import { composerState } from "./composerState";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import "./TaskView.css";
@@ -114,8 +115,8 @@ export function TaskView({
   const followRef = useRef(true);
   const running = status === "running";
   // Parked is a STATUS, not just a loaded card: in the reload-affordance
-  // state (parked, card unloadable) the composer must not invite a new
-  // task that would only queue behind the unanswered card (tenth round).
+  // state (parked, card unloadable) a message still queues behind the
+  // unanswered card, and the composer says so (tenth round).
   const parked =
     Boolean(pendingApproval || pendingQuestions) || isParkedStatus(status);
   // A resumed run re-announces a call the transcript already lists; show one
@@ -124,6 +125,17 @@ export function TaskView({
     items,
     liveActions,
   );
+  // A queued message no request has taken yet is shown where the model
+  // will meet it: below whatever is streaming now. The store's markers
+  // decide, so a message moves up into the flow the moment a request
+  // holds it.
+  const settledItems = shownItems.filter((item) => !item.pending);
+  const waitingItems = shownItems.filter((item) => item.pending);
+  const composer = composerState({
+    status,
+    parked,
+    waiting: waitingItems.length,
+  });
 
   // Opening a task restores its own draft and starts at the bottom.
   useEffect(() => {
@@ -163,9 +175,11 @@ export function TaskView({
 
   const submit = async () => {
     const content = draft.trim();
-    // The same guards the Send button enforces — the Enter path used to skip
-    // the model check and send into a void.
-    if (!content || running || parked || !sessionId || !model) return;
+    // The same guards the Send and Queue buttons enforce — the Enter path
+    // used to skip the model check and send into a void. Working or
+    // parked is no bar: the backend's reply says whether the message
+    // queued, and the store drives only when it did not.
+    if (!content || !sessionId || !model) return;
     // Sending means the user wants to see the reply land.
     followRef.current = true;
 
@@ -392,7 +406,7 @@ export function TaskView({
             </EmptyState>
           ) : null}
 
-          {shownItems.map((item) =>
+          {settledItems.map((item) =>
             item.kind === "user" ? (
               <div key={item.key} className="ec-msg-group ec-msg-group--user">
                 <div className="ec-msg ec-msg--user selectable">
@@ -513,6 +527,19 @@ export function TaskView({
             <p className="ec-task__working">Working…</p>
           ) : null}
 
+          {waitingItems.map((item) => (
+            <div
+              key={item.key}
+              className="ec-msg-group ec-msg-group--user ec-msg-group--queued"
+            >
+              <div className="ec-msg ec-msg--user selectable">{item.text}</div>
+              <span className="ec-msg__note">Queued</span>
+              <div className="ec-msg__tools">
+                <CopyButton text={item.text} label="Copy your message" />
+              </div>
+            </div>
+          ))}
+
           {lastRun && !running ? (
             <p className="ec-task__receipt tabular">
               Worked for {formatDuration(lastRun.durationMs)}
@@ -536,9 +563,7 @@ export function TaskView({
           <textarea
             ref={inputRef}
             className="ec-composer__input selectable"
-            placeholder={
-              parked ? "Answer above to continue…" : "Describe the task…"
-            }
+            placeholder={composer.placeholder}
             rows={1}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
@@ -567,7 +592,33 @@ export function TaskView({
               {model?.label ?? "No model"}
             </button>
             <span className="ec-composer__spacer" />
-            {running ? (
+            {composer.action === "queue" ? (
+              // Beside Stop while a run works — shown once there is
+              // something to queue, so Stop keeps its place; always shown
+              // while a card is up, where it is the only control.
+              composer.stop && !draft.trim() ? null : (
+                <button
+                  className="ec-composer__send is-queue"
+                  onClick={() => void submit()}
+                  disabled={!draft.trim() || !model}
+                  aria-label="Queue"
+                  title={composer.title}
+                >
+                  <ArrowUp size={16} strokeWidth={2} />
+                </button>
+              )
+            ) : (
+              <button
+                className="ec-composer__send"
+                onClick={() => void submit()}
+                disabled={!draft.trim() || !model}
+                aria-label="Send"
+                title={composer.title}
+              >
+                <ArrowUp size={16} strokeWidth={2} />
+              </button>
+            )}
+            {composer.stop ? (
               <button
                 className="ec-composer__send is-stop"
                 onClick={() => void stop()}
@@ -576,17 +627,7 @@ export function TaskView({
               >
                 <Square size={13} strokeWidth={2} />
               </button>
-            ) : (
-              <button
-                className="ec-composer__send"
-                onClick={() => void submit()}
-                disabled={!draft.trim() || !model || parked}
-                aria-label="Send"
-                title={parked ? "Answer the card above first" : "Send"}
-              >
-                <ArrowUp size={16} strokeWidth={2} />
-              </button>
-            )}
+            ) : null}
           </div>
         </div>
       </div>

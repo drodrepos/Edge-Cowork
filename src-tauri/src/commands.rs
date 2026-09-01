@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use edge_core::agent::events::AgentEvent;
-use edge_core::agent::runtime::{AnsweredQuestions, RuntimeConfig, SessionRuntime};
+use edge_core::agent::runtime::{AnsweredQuestions, RunOutcome, RuntimeConfig, SessionRuntime};
 use edge_core::keychain::model_account;
 use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
@@ -24,7 +24,7 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 
 use crate::appearance;
-use crate::state::{AppError, AppResult, AppState};
+use crate::state::{AppError, AppResult, AppState, SentMessage};
 
 /// A blocking task failing to join means the closure panicked; surface it
 /// rather than pretending the work happened.
@@ -239,33 +239,27 @@ pub async fn get_transcript(
 
 // ------------------------------------------------------------------- runs
 
-/// Append a user message. Deliberately does NOT build a runtime — replaying
-/// the log and reading the keychain just to write one line would freeze the
-/// window on every send. The file work runs on a blocking thread.
+/// Append a user message. The reply says whether it is queued — behind a
+/// run live in this process or a parked card — or a fresh message the
+/// caller now drives; the decision is the appender's, under the run-table
+/// lock. Deliberately does NOT build a runtime — replaying the log and
+/// reading the keychain just to write one line would freeze the window
+/// on every send. The file work runs on a blocking thread.
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, AppState>,
     session_id: String,
     content: String,
-) -> AppResult<()> {
+) -> AppResult<SentMessage> {
+    let appender = state.appender();
     let sessions = state.sessions.clone();
     tokio::task::spawn_blocking(move || {
-        let meta = sessions.load_meta(&session_id)?;
-        let queued = !matches!(meta.status, SessionStatus::Idle);
-        sessions.append(
-            &session_id,
-            &SessionEntry::User {
-                id: edge_core::storage::new_id(),
-                ts: edge_core::storage::now_ms(),
-                content: content.clone(),
-                queued,
-            },
-        )?;
+        let sent = appender.append_user(&session_id, &content)?;
         // An unnamed session takes its title from the first thing the user
         // asked for. Interim until agent-authored titles land; a failure
         // here must not fail the send.
         let _ = sessions.auto_title(&session_id, &sessions::derive_title(&content));
-        Ok(())
+        Ok(sent)
     })
     .await
     .map_err(join_err)?
@@ -361,6 +355,13 @@ enum Drive {
 /// The one place a run is started. Owns the run claim and the event
 /// forwarder; the returned status serializes to the same snake_case string
 /// the frontend's SessionStatus union switches on.
+///
+/// The end of the run is decided under the run-table lock: a quiet log is
+/// re-read there, and either the run drives on (a message landed after its
+/// last read — queued behind it, so it must be answered by it) or it is
+/// finished and its claim released in the same critical section. A send
+/// takes that lock to decide "queued", so no message can be queued behind
+/// a run that will not come back for it.
 async fn drive(
     state: &State<'_, AppState>,
     session_id: &str,
@@ -382,40 +383,66 @@ async fn drive(
         }
     });
 
-    let outcome = match how {
-        Drive::Continue => runtime.resume().await,
-        Drive::Approval {
-            request_id,
-            approved,
-            message,
-            remember,
-        } => {
-            runtime
-                .resolve_approval(Some(&request_id), approved, message, remember)
-                .await
-        }
-        Drive::Answer {
-            call_id,
-            questions,
-            answers,
-        } => {
-            runtime
-                .answer_question(
-                    Some(AnsweredQuestions {
-                        call_id: &call_id,
-                        questions: &questions,
-                    }),
-                    answers,
-                )
-                .await
+    let mut how = Some(how);
+    let outcome = loop {
+        // The first pass settles the interaction the call is about; every
+        // later pass (a message found at the end) just continues.
+        let stepped = match how.take().unwrap_or(Drive::Continue) {
+            Drive::Continue => runtime.resume_step().await,
+            Drive::Approval {
+                request_id,
+                approved,
+                message,
+                remember,
+            } => {
+                runtime
+                    .resolve_approval_step(Some(&request_id), approved, message, remember)
+                    .await
+            }
+            Drive::Answer {
+                call_id,
+                questions,
+                answers,
+            } => {
+                runtime
+                    .answer_question_step(
+                        Some(AnsweredQuestions {
+                            call_id: &call_id,
+                            questions: &questions,
+                        }),
+                        answers,
+                    )
+                    .await
+            }
+        };
+        let ended = match stepped {
+            Ok(RunOutcome::Quiet) => state.end_run(&claim, || {
+                if runtime.needs_turn()? {
+                    Ok(None)
+                } else {
+                    Ok(Some(runtime.finish_run()?))
+                }
+            }),
+            // Parked, or finished inside by a stop or an error: the status
+            // is on disk; only the claim is left to release.
+            Ok(RunOutcome::Ended(status)) => state.end_run(&claim, || Ok(Some(status))),
+            Err(e) => {
+                let _ = state.end_run(&claim, || Ok(Some(SessionStatus::Idle)));
+                break Err(AppError::from(e));
+            }
+        };
+        match ended {
+            Ok(None) => continue,
+            Ok(Some(status)) => break Ok(status),
+            Err(e) => break Err(e),
         }
     };
 
-    drop(claim); // releases the session's run slot
+    drop(claim); // already released under the lock; the guard's drop is a no-op
     drop(runtime); // closes the sender so the forwarder can finish
     let _ = forwarder.await;
 
-    Ok(outcome?)
+    outcome
 }
 
 #[tauri::command]

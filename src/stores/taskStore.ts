@@ -14,6 +14,7 @@ import type {
   AgentEvent,
   AskUserArgs,
   PendingApproval,
+  SentMessage,
   SessionEntry,
   SessionStatus,
 } from "@/ipc/types";
@@ -127,6 +128,9 @@ export interface TranscriptItem {
   interrupted?: boolean;
   /** A user message logged while the run worked: not a new turn. */
   queued?: boolean;
+  /** Queued and not yet with the model: no request has held it — by the
+      log's `answers_through` markers, or the live turn-start marker. */
+  pending?: boolean;
 }
 
 interface TaskStore {
@@ -181,12 +185,6 @@ let flushScheduled = false;
 /** Bumped on every open() so stale async work can identify itself. */
 let openToken = 0;
 
-/** The backend's own refusal (src-tauri/src/state.rs), used when the
-    store can see the run itself and need not ask. A test binds the two
-    copies. */
-export const ALREADY_WORKING =
-  "This task is already working. Wait for it to finish, or stop it first.";
-
 /**
  * What a run in flight has built up so far, by session. A run outlives
  * the view that started it — going home or to another task must not stop
@@ -213,10 +211,37 @@ interface LiveRun {
   steps: { entryId: string; textEnd: number; actionsStart: number }[];
   /** Running, or the parked status the engine last announced. */
   status: SessionStatus;
+  /** The newest user message the run's current request holds, from its
+      turn-start event: a queued message at or before it is with the
+      model, whatever the log's markers say until the step lands. */
+  answersThrough: string | null;
   /** The drive that made this record; only it removes it. */
   owner: object;
 }
 const liveRuns = new Map<string, LiveRun>();
+
+/**
+ * Mark the queued items a request has taken as no longer pending: every
+ * item up to and including the one the marker names. A marker naming an
+ * item the list does not hold marks nothing — never a guess by position.
+ */
+export function answeredThrough(
+  items: TranscriptItem[],
+  through: string | null,
+): TranscriptItem[] {
+  if (!through) return items;
+  const at = items.findIndex((i) => i.key === through);
+  if (at < 0) return items;
+  let changed = false;
+  const next = items.map((i, index) => {
+    if (index <= at && i.pending) {
+      changed = true;
+      return { ...i, pending: false };
+    }
+    return i;
+  });
+  return changed ? next : items;
+}
 
 /**
  * How a task's last run ended — the error that stopped it (an error event
@@ -328,6 +353,18 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     const current = isCurrent(sessionId);
     if (run) {
       switch (event.type) {
+        case "turnStarted":
+          // What this request holds. A queued message it names (or one
+          // before it) is with the model now: its Queued mark comes off.
+          if (event.answersThrough) {
+            run.answersThrough = event.answersThrough;
+            if (current) {
+              set((s) => ({
+                items: answeredThrough(s.items, event.answersThrough ?? null),
+              }));
+            }
+          }
+          break;
         case "textDelta":
           run.text += event.delta;
           if (current) scheduleFlush();
@@ -546,6 +583,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         actions: [],
         steps: [],
         status: "running",
+        answersThrough: null,
         owner,
       });
     }
@@ -612,6 +650,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       patch.status = isParkedStatus(pending.status)
         ? pending.status
         : run.status;
+      // A request in flight may already hold a queued message the log
+      // still shows as waiting (its step has not landed): the run's own
+      // turn-start marker says so.
+      patch.items = answeredThrough(patch.items ?? [], run.answersThrough);
     }
     set(patch);
     return true;
@@ -729,44 +771,55 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     send: async (content) => {
       const sessionId = get().sessionId;
       if (!sessionId) return;
-      // A run already in flight here — reachable in the moment between
-      // reopening a working task and its transcript read — is refused
-      // with the backend's own words, before an optimistic bubble or a
-      // drive() could touch the live run's record (fix-round review).
-      if (liveRuns.has(sessionId)) {
-        set({ error: ALREADY_WORKING });
-        // Thrown, not returned: the composer clears its draft before
-        // awaiting and gives it back only on rejection (second fix round).
-        throw new Error(ALREADY_WORKING);
-      }
       const token = openToken;
 
-      // Show the message straight away; the backend owns the log.
+      // Show the message straight away; the backend owns the log. Nothing
+      // live is cleared here: a run in flight keeps streaming under a
+      // message queued behind it, and a fresh message starts with the
+      // buffers the last run's settle already emptied.
+      const localKey = `local-${Date.now()}-${Math.random()}`;
       set({
-        items: [
-          ...get().items,
-          { key: `local-${Date.now()}`, kind: "user", text: content },
-        ],
+        items: [...get().items, { key: localKey, kind: "user", text: content }],
         error: null,
-        streaming: "",
-        liveActions: [],
         lastRun: null,
       });
 
+      let sent: SentMessage;
       try {
-        await api.sendMessage(sessionId, content);
+        sent = await api.sendMessage(sessionId, content);
       } catch (e) {
         // Nothing was persisted, so drop the optimistic bubble and surface
         // the reason. The composer keeps the text so it is not lost.
+        // Thrown, not returned: the composer clears its draft before
+        // awaiting and gives it back only on rejection (second fix round).
         if (token === openToken && isCurrent(sessionId)) {
           set({
-            items: get().items.slice(0, -1),
+            items: get().items.filter((i) => i.key !== localKey),
             error: String(e),
-            status: "idle",
           });
         }
         throw e;
       }
+
+      // The reply says what the message is. Queued — behind a run live in
+      // the backend, or a parked card — it waits in the log for that run
+      // (or the one the card's answer continues) and nothing is driven
+      // here; the bubble wears its entry id so the turn-start marker can
+      // find it. Fresh: the run starts now.
+      if (token === openToken && isCurrent(sessionId)) {
+        set({
+          items: get().items.map((i) =>
+            i.key === localKey
+              ? {
+                  ...i,
+                  key: sent.id,
+                  ...(sent.queued ? { queued: true, pending: true } : {}),
+                }
+              : i,
+          ),
+        });
+      }
+      if (sent.queued) return;
 
       await drive(sessionId, (onEvent) => api.runTurn(sessionId, onEvent));
     },
@@ -1256,17 +1309,69 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
   };
 
   const items: TranscriptItem[] = [];
+  // The same placement rule replay() applies on the engine side, so the
+  // transcript shows a queued message where the model will meet it. A
+  // queued message is held until a step says whether its request held
+  // it (`answers_through`): one logged while the reply streamed sits
+  // before that reply in the log but goes after it on screen, still
+  // pending. Log order among user messages is kept: a fresh message
+  // (one that starts a run) places whatever is held before itself.
+  // `open` lists every user message no step has yet taken, in log order,
+  // whether placed or held, so a marker can name any of them.
+  let held: TranscriptItem[] = [];
+  const open: { key: string; at: number | null }[] = [];
+  const place = (item: TranscriptItem) => {
+    const record = open.find((o) => o.key === item.key);
+    if (record) record.at = items.length;
+    else open.push({ key: item.key, at: items.length });
+    items.push(item);
+  };
+  const placeHeld = () => {
+    for (const h of held) place(h);
+    held = [];
+  };
   for (const [index, entry] of entries.entries()) {
     switch (entry.t) {
-      case "user":
-        items.push({
+      case "user": {
+        const item: TranscriptItem = {
           key: entry.id,
           kind: "user",
           text: entry.content,
-          ...(entry.queued ? { queued: true } : {}),
-        });
+          ...(entry.queued ? { queued: true, pending: true } : {}),
+        };
+        if (entry.queued) {
+          held.push(item);
+          open.push({ key: item.key, at: null });
+        } else {
+          placeHeld();
+          place(item);
+        }
         break;
+      }
       case "assistant": {
+        // What this step's request held: every open message up to and
+        // including the one its marker names — all of them, in a log from
+        // before the marker existed. Held ones among those go before the
+        // step; placed ones stop pending. Anything after the marker stays
+        // open — and held ones stay held, to follow this step.
+        const mark = entry.answers_through;
+        const upTo =
+          mark === undefined
+            ? open.length
+            : open.findIndex((o) => o.key === mark) + 1;
+        const taken = open.splice(0, upTo);
+        const heldTaken = new Set(
+          taken.filter((o) => o.at === null).map((o) => o.key),
+        );
+        const seen = held.filter((h) => heldTaken.has(h.key));
+        held = held.filter((h) => !heldTaken.has(h.key));
+        for (const o of taken) {
+          if (o.at !== null && items[o.at].pending) {
+            items[o.at] = { ...items[o.at], pending: false };
+          }
+        }
+        for (const h of seen) items.push({ ...h, pending: false });
+
         const calls = entry.tool_calls ?? [];
         const paired = collectTurn(index, calls);
         const actions = calls.map((c, i) => ({
@@ -1293,5 +1398,6 @@ export function toItems(entries: SessionEntry[]): TranscriptItem[] {
         break;
     }
   }
+  placeHeld();
   return items;
 }

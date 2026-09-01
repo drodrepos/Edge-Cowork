@@ -80,6 +80,14 @@ export interface ProfileChange {
   problem: string | null;
 }
 
+/** What a send hands back: the entry's id, and whether the message is
+    queued — behind a run live in the backend, or behind a parked card —
+    rather than the start of a run. Only a fresh message is driven. */
+export interface SentMessage {
+  id: string;
+  queued: boolean;
+}
+
 /** What New task hands back: the fresh task — possibly a recycled blank
     under an id the list already shows, so replace by id — and the ids of
     the other blank tasks it swept away. */

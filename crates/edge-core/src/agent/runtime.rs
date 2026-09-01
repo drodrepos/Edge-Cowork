@@ -468,9 +468,48 @@ impl SessionRuntime {
     }
 
     /// Drive the loop until the session is idle or parked on an interaction.
+    /// Finishes the run itself when the log goes quiet; a host that decides
+    /// the end of a run under its own lock uses [`Self::run_until_quiet`].
     pub async fn run_until_blocked(&mut self) -> Result<SessionStatus, RuntimeError> {
+        let outcome = self.run_until_quiet().await?;
+        self.settle(outcome)
+    }
+
+    /// Finish a quiet run; pass an ended one through.
+    fn settle(&mut self, outcome: RunOutcome) -> Result<SessionStatus, RuntimeError> {
+        match outcome {
+            RunOutcome::Quiet => self.finish_run(),
+            RunOutcome::Ended(status) => Ok(status),
+        }
+    }
+
+    /// The common tail of every driving entry point: carry the run on
+    /// after dispatch, to a park or to a quiet log.
+    async fn carry_on(&mut self, outcome: DispatchOutcome) -> Result<RunOutcome, RuntimeError> {
+        match outcome {
+            DispatchOutcome::Parked(status) => Ok(RunOutcome::Ended(status)),
+            DispatchOutcome::AllDone => self.run_until_quiet().await,
+        }
+    }
+
+    /// Whether the log holds anything for the model to react to — user
+    /// input, or fresh tool results — read afresh from disk. The host's
+    /// final check before it finishes a quiet run.
+    pub fn needs_turn(&self) -> Result<bool, RuntimeError> {
+        let entries = self.store.entries(&self.meta.id)?;
+        Ok(turn_needed(&replay::replay(&entries)))
+    }
+
+    /// Drive the loop until the log has nothing left for the model, or the
+    /// session parks or stops. A quiet log is not yet a finished run: a
+    /// message can land between the loop's last read and the finish, so
+    /// the host re-checks with [`Self::needs_turn`] under the same lock
+    /// its message appends take, and only then calls [`Self::finish_run`]
+    /// — or drives on. Stops and errors finish inside: a Stop must not run
+    /// on into whatever was queued behind it.
+    pub async fn run_until_quiet(&mut self) -> Result<RunOutcome, RuntimeError> {
         if self.pending.is_some() {
-            return Ok(self.status);
+            return Ok(RunOutcome::Ended(self.status));
         }
         // Only the clock starts here. The action counter must NOT reset:
         // resolve_approval executes the approved call before entering this
@@ -490,36 +529,32 @@ impl SessionRuntime {
         if !self.orphaned_calls.is_empty() {
             let orphaned = std::mem::take(&mut self.orphaned_calls);
             if let DispatchOutcome::Parked(status) = self.dispatch_calls(orphaned).await? {
-                return Ok(status);
+                return Ok(RunOutcome::Ended(status));
             }
         }
 
         loop {
             let entries = self.store.entries(&self.meta.id)?;
             let replayed = replay::replay(&entries);
-
-            // Anything left for the model to react to? (User input or fresh
-            // tool results — i.e. the last wire message isn't the model's.)
-            let needs_turn = matches!(
-                replayed.messages.last().map(|m| m.role),
-                Some(crate::protocol::Role::User) | Some(crate::protocol::Role::Tool)
-            );
-            if !needs_turn {
-                return self.finish_run();
+            if !turn_needed(&replayed) {
+                return Ok(RunOutcome::Quiet);
             }
 
             match self.stream_one_turn(&replayed).await? {
-                TurnResult::Text => continue, // loop re-checks; will go idle
+                TurnResult::Text => continue, // loop re-checks; will go quiet
                 TurnResult::Calls(calls) => match self.dispatch_calls(calls).await? {
                     DispatchOutcome::AllDone => continue,
-                    DispatchOutcome::Parked(status) => return Ok(status),
+                    DispatchOutcome::Parked(status) => return Ok(RunOutcome::Ended(status)),
                 },
-                TurnResult::Stopped(status) => return Ok(status),
+                TurnResult::Stopped(status) => return Ok(RunOutcome::Ended(status)),
             }
         }
     }
 
-    fn finish_run(&mut self) -> Result<SessionStatus, RuntimeError> {
+    /// End the run: status idle, the effort receipt, and a fresh budget
+    /// for the next one. Public for the host's locked finish (see
+    /// [`Self::run_until_quiet`]).
+    pub fn finish_run(&mut self) -> Result<SessionStatus, RuntimeError> {
         self.set_status(SessionStatus::Idle)?;
         if let Some(start) = self.run_start.take() {
             self.emit(AgentEvent::TurnFinished {
@@ -564,8 +599,15 @@ impl SessionRuntime {
             context_window: None,
         };
 
+        // What this request contains, by its newest user message: stamped
+        // on the step it produces, and announced now so the view can stop
+        // calling a queued message queued the moment a request holds it.
+        let seen = replayed.last_user_id.clone();
         self.set_status(SessionStatus::Running)?;
-        self.emit(AgentEvent::TurnStarted { turn_id: new_id() });
+        self.emit(AgentEvent::TurnStarted {
+            turn_id: new_id(),
+            answers_through: seen.clone(),
+        });
 
         // Opening the stream is itself interruptible: a local runtime can sit
         // on an accepted connection for minutes while it loads a model, and
@@ -604,7 +646,7 @@ impl SessionRuntime {
                 _ = cancel.cancelled() => {
                     // Partial output is persisted and marked interrupted;
                     // the session returns to Idle so the user can redirect.
-                    self.persist_assistant(&text, &[], usage, None, true)?;
+                    self.persist_assistant(&text, &[], usage, None, true, seen.clone())?;
                     let _ = self.finish_run();
                     return Ok(TurnResult::Stopped(SessionStatus::Idle));
                 }
@@ -617,13 +659,13 @@ impl SessionRuntime {
                     Some(ProviderEvent::Usage(u)) => usage = Some(u),
                     Some(ProviderEvent::Done(s)) => { stop = s; break; }
                     Some(ProviderEvent::Error(message)) => {
-                        self.persist_assistant(&text, &[], usage, None, true)?;
+                        self.persist_assistant(&text, &[], usage, None, true, seen.clone())?;
                         self.emit(AgentEvent::Error { message, recoverable: true });
                         let _ = self.finish_run();
                         return Ok(TurnResult::Stopped(SessionStatus::Idle));
                     }
                     None => {
-                        self.persist_assistant(&text, &[], usage, None, true)?;
+                        self.persist_assistant(&text, &[], usage, None, true, seen.clone())?;
                         self.emit(AgentEvent::Error {
                             message: "model stream ended unexpectedly".into(),
                             recoverable: true,
@@ -635,7 +677,7 @@ impl SessionRuntime {
             }
         }
 
-        self.persist_assistant(&text, &calls, usage, Some(stop), false)?;
+        self.persist_assistant(&text, &calls, usage, Some(stop), false, seen)?;
 
         if calls.is_empty() {
             Ok(TurnResult::Text)
@@ -644,6 +686,12 @@ impl SessionRuntime {
         }
     }
 
+    /// `answers_through` is the newest user message the step's request
+    /// contained — recorded so a message queued while the reply streamed
+    /// (logged before this entry, never seen by the model) is not read back
+    /// as answered. Every path through here stamps it, the interrupted
+    /// ones included: a message queued during a stopped reply still waits
+    /// for the next run.
     fn persist_assistant(
         &mut self,
         text: &str,
@@ -651,6 +699,7 @@ impl SessionRuntime {
         usage: Option<Usage>,
         stop: Option<StopReason>,
         interrupted: bool,
+        answers_through: Option<String>,
     ) -> Result<(), RuntimeError> {
         let entry_id = new_id();
         self.store.append(
@@ -668,6 +717,7 @@ impl SessionRuntime {
                 usage,
                 stop,
                 interrupted,
+                answers_through,
             },
         )?;
         // Announced here, after the append and before any dispatch: the
@@ -1398,6 +1448,20 @@ impl SessionRuntime {
         message: Option<String>,
         remember: bool,
     ) -> Result<SessionStatus, RuntimeError> {
+        let outcome = self
+            .resolve_approval_step(for_request, approved, message, remember)
+            .await?;
+        self.settle(outcome)
+    }
+
+    /// [`Self::resolve_approval`] minus the finish — see [`RunOutcome`].
+    pub async fn resolve_approval_step(
+        &mut self,
+        for_request: Option<&str>,
+        approved: bool,
+        message: Option<String>,
+        remember: bool,
+    ) -> Result<RunOutcome, RuntimeError> {
         // "Replaced" is only true when a DIFFERENT approval is open; with
         // nothing pending (or a question pending) the accurate answer is
         // the "already answered" message below — telling the user to
@@ -1685,7 +1749,9 @@ impl SessionRuntime {
             };
             if let Some(degrade) = recompute {
                 if degrade.error.is_some() {
-                    return self.repark_degraded(request_id, prior_decision, card, degrade);
+                    return self
+                        .repark_degraded(request_id, prior_decision, card, degrade)
+                        .map(RunOutcome::Ended);
                 }
                 // The re-take or heal succeeded, so the index may now say
                 // something this resolution wrote. Remember BOTH the clone
@@ -1832,10 +1898,8 @@ impl SessionRuntime {
                         status: ToolResultStatus::Error,
                         summary: call.name.clone(),
                     });
-                    return match self.dispatch_calls(remaining).await? {
-                        DispatchOutcome::Parked(status) => Ok(status),
-                        DispatchOutcome::AllDone => self.run_until_blocked().await,
-                    };
+                    let outcome = self.dispatch_calls(remaining).await?;
+                    return self.carry_on(outcome).await;
                 }
             }
         }
@@ -1860,10 +1924,8 @@ impl SessionRuntime {
                     .as_ref()
                     .map_or_else(|| call.name.clone(), |t| t.summarize(&call.arguments));
                 self.refuse_call(&call, summary, message)?;
-                return match self.dispatch_calls(remaining).await? {
-                    DispatchOutcome::Parked(status) => Ok(status),
-                    DispatchOutcome::AllDone => self.run_until_blocked().await,
-                };
+                let outcome = self.dispatch_calls(remaining).await?;
+                return self.carry_on(outcome).await;
             }
             match tool {
                 Some(t) => {
@@ -1918,10 +1980,8 @@ impl SessionRuntime {
             });
         }
 
-        match self.dispatch_calls(remaining).await? {
-            DispatchOutcome::Parked(status) => Ok(status),
-            DispatchOutcome::AllDone => self.run_until_blocked().await,
-        }
+        let outcome = self.dispatch_calls(remaining).await?;
+        self.carry_on(outcome).await
     }
 
     /// The orphan rule: a copy taken for a request the user REFUSED must
@@ -2013,6 +2073,16 @@ impl SessionRuntime {
         saw: Option<AnsweredQuestions<'_>>,
         answers: Option<Value>,
     ) -> Result<SessionStatus, RuntimeError> {
+        let outcome = self.answer_question_step(saw, answers).await?;
+        self.settle(outcome)
+    }
+
+    /// [`Self::answer_question`] minus the finish — see [`RunOutcome`].
+    pub async fn answer_question_step(
+        &mut self,
+        saw: Option<AnsweredQuestions<'_>>,
+        answers: Option<Value>,
+    ) -> Result<RunOutcome, RuntimeError> {
         // Consume pending only when it is the question this submit names:
         // an unguarded take() here destroyed a parked APPROVAL on a stale
         // answer click (ninth round — the mirror of the eighth round's
@@ -2053,16 +2123,20 @@ impl SessionRuntime {
             return Err(e);
         }
 
-        match self.dispatch_calls(remaining).await? {
-            DispatchOutcome::Parked(status) => Ok(status),
-            DispatchOutcome::AllDone => self.run_until_blocked().await,
-        }
+        let outcome = self.dispatch_calls(remaining).await?;
+        self.carry_on(outcome).await
     }
 
     /// After [`SessionRuntime::load`], put the session back in motion:
     /// re-emit the pending card, reconcile the crash window, or continue an
     /// interrupted run.
     pub async fn resume(&mut self) -> Result<SessionStatus, RuntimeError> {
+        let outcome = self.resume_step().await?;
+        self.settle(outcome)
+    }
+
+    /// [`Self::resume`] minus the finish — see [`RunOutcome`].
+    pub async fn resume_step(&mut self) -> Result<RunOutcome, RuntimeError> {
         match self.pending.clone() {
             Some(Pending::Question { call, .. }) => {
                 if let Ok(questions) = AskUserArgs::parse(&call.arguments) {
@@ -2072,7 +2146,7 @@ impl SessionRuntime {
                     });
                 }
                 self.set_status(SessionStatus::AwaitingAnswer)?;
-                Ok(SessionStatus::AwaitingAnswer)
+                Ok(RunOutcome::Ended(SessionStatus::AwaitingAnswer))
             }
             Some(Pending::Approval {
                 request_id,
@@ -2087,12 +2161,12 @@ impl SessionRuntime {
                     // Approved read that never recorded a result: safe to
                     // re-run without asking again.
                     Some(ApprovalOutcome::Approved) if tier == RiskTier::Read => {
-                        self.resolve_approval(Some(&request_id), true, None, false)
+                        self.resolve_approval_step(Some(&request_id), true, None, false)
                             .await
                     }
                     // Denied but the denial result never landed: complete it.
                     Some(ApprovalOutcome::Denied) => {
-                        self.resolve_approval(Some(&request_id), false, None, false)
+                        self.resolve_approval_step(Some(&request_id), false, None, false)
                             .await
                     }
                     // Approved write/delete/shell with unknown outcome, or
@@ -2112,13 +2186,37 @@ impl SessionRuntime {
                         // signal the real guard reads (fifteenth round).
                         self.emit_approval_card(request_id, &card, tier, summary);
                         self.set_status(SessionStatus::AwaitingApproval)?;
-                        Ok(SessionStatus::AwaitingApproval)
+                        Ok(RunOutcome::Ended(SessionStatus::AwaitingApproval))
                     }
                 }
             }
-            None => self.run_until_blocked().await,
+            None => self.run_until_quiet().await,
         }
     }
+}
+
+/// Anything left for the model to react to? User input, or fresh tool
+/// results — i.e. the last wire message isn't the model's.
+fn turn_needed(replayed: &ReplayState) -> bool {
+    matches!(
+        replayed.messages.last().map(|m| m.role),
+        Some(crate::protocol::Role::User) | Some(crate::protocol::Role::Tool)
+    )
+}
+
+/// How a driving call left the session, for a host that finishes runs
+/// itself. `Quiet` means the log had nothing left for the model at the
+/// last read — not that the run is over: a message appended after that
+/// read is marked queued behind this run and would be stranded if the
+/// run ended without it. The host holds the lock its appends take, asks
+/// [`SessionRuntime::needs_turn`], and either drives on or calls
+/// [`SessionRuntime::finish_run`] and releases its claim in the same
+/// critical section. `Ended` carries a status already on disk: a park, or
+/// a run a Stop or an error finished inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Quiet,
+    Ended(SessionStatus),
 }
 
 enum TurnResult {

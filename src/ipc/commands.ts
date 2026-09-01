@@ -6,21 +6,22 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type {
   AgentEvent,
-  Appearance,
   AppSettings,
+  Appearance,
   AskUserArgs,
   AttachOutcome,
   BackupStats,
   Bootstrap,
-  NewTask,
   DiscoveredEndpoint,
   GrantRecord,
   ModelConfig,
+  NewTask,
   PermissionMode,
   Profile,
   ProfileChange,
   Project,
   ProjectsListing,
+  SentMessage,
   SessionEntry,
   SessionMeta,
   SessionStatus,
@@ -67,7 +68,7 @@ export const getTranscript = (sessionId: string) =>
 // -- runs
 
 export const sendMessage = (sessionId: string, content: string) =>
-  invoke<void>("send_message", { sessionId, content });
+  invoke<SentMessage>("send_message", { sessionId, content });
 
 /**
  * Drive the session, streaming engine events into `onEvent`. Resolves with

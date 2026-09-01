@@ -12,6 +12,14 @@ use crate::tools::trash::TrashDetail;
 /// The ask_user tool is intercepted by the loop, never dispatched.
 pub const ASK_USER_TOOL: &str = "ask_user";
 
+/// Appended, on the wire only, to a reply the log marks interrupted — cut
+/// by the user's Stop or a dropped stream. Replayed bare, the truncated
+/// text read as a finished answer: asked to go on, a model put a title on
+/// it and copied it to the same mid-sentence end (live run, 2026-09-01).
+/// The system prompt explains the note; it never says what to do next —
+/// the user's following messages do.
+pub const CUT_OFF_NOTE: &str = "[This reply was cut off here.]";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecidedUnexecuted {
     pub decision: ApprovalOutcome,
@@ -81,6 +89,14 @@ pub struct ReplayState {
     /// True if user messages arrived after the last assistant entry (the
     /// next turn has input waiting).
     pub has_user_tail: bool,
+    /// The newest user message in `messages`, by entry id — what a step
+    /// built from this state records as `answers_through`.
+    pub last_user_id: Option<String>,
+    /// User messages no step's request has contained yet, in log order:
+    /// those placed after the last assistant message, plus any still held
+    /// behind outstanding calls. The transcript marks these as queued; a
+    /// branch cut leaves them with the parent.
+    pub unanswered_users: Vec<String>,
     /// Calls the user approved with "always allow", so the gate can be
     /// rebuilt after a restart.
     pub remembered_calls: Vec<ToolCall>,
@@ -134,7 +150,6 @@ struct Request {
 pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     let mut messages = Vec::new();
     let mut decisions: HashMap<String, DecidedUnexecuted> = HashMap::new();
-    let mut has_user_tail = false;
 
     // Every approval request in the log, in order. `turn_requests_from`
     // marks where the current turn's requests begin.
@@ -155,10 +170,17 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     // Indices already claimed by an approval request.
     let mut claimed: HashSet<usize> = HashSet::new();
 
-    // A user message typed while calls are still outstanding is held back:
-    // the wire protocol requires every announced tool_call to be answered
-    // before another user turn appears.
-    let mut deferred_users: Vec<String> = Vec::new();
+    // User messages not yet placed on the wire. A message typed while
+    // calls are still outstanding is held back: the wire protocol requires
+    // every announced tool_call to be answered before another user turn
+    // appears. A QUEUED message is held until the next step says whether
+    // its request contained it (`answers_through`): one typed while the
+    // reply streamed sits before that reply in the log but was never seen
+    // by the model, and placing it by log order read it as answered.
+    let mut held: Vec<HeldUser> = Vec::new();
+    // Where placed messages are recorded: the newest, and those placed
+    // since the last step (the ones no request has contained yet).
+    let mut placed = Placed::default();
 
     // Blast-radius state for the run in flight. A non-queued user message
     // is a run boundary (queued ones are consumed mid-run); the gate resets
@@ -169,14 +191,22 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     for entry in entries {
         match entry {
             SessionEntry::User {
-                content, queued, ..
+                id,
+                content,
+                queued,
+                ..
             } => {
-                if resolved.len() == turn_calls.len() {
-                    messages.push(ChatMessage::user(content.clone()));
+                if *queued || resolved.len() != turn_calls.len() {
+                    held.push(HeldUser {
+                        id: id.clone(),
+                        content: content.clone(),
+                    });
                 } else {
-                    deferred_users.push(content.clone());
+                    // Log order is wire order: anything held (a queued
+                    // message a finished step did not see) goes first.
+                    flush_held(&mut held, &mut messages, &mut placed);
+                    placed.push(&mut messages, id, content);
                 }
-                has_user_tail = true;
                 if !queued {
                     unattended_calls.clear();
                     bulk_resumed = false;
@@ -185,21 +215,46 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
             SessionEntry::Assistant {
                 content,
                 tool_calls,
+                interrupted,
+                answers_through,
                 ..
             } => {
-                // A new assistant turn closes the previous one; anything
-                // still deferred belongs before it.
-                for c in deferred_users.drain(..) {
-                    messages.push(ChatMessage::user(c));
-                }
-                messages.push(ChatMessage::assistant(content.clone(), tool_calls.clone()));
+                // Which held messages this step's request contained: with
+                // a marker, those up to and including the entry it names
+                // (none, when it names an earlier message already placed);
+                // without one — logs from before the marker existed —
+                // everything logged before the step.
+                let seen = match answers_through {
+                    Some(mark) => held.iter().position(|h| h.id == *mark).map_or(0, |i| i + 1),
+                    None => held.len(),
+                };
+                let unseen = held.split_off(seen);
+                // A new assistant turn closes the previous one; what it saw
+                // belongs before it.
+                flush_held(&mut held, &mut messages, &mut placed);
+                let wire_content = if *interrupted {
+                    Some(match content.as_deref().map(str::trim_end) {
+                        Some(text) if !text.is_empty() => format!("{text}\n\n{CUT_OFF_NOTE}"),
+                        _ => CUT_OFF_NOTE.to_string(),
+                    })
+                } else {
+                    content.clone()
+                };
+                messages.push(ChatMessage::assistant(wire_content, tool_calls.clone()));
 
                 // Reset every per-turn derivation together.
                 resolved.clear();
                 claimed.clear();
                 turn_requests_from = requests.len();
                 turn_calls = tool_calls.clone();
-                has_user_tail = false;
+                placed.since_step.clear();
+
+                // What the step did not see follows it — at once when it
+                // has no calls to wait for, else once their results land.
+                held = unseen;
+                if turn_calls.is_empty() {
+                    flush_held(&mut held, &mut messages, &mut placed);
+                }
             }
             SessionEntry::Tool {
                 call_id,
@@ -227,9 +282,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     }
                 }
                 if resolved.len() == turn_calls.len() {
-                    for c in deferred_users.drain(..) {
-                        messages.push(ChatMessage::user(c));
-                    }
+                    flush_held(&mut held, &mut messages, &mut placed);
                 }
             }
             SessionEntry::ApprovalRequest {
@@ -345,6 +398,16 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         }
     }
 
+    // The log tail: whatever is still held lands once the turn's calls are
+    // all answered. What is held behind an open call stays out of the wire
+    // history (the results must come first) but is still input waiting.
+    if resolved.len() == turn_calls.len() {
+        flush_held(&mut held, &mut messages, &mut placed);
+    }
+    let has_user_tail = !placed.since_step.is_empty() || !held.is_empty();
+    let mut unanswered_users = placed.since_step.clone();
+    unanswered_users.extend(held.iter().map(|h| h.id.clone()));
+
     // Pending approval: the last request of this turn whose call still has
     // no result.
     let awaiting = requests[turn_requests_from..]
@@ -418,9 +481,42 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         pending,
         unresolved_calls,
         has_user_tail,
+        last_user_id: placed.last,
+        unanswered_users,
         remembered_calls,
         unattended_calls,
         bulk_resumed,
+    }
+}
+
+/// A user message not yet placed on the wire (see `held` in [`replay`]).
+struct HeldUser {
+    id: String,
+    content: String,
+}
+
+/// Bookkeeping for user messages placed on the wire.
+#[derive(Default)]
+struct Placed {
+    /// The newest placed message's entry id.
+    last: Option<String>,
+    /// Entry ids placed since the last assistant message — the messages
+    /// no request has contained yet.
+    since_step: Vec<String>,
+}
+
+impl Placed {
+    fn push(&mut self, messages: &mut Vec<ChatMessage>, id: &str, content: &str) {
+        messages.push(ChatMessage::user(content.to_string()));
+        self.last = Some(id.to_string());
+        self.since_step.push(id.to_string());
+    }
+}
+
+/// Place every held message, in log order.
+fn flush_held(held: &mut Vec<HeldUser>, messages: &mut Vec<ChatMessage>, placed: &mut Placed) {
+    for h in held.drain(..) {
+        placed.push(messages, &h.id, &h.content);
     }
 }
 
@@ -451,6 +547,7 @@ mod tests {
             usage: None,
             stop: Some(StopReason::EndTurn),
             interrupted: false,
+            answers_through: None,
         }
     }
 
@@ -464,6 +561,27 @@ mod tests {
             usage: Some(Usage::default()),
             stop: Some(StopReason::ToolCalls),
             interrupted: false,
+            answers_through: None,
+        }
+    }
+
+    /// A step stamped with the newest user message its request held.
+    fn through(mut entry: SessionEntry, mark: &str) -> SessionEntry {
+        if let SessionEntry::Assistant {
+            answers_through, ..
+        } = &mut entry
+        {
+            *answers_through = Some(mark.into());
+        }
+        entry
+    }
+
+    fn queued(id: &str, content: &str) -> SessionEntry {
+        SessionEntry::User {
+            id: id.into(),
+            ts: 0,
+            content: content.into(),
+            queued: true,
         }
     }
 
@@ -1092,6 +1210,210 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A reply the log marks interrupted goes to the model with the note;
+    /// a finished one goes as it was. The log itself is untouched — the
+    /// note is a wire-only reading of the entry's own flag.
+    #[test]
+    fn a_cut_off_reply_carries_the_note_on_the_wire_and_a_finished_one_does_not() {
+        let cut = |id: &str, content: Option<&str>| SessionEntry::Assistant {
+            id: id.into(),
+            ts: 0,
+            content: content.map(Into::into),
+            tool_calls: vec![],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: true,
+            answers_through: Some("u1".into()),
+        };
+        let state = replay(&[
+            user("u1", "write it"),
+            cut("a1", Some("Retrieval Augmented Generation is  ")),
+            user("u2", "instead, three bullets"),
+            assistant_text("a2", "- one\n- two\n- three"),
+            user("u3", "and again"),
+            cut("a3", None),
+        ]);
+        let contents: Vec<&str> = state
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| m.content.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                "Retrieval Augmented Generation is\n\n[This reply was cut off here.]",
+                "- one\n- two\n- three",
+                "[This reply was cut off here.]",
+            ]
+        );
+    }
+
+    /// A message queued while the reply streamed is logged BEFORE that
+    /// reply, which never saw it. Placed by log order it read as answered:
+    /// the run ended and the model was never asked. The step's marker says
+    /// what its request held, and the message follows the step.
+    #[test]
+    fn a_message_queued_while_the_reply_streamed_follows_the_step_that_never_saw_it() {
+        let entries = vec![
+            user("u1", "write it"),
+            queued("u2", "also add a title"),
+            through(assistant_text("a1", "Written."), "u1"),
+        ];
+        let state = replay(&entries);
+        let roles: Vec<Role> = state.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::User, Role::Assistant, Role::User]);
+        assert_eq!(
+            state.messages.last().unwrap().content.as_deref(),
+            Some("also add a title"),
+            "the unseen message is what the next turn answers"
+        );
+        assert_eq!(state.unanswered_users, vec!["u2".to_string()]);
+        assert_eq!(state.last_user_id.as_deref(), Some("u2"));
+        assert!(state.has_user_tail);
+    }
+
+    /// The same message when the step's request DID contain it (typed while
+    /// a card was up; the resumed turn read it): before the step, answered.
+    #[test]
+    fn a_queued_message_the_step_saw_stays_before_it() {
+        let entries = vec![
+            user("u1", "write it"),
+            queued("u2", "also add a title"),
+            through(assistant_text("a1", "Written, with a title."), "u2"),
+        ];
+        let state = replay(&entries);
+        let roles: Vec<Role> = state.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::User, Role::User, Role::Assistant]);
+        assert!(state.unanswered_users.is_empty());
+        assert!(!state.has_user_tail, "nothing is waiting for the model");
+    }
+
+    /// Logs from before the marker existed: a step is taken to have seen
+    /// everything logged before it — exactly what those logs meant.
+    #[test]
+    fn a_step_without_a_marker_is_read_as_having_seen_everything_before_it() {
+        let entries = vec![
+            user("u1", "write it"),
+            queued("u2", "also add a title"),
+            assistant_text("a1", "Written."),
+        ];
+        let state = replay(&entries);
+        let roles: Vec<Role> = state.messages.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::User, Role::User, Role::Assistant]);
+        assert!(state.unanswered_users.is_empty());
+    }
+
+    /// An unseen message behind a step WITH calls waits for their results
+    /// too: the wire protocol still wants every announced call answered
+    /// before the next user turn.
+    #[test]
+    fn an_unseen_queued_message_waits_for_the_step_s_results() {
+        let mut entries = vec![
+            user("u1", "write it"),
+            queued("u2", "also add a title"),
+            through(assistant_calls("a1", vec![call("c1", "write_file")]), "u1"),
+        ];
+        let parked = replay(&entries);
+        let roles: Vec<Role> = parked.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant],
+            "held behind the open call"
+        );
+        assert_eq!(
+            parked.unanswered_users,
+            vec!["u2".to_string()],
+            "held is still waiting"
+        );
+        assert!(parked.has_user_tail);
+
+        entries.push(tool_ok("c1", "write_file"));
+        let state = replay(&entries);
+        let roles: Vec<Role> = state.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![Role::User, Role::Assistant, Role::Tool, Role::User],
+            "after the result, and before the next step"
+        );
+    }
+
+    /// A marker naming a message placed long before the held ones (the
+    /// request held nothing new — it was the tool results that prompted
+    /// it): every held message is unseen.
+    #[test]
+    fn a_marker_naming_an_earlier_message_leaves_every_held_message_unseen() {
+        let entries = vec![
+            user("u1", "write it"),
+            through(assistant_calls("a1", vec![call("c1", "write_file")]), "u1"),
+            tool_ok("c1", "write_file"),
+            queued("u2", "and a title"),
+            queued("u3", "and a footer"),
+            through(assistant_text("a2", "Written."), "u1"),
+        ];
+        let state = replay(&entries);
+        let roles: Vec<Role> = state.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Assistant,
+                Role::User,
+                Role::User
+            ]
+        );
+        assert_eq!(
+            state.unanswered_users,
+            vec!["u2".to_string(), "u3".to_string()],
+            "both wait, in log order"
+        );
+    }
+
+    /// A message sent after a Stop is not queued; what was queued behind
+    /// the stopped reply goes first, in log order.
+    #[test]
+    fn a_fresh_message_after_a_stop_follows_what_was_queued_behind_it() {
+        let stopped = SessionEntry::Assistant {
+            id: "a1".into(),
+            ts: 0,
+            content: Some("Writ".into()),
+            tool_calls: vec![],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: true,
+            answers_through: Some("u1".into()),
+        };
+        let entries = vec![
+            user("u1", "write it"),
+            queued("u2", "also a title"),
+            stopped,
+            user("u3", "never mind the title"),
+        ];
+        let state = replay(&entries);
+        let texts: Vec<&str> = state
+            .messages
+            .iter()
+            .map(|m| m.content.as_deref().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "write it",
+                "Writ\n\n[This reply was cut off here.]",
+                "also a title",
+                "never mind the title"
+            ]
+        );
+        assert_eq!(
+            state.unanswered_users,
+            vec!["u2".to_string(), "u3".to_string()]
+        );
     }
 
     /// A message typed while an approval card was up must not land between

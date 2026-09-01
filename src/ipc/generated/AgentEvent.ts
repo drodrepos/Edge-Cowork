@@ -12,7 +12,14 @@ import type { TrashDetail } from "./TrashDetail";
  * tag is camelCase while the fields stay snake_case, and every multi-word
  * field silently reads as undefined in the frontend.
  */
-export type AgentEvent = { "type": "turnStarted", turnId: string, } | { "type": "textDelta", delta: string, } | { "type": "stepPersisted", entryId: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
+export type AgentEvent = { "type": "turnStarted", turnId: string, 
+/**
+ * The newest user message this turn's request contains, by entry
+ * id — the same marker the step it produces will carry. A queued
+ * message at or before it is with the model now; one after it is
+ * still waiting.
+ */
+answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type": "stepPersisted", entryId: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
 /**
  * Set when this is the blast-radius pause card: mutations a
  * remembered rule auto-approved this run before the gate stopped
