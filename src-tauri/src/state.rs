@@ -435,10 +435,15 @@ impl AppState {
     /// on its way out. Decided under the run-table lock, so a run cannot
     /// slip in between the look and the choice.
     pub fn forget_session(&self, session_id: &str) {
-        let Ok(table) = self.running.lock() else {
-            return;
-        };
-        if table.contains_key(session_id) {
+        // A poisoned run table cannot say whether a run is live; the entry
+        // goes now rather than leak (the method this replaced always
+        // dropped it).
+        let live = self
+            .running
+            .lock()
+            .map(|table| table.contains_key(session_id))
+            .unwrap_or(false);
+        if live {
             if let Ok(mut set) = self.deleted_mid_run.lock() {
                 set.insert(session_id.to_string());
             }
@@ -835,6 +840,22 @@ mod tests {
             .unwrap();
         assert!(state.locks.lock().unwrap().is_empty());
         assert!(state.deleted_mid_run.lock().unwrap().is_empty());
+    }
+
+    /// A poisoned run table still lets a delete drop its lock entry.
+    #[test]
+    fn a_delete_drops_the_lock_entry_even_with_a_poisoned_run_table() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        state.appender().append_user(&id, "hello").unwrap();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = state.running.lock().unwrap();
+            panic!("poison the run table");
+        }));
+        assert!(state.running.lock().is_err(), "the table is poisoned");
+        state.forget_session(&id);
+        assert!(state.locks.lock().unwrap().is_empty());
     }
 
     #[test]

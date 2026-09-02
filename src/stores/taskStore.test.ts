@@ -2164,6 +2164,50 @@ describe("running a turn", () => {
     await second;
   });
 
+  it("keeps a card the engine re-presented from the crash window, though the log holds its decision", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      // The engine re-presents the decided-but-unexecuted card by event
+      // and parks on it.
+      emit({
+        type: "permissionRequest",
+        requestId: "r1",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write report.md",
+        args: {},
+        destructive: false,
+        canRemember: true,
+        backupRearm: false,
+      });
+      emit({ type: "taskState", state: "awaiting_approval" });
+      return Promise.resolve("awaiting_approval");
+    });
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "sent-1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+        {
+          t: "approval_decision",
+          request_id: "r1",
+          ts: 2,
+          decision: "approved",
+          remember: false,
+        },
+      ]),
+    );
+    await useTaskStore.getState().send("write it");
+    const s = useTaskStore.getState();
+    expect(s.pendingApproval?.requestId).toBe("r1");
+    expect(s.status).toBe("awaiting_approval");
+  });
+
   it("a send waiting on a forgotten task's record is released when that drive returns", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");

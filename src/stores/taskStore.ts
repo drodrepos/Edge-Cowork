@@ -581,6 +581,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     const { entries, answered } = transcript;
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
+    // A card the engine re-presented from the crash window — its request
+    // is in the log WITH a decision, so the log rebuilds no card for it —
+    // arrives by event only, and the engine's returned status says it is
+    // parked on it. The engine's word stands over the log's silence: the
+    // live card stays, with the engine's status.
+    const rePresented =
+      live !== null && !fromLog.pendingApproval && isParkedStatus(status);
     set({
       items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
@@ -589,6 +596,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       live.requestId === fromLog.pendingApproval.requestId
         ? { pendingApproval: live }
         : {}),
+      ...(rePresented ? { pendingApproval: live, status } : {}),
       streaming: "",
       liveActions: [],
     });
@@ -614,13 +622,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // let two same-tick calls both pass the check and run at once
     // (third-round review).
     const prior = driving.get(sessionId) ?? Promise.resolve();
-    let over = () => {};
-    const inFlight = new Promise<void>((resolve) => {
-      over = resolve;
-    });
-    driving.set(sessionId, inFlight);
     const run = prior.then(() => driveNow(sessionId, call));
-    void run.then(over, over);
+    // The drive, settled whatever happened: what the next caller waits on.
+    const inFlight = run.then(
+      () => {},
+      () => {},
+    );
+    driving.set(sessionId, inFlight);
     void inFlight.then(() => {
       if (driving.get(sessionId) === inFlight) driving.delete(sessionId);
     });

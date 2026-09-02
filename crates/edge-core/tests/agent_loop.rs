@@ -1173,6 +1173,7 @@ async fn a_parked_status_always_means_an_open_card() {
     // message queues behind it rather than reading as fresh.
     let log = h.log_path();
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+    h.drain_events();
     let failed = h.rt.resolve_approval(None, true, None, false).await;
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(failed.is_err());
@@ -1181,6 +1182,22 @@ async fn a_parked_status_always_means_an_open_card() {
         h.store.load_meta(&h.session_id).unwrap().status,
         SessionStatus::AwaitingApproval,
         "the card is open, so the status says parked"
+    );
+    // The restore announces nothing: a parked status with no card would
+    // show the frontend's "card could not be loaded" affordance. It
+    // re-reads the log after the error and rebuilds the card there.
+    let announced: Vec<SessionStatus> = h
+        .drain_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            AgentEvent::TaskState { state } => Some(state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        announced,
+        vec![SessionStatus::Running],
+        "only the running status was announced; the restore was silent"
     );
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
@@ -1220,6 +1237,13 @@ async fn a_run_whose_end_was_not_recorded_never_drives_on() {
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(status.unwrap(), SessionStatus::Idle, "the run still ends");
     assert_eq!(run_ended_events(&h.entries()), 0, "the end did not land");
+    assert!(
+        h.drain_events().iter().any(|e| matches!(
+            e,
+            AgentEvent::Error { message, recoverable: true } if message.contains("couldn't be written")
+        )),
+        "the user is told the log could not be written"
+    );
     assert_eq!(
         h.rt.user_sent_after_finish().unwrap(),
         None,
@@ -1227,6 +1251,234 @@ async fn a_run_whose_end_was_not_recorded_never_drives_on() {
     );
     h.append(&queued_entry("even this"));
     assert_eq!(h.rt.user_sent_after_finish().unwrap(), None);
+}
+
+/// The fifth restore site: a degraded re-park whose own card cannot be
+/// appended hands the ORIGINAL card back — with its parked status, like
+/// the other four sites, since Running had landed at the top.
+#[tokio::test]
+async fn a_failed_repark_restores_the_original_card_with_its_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("locked.md").to_string_lossy(), "content": "new"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().join("locked.md");
+    std::fs::write(&file, "original").unwrap();
+    // Unreadable: the card-time clone fails, and so will the re-take.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    h.rt.send_message("rewrite").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let requests_before = h
+        .entries()
+        .iter()
+        .filter(|e| matches!(e, SessionEntry::ApprovalRequest { .. }))
+        .count();
+
+    // Approving re-takes the clone, which fails, so the runtime re-parks a
+    // degraded card — whose request cannot be appended.
+    let log = h.log_path();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let failed = h.rt.resolve_approval(None, true, None, false).await;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(failed.is_err(), "the degraded card could not be parked");
+    assert_eq!(
+        h.entries()
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::ApprovalRequest { .. }))
+            .count(),
+        requests_before,
+        "no new request landed"
+    );
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::AwaitingApproval,
+        "the original card is back, with its status"
+    );
+
+    // The retry answers the original card and runs.
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
+}
+
+/// The target check's restore site: a check the log cannot answer (the
+/// log is unreadable) hands the card back with its parked status.
+#[tokio::test]
+async fn a_failed_target_check_restores_the_card_with_its_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("doc.md").to_string_lossy(), "content": "replaced"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().join("doc.md");
+    std::fs::write(&file, "original").unwrap();
+    h.rt.send_message("rewrite doc.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    // The check reads the log to see whether the file was read in full;
+    // an unreadable log is no answer, and the card comes back.
+    let log = h.log_path();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let failed = h.rt.resolve_approval(None, true, None, false).await;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+}
+
+/// A card re-presented after a crash (its decision already in the log)
+/// is one the frontend cannot rebuild from the log, so a failed
+/// resolution keeps "running" on disk for it: the next message is fresh,
+/// and its drive re-presents the card from memory, as resume does.
+#[tokio::test]
+async fn a_re_presented_card_keeps_running_when_its_resolution_fails() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("doc.md").to_string_lossy(), "content": "replaced"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let file = h.grant.path().join("doc.md");
+    std::fs::write(&file, "original").unwrap();
+    h.rt.send_message("rewrite doc.md").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let request_id = h
+        .entries()
+        .iter()
+        .find_map(|e| match e {
+            SessionEntry::ApprovalRequest { id, .. } => Some(id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    // The crash window: the decision landed, nothing ran, the app died.
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id,
+        ts: 9,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    h.store
+        .set_status(&h.session_id, SessionStatus::Running)
+        .unwrap();
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "a write with an unknown outcome is asked again"
+    );
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Running,
+        "re-presented from memory: the disk does not say parked, since the log cannot rebuild this card"
+    );
+
+    let log = h.log_path();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let failed = h.rt.resolve_approval(None, true, None, false).await;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(h.rt.status(), SessionStatus::Running, "not parked on disk");
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Running,
+        "the frontend cannot rebuild this card from the log; a parked status would queue every message behind it"
+    );
+
+    // The retry answers the card held in memory and runs.
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "replaced");
+}
+
+/// The answer-record restore site: an answer the log refuses hands the
+/// question back with its parked status.
+#[tokio::test]
+async fn a_failed_answer_record_restores_the_question_with_its_status() {
+    use std::os::unix::fs::PermissionsExt;
+    let questions = json!({
+        "questions": [{
+            "question": "How long should the summary be?",
+            "header": "Length",
+            "options": [
+                {"label": "One page (Recommended)", "description": "Key points only"},
+                {"label": "Detailed", "description": "Full write-up"}
+            ]
+        }]
+    });
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("q1", "ask_user", &questions),
+            MockTurn::text("One page it is."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("summarise").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingAnswer
+    );
+    let answers = json!({"How long should the summary be?": "One page (Recommended)"});
+    let log = h.log_path();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+    let failed = h.rt.answer_question(None, Some(answers.clone())).await;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingAnswer);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::AwaitingAnswer
+    );
+    assert_eq!(
+        h.rt.answer_question(None, Some(answers)).await.unwrap(),
+        SessionStatus::Idle
+    );
 }
 
 /// A run that started no turn and ran no action — a drive that found the
