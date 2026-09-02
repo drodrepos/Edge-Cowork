@@ -246,6 +246,13 @@ pub struct SessionRuntime {
     /// run did nothing and earns no receipt (a drive that found nothing
     /// left to do).
     run_turns: u32,
+    /// Whether the last finish got its `run_ended` event into the log. A
+    /// run whose end is not on record cannot be judged against — nothing
+    /// can say what was logged after it — so the host never drives on
+    /// from such a run (fail closed; the review found the open version
+    /// looping forever against a dead model server with an unwritable
+    /// log, Stop unable to break in).
+    end_logged: bool,
 }
 
 /// Deepest directory containing both paths.
@@ -289,6 +296,7 @@ impl SessionRuntime {
             run_start: None,
             run_actions: 0,
             run_turns: 0,
+            end_logged: false,
         }
     }
 
@@ -448,6 +456,24 @@ impl SessionRuntime {
         let _ = self.events.send(event);
     }
 
+    /// Put a card back after a resolution failed before its point of no
+    /// return: in memory, and the parked status on disk. Running was
+    /// written first (a parked status must always mean an open card), so
+    /// the converse has to be kept here — an open card with "running" on
+    /// disk made the next message read as fresh instead of queued behind
+    /// the card. A refused status write is reported; the log still holds
+    /// the card, and a rebuilt runtime reads the park from there.
+    fn restore_card(&mut self, pending: Pending) {
+        let status = match &pending {
+            Pending::Approval { .. } => SessionStatus::AwaitingApproval,
+            Pending::Question { .. } => SessionStatus::AwaitingAnswer,
+        };
+        self.pending = Some(pending);
+        if let Err(e) = self.set_status(status) {
+            tracing::error!(session = %self.meta.id, error = %e, "the card is open but its status could not be restored");
+        }
+    }
+
     /// Disk first, memory after: a status the disk refused is not the
     /// session's status, and the callers that restore a card on failure
     /// rely on this instance still reading as parked.
@@ -521,6 +547,9 @@ impl SessionRuntime {
     /// next send, as a Stop promises. One backward scan of the log; `None`
     /// also when no end was recorded.
     pub fn user_sent_after_finish(&self) -> Result<Option<String>, RuntimeError> {
+        if !self.end_logged {
+            return Ok(None);
+        }
         let tail = self.store.last_entry_matching(&self.meta.id, |e| {
             matches!(e, SessionEntry::User { .. })
                 || matches!(e, SessionEntry::Event { kind, .. } if kind == replay::RUN_ENDED)
@@ -607,7 +636,7 @@ impl SessionRuntime {
         // count the event has already reset — the accurate reading. A
         // failed append is reported, and the log then simply carries no
         // boundary for this run.
-        if let Err(e) = self.store.append(
+        self.end_logged = match self.store.append(
             &self.meta.id,
             &SessionEntry::Event {
                 kind: replay::RUN_ENDED.into(),
@@ -615,8 +644,12 @@ impl SessionRuntime {
                 data: json!({}),
             },
         ) {
-            tracing::error!(session = %self.meta.id, error = %e, "the run's end could not be recorded");
-        }
+            Ok(()) => true,
+            Err(e) => {
+                tracing::error!(session = %self.meta.id, error = %e, "the run's end could not be recorded");
+                false
+            }
+        };
         self.set_status(SessionStatus::Idle)?;
         // A run that started no turn and ran no action did nothing — a
         // drive that found the log already answered — and earns no
@@ -1623,7 +1656,7 @@ impl SessionRuntime {
                     check.refusal
                 }
                 Err(e) => {
-                    self.pending = Some(Pending::Approval {
+                    self.restore_card(Pending::Approval {
                         request_id,
                         prior_decision,
                         card,
@@ -1673,7 +1706,7 @@ impl SessionRuntime {
                         // Same contract as every other failed resolution:
                         // the card stays open rather than being consumed
                         // by an answer nothing could give (ninth round).
-                        self.pending = Some(Pending::Approval {
+                        self.restore_card(Pending::Approval {
                             request_id,
                             prior_decision,
                             card,
@@ -1916,7 +1949,7 @@ impl SessionRuntime {
                      approval; that path's next change may treat agent content as the original"
                 );
             }
-            self.pending = Some(Pending::Approval {
+            self.restore_card(Pending::Approval {
                 request_id,
                 prior_decision,
                 card,
@@ -2215,7 +2248,7 @@ impl SessionRuntime {
         // runtime instance while recording nothing (ninth round).
         if let Err(e) = self.record_tool_result(&call.id, &call.name, ToolResultStatus::Ok, result)
         {
-            self.pending = Some(Pending::Question { call, remaining });
+            self.restore_card(Pending::Question { call, remaining });
             return Err(e);
         }
 

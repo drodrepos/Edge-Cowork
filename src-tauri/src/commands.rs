@@ -205,7 +205,7 @@ pub fn rename_session(
 pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
     state.cancel_run(&session_id);
     state.sessions.delete(&session_id)?;
-    state.forget_session_lock(&session_id);
+    state.forget_session(&session_id);
     Ok(())
 }
 

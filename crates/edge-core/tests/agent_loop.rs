@@ -1167,19 +1167,20 @@ async fn a_parked_status_always_means_an_open_card() {
         SessionStatus::AwaitingApproval
     );
 
-    // The decision write fails (the log refuses appends): "running" is
-    // already on disk over a card the log still holds open — the state a
-    // quit between the two writes also leaves — and a rebuilt runtime
-    // reads the park back from the log.
+    // The decision write fails (the log refuses appends): "running" had
+    // already landed, and the card is put back on disk with the card in
+    // memory — an open card always has a parked status, so the next
+    // message queues behind it rather than reading as fresh.
     let log = h.log_path();
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
     let failed = h.rt.resolve_approval(None, true, None, false).await;
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(failed.is_err());
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
     assert_eq!(
         h.store.load_meta(&h.session_id).unwrap().status,
-        SessionStatus::Running,
-        "running over an open card: the recoverable direction"
+        SessionStatus::AwaitingApproval,
+        "the card is open, so the status says parked"
     );
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
@@ -1197,6 +1198,35 @@ async fn a_parked_status_always_means_an_open_card() {
         SessionStatus::Idle
     );
     assert!(h.grant.path().join("doc.md").exists());
+}
+
+/// A run whose end could not be recorded is never driven on from: with
+/// no event to judge against, the check would read the run's own message
+/// as sent after the end, and a dead model server with an unwritable log
+/// looped forever (third-round review). Fail closed.
+#[tokio::test]
+async fn a_run_whose_end_was_not_recorded_never_drives_on() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut h = Harness::start(
+        vec![MockTurn::text("never requested")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    let log = h.log_path();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
+    h.rt.cancel_token().cancel();
+    let status = h.rt.run_until_blocked().await;
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(status.unwrap(), SessionStatus::Idle, "the run still ends");
+    assert_eq!(run_ended_events(&h.entries()), 0, "the end did not land");
+    assert_eq!(
+        h.rt.user_sent_after_finish().unwrap(),
+        None,
+        "no end on record: nothing can count as sent after it"
+    );
+    h.append(&queued_entry("even this"));
+    assert_eq!(h.rt.user_sent_after_finish().unwrap(), None);
 }
 
 /// A run that started no turn and ran no action — a drive that found the

@@ -2091,6 +2091,79 @@ describe("running a turn", () => {
     await approving;
   });
 
+  it("two sends judged fresh in one tick drive one after the other, never at once", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    const first = deferred<string>();
+    const second = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock)
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise);
+    const one = useTaskStore.getState().send("one");
+    const two = useTaskStore.getState().send("two");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(1));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(api.runTurn).toHaveBeenCalledTimes(1);
+
+    first.resolve("idle");
+    await one;
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(2));
+    expect(useTaskStore.getState().error).toBeNull();
+    second.resolve("idle");
+    await two;
+  });
+
+  it("a bubble whose entry a log read already shows is not kept twice", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    // The next message is appended (the log holds u2) while its reply is
+    // still on the way; the finishing run's settle reads that log.
+    const reply = deferred<SentMessage>();
+    (api.sendMessage as Mock).mockImplementation(() => reply.promise);
+    const second = useTaskStore.getState().send("again");
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "sent-1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "Hi.",
+          model: "m",
+          interrupted: false,
+        },
+        { t: "user", id: "u2", ts: 3, content: "again", queued: false },
+      ]),
+    );
+    run.resolve("idle");
+    await sending;
+    // The read holds u2; the local bubble is still on screen beside it.
+    expect(
+      useTaskStore.getState().items.filter((i) => i.text === "again"),
+    ).toHaveLength(2);
+    // The reply lands: checked before the next drive's own read, which
+    // would hide a duplicate by replacing the list.
+    const runB = deferred<string>();
+    (api.runTurn as Mock).mockImplementation(() => runB.promise);
+    reply.resolve({ id: "u2", queued: false });
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalledTimes(2));
+    const again = useTaskStore
+      .getState()
+      .items.filter((i) => i.text === "again");
+    expect(again).toHaveLength(1);
+    expect(again[0].key).toBe("u2");
+    runB.resolve("idle");
+    await second;
+  });
+
   it("a send waiting on a forgotten task's record is released when that drive returns", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");

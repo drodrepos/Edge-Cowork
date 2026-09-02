@@ -604,7 +604,30 @@ export const useTaskStore = create<TaskStore>((set, get) => {
    * (!ok && !sawLog) leaves a card genuinely stranded: a successful call
    * consumed its card, whatever the log read did afterwards.
    */
-  const drive = async (
+  const drive = (
+    sessionId: string,
+    call: (onEvent: (e: AgentEvent) => void) => Promise<SessionStatus>,
+  ): Promise<{ ok: boolean; sawLog: boolean }> => {
+    // Registered here, synchronously, before anything is awaited: the
+    // next caller in the same tick then finds this drive and chains
+    // behind it. Awaiting the previous drive first and registering after
+    // let two same-tick calls both pass the check and run at once
+    // (third-round review).
+    const prior = driving.get(sessionId) ?? Promise.resolve();
+    let over = () => {};
+    const inFlight = new Promise<void>((resolve) => {
+      over = resolve;
+    });
+    driving.set(sessionId, inFlight);
+    const run = prior.then(() => driveNow(sessionId, call));
+    void run.then(over, over);
+    void inFlight.then(() => {
+      if (driving.get(sessionId) === inFlight) driving.delete(sessionId);
+    });
+    return run;
+  };
+
+  const driveNow = async (
     sessionId: string,
     call: (onEvent: (e: AgentEvent) => void) => Promise<SessionStatus>,
   ): Promise<{ ok: boolean; sawLog: boolean }> => {
@@ -618,13 +641,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // This drive's record — never over another's: a record already here
     // belongs to a run in flight, and only the drive that made a record
     // removes it (fix-round review).
-    await afterDrives(sessionId);
     const owner = {};
-    let over = () => {};
-    const inFlight = new Promise<void>((resolve) => {
-      over = resolve;
-    });
-    driving.set(sessionId, inFlight);
     if (!liveRuns.has(sessionId)) {
       liveRuns.set(sessionId, {
         text: "",
@@ -657,15 +674,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     }
     // The drive is over only once its own read of the log has applied:
     // a send released any earlier would start a run this settle then
-    // wiped. Released whatever happened, so no waiter is left hanging.
-    let sawLog = false;
-    try {
-      sawLog = await settle(sessionId, status);
-    } finally {
-      over();
-      if (driving.get(sessionId) === inFlight) driving.delete(sessionId);
-    }
-    return { ok, sawLog };
+    // wiped (drive() releases the next caller when this returns, whatever
+    // happened, so no waiter is left hanging).
+    return { ok, sawLog: await settle(sessionId, status) };
   };
 
   /**
@@ -882,16 +893,23 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // here; the bubble wears its entry id so the turn-start marker can
       // find it. Fresh: the run starts now.
       if (token === openToken && isCurrent(sessionId)) {
-        const keyed = get().items.map((i) =>
-          i.key === localKey
-            ? {
-                key: sent.id,
-                kind: i.kind,
-                text: i.text,
-                ...(sent.queued ? { queued: true, pending: true } : {}),
-              }
-            : i,
-        );
+        // A log read that landed meanwhile may already show the entry:
+        // then the bubble under its local key is the same message twice,
+        // and goes (third-round review); otherwise it takes the entry's
+        // id.
+        const items = get().items;
+        const keyed = items.some((i) => i.key === sent.id)
+          ? items.filter((i) => i.key !== localKey)
+          : items.map((i) =>
+              i.key === localKey
+                ? {
+                    key: sent.id,
+                    kind: i.kind,
+                    text: i.text,
+                    ...(sent.queued ? { queued: true, pending: true } : {}),
+                  }
+                : i,
+            );
         // A request may already hold the message: its turn-start marker
         // arrived while the bubble still wore the local key and found
         // nothing. The record kept it; apply it to the real key now.

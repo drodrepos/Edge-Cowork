@@ -5,7 +5,7 @@
 //! touches them; sessions are not cached at all — their JSONL log is the
 //! source of truth and re-reading it is what makes restart-resume correct.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -149,6 +149,11 @@ pub struct AppState {
     grants: Mutex<Vec<GrantRecord>>,
     running: RunTable,
     locks: SessionLocks,
+    /// Tasks deleted while a run of theirs was in flight: that run drops
+    /// the task's lock entry on its way out, since the delete could not
+    /// (the run takes the lock once more before it ends). Recorded by the
+    /// delete, never inferred from the disk.
+    deleted_mid_run: Mutex<HashSet<String>>,
     next_run_id: AtomicU64,
 }
 
@@ -186,6 +191,7 @@ impl AppState {
             grants: Mutex::new(grants),
             running: Arc::new(Mutex::new(HashMap::new())),
             locks: Arc::new(Mutex::new(HashMap::new())),
+            deleted_mid_run: Mutex::new(HashSet::new()),
             next_run_id: AtomicU64::new(1),
             root,
         })
@@ -388,11 +394,14 @@ impl AppState {
                 table.remove(&claim.session_id);
             }
             // A task deleted while this run worked: its lock entry goes
-            // with the run, since the delete could not know the run would
-            // take the lock once more on its way out.
-            if !self.root.session_dir(&claim.session_id).is_dir() {
-                drop(table);
-                self.forget_session_lock(&claim.session_id);
+            // with the run (see `forget_session`).
+            let deleted = self
+                .deleted_mid_run
+                .lock()
+                .map(|mut set| set.remove(&claim.session_id))
+                .unwrap_or(false);
+            if deleted && let Ok(mut locks) = self.locks.lock() {
+                locks.remove(&claim.session_id);
             }
         }
         decided
@@ -421,9 +430,19 @@ impl AppState {
         Ok(())
     }
 
-    /// Drop a deleted task's lock entry; the map otherwise only grows.
-    pub fn forget_session_lock(&self, session_id: &str) {
-        if let Ok(mut map) = self.locks.lock() {
+    /// A task was deleted: drop its lock entry, now if no run of it is
+    /// in flight, else when that run ends — it takes the lock once more
+    /// on its way out. Decided under the run-table lock, so a run cannot
+    /// slip in between the look and the choice.
+    pub fn forget_session(&self, session_id: &str) {
+        let Ok(table) = self.running.lock() else {
+            return;
+        };
+        if table.contains_key(session_id) {
+            if let Ok(mut set) = self.deleted_mid_run.lock() {
+                set.insert(session_id.to_string());
+            }
+        } else if let Ok(mut map) = self.locks.lock() {
             map.remove(session_id);
         }
     }
@@ -460,6 +479,7 @@ mod tests {
             grants: Mutex::new(Vec::new()),
             running: Arc::new(Mutex::new(HashMap::new())),
             locks: Arc::new(Mutex::new(HashMap::new())),
+            deleted_mid_run: Mutex::new(HashSet::new()),
             next_run_id: AtomicU64::new(1),
             root,
         }
@@ -781,32 +801,40 @@ mod tests {
     }
 
     #[test]
-    fn a_deleted_task_s_lock_entry_is_dropped() {
+    fn a_deleted_task_s_lock_entry_is_dropped_at_once_when_nothing_runs() {
         let tmp = TempDir::new().unwrap();
         let state = state_at(&tmp);
         let id = task(&state);
         state.appender().append_user(&id, "hello").unwrap();
         assert_eq!(state.locks.lock().unwrap().len(), 1);
-        state.forget_session_lock(&id);
+        state.forget_session(&id);
         assert!(state.locks.lock().unwrap().is_empty());
+        assert!(state.deleted_mid_run.lock().unwrap().is_empty());
     }
 
-    /// Deleted while its run worked: the run's own end drops the entry it
-    /// re-took on the way out, so the map does not grow by one per such
-    /// delete (third-round review).
+    /// Deleted while its run worked: the delete records it, and the run's
+    /// own end drops the entry it re-took on the way out — the fact comes
+    /// from the delete, not from a look at the disk (third-round review).
     #[test]
     fn a_run_ending_after_its_task_was_deleted_leaves_no_lock_entry() {
         let tmp = TempDir::new().unwrap();
         let state = state_at(&tmp);
         let id = task(&state);
+        state.appender().append_user(&id, "hello").unwrap();
         let claim = state.register_run(&id, CancellationToken::new()).unwrap();
         state.cancel_run(&id);
         state.sessions.delete(&id).unwrap();
-        state.forget_session_lock(&id);
+        state.forget_session(&id);
+        assert_eq!(
+            state.locks.lock().unwrap().len(),
+            1,
+            "kept for the run still in flight"
+        );
         state
             .end_run(&claim, || Ok(Some(SessionStatus::Idle)))
             .unwrap();
         assert!(state.locks.lock().unwrap().is_empty());
+        assert!(state.deleted_mid_run.lock().unwrap().is_empty());
     }
 
     #[test]
