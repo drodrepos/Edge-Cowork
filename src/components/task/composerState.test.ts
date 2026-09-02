@@ -9,6 +9,7 @@ describe("composerState", () => {
       action: "queue",
       title: "Queue for after this reply",
       stop: true,
+      continue: false,
     });
   });
 
@@ -17,6 +18,7 @@ describe("composerState", () => {
       const s = composerState({ status, parked: true, waiting: 0 });
       expect(s.action).toBe("queue");
       expect(s.stop).toBe(false);
+      expect(s.continue).toBe(false);
       expect(s.placeholder).toBe("Answer above, or queue a message for after…");
       expect(s.title).toBe("Queue for after you answer");
     }
@@ -34,24 +36,28 @@ describe("composerState", () => {
       action: "queue",
       title: "Queue for after the task continues",
       stop: false,
+      continue: true,
     });
-    // A card, or a run, outranks it: they say what the task is doing.
-    expect(
-      composerState({
-        status: "awaiting_approval",
-        parked: true,
-        interrupted: true,
-        waiting: 0,
-      }).title,
-    ).toBe("Queue for after you answer");
-    expect(
-      composerState({
-        status: "running",
-        parked: false,
-        interrupted: true,
-        waiting: 0,
-      }).stop,
-    ).toBe(true);
+    // A card, or a run, outranks it: they say what the task is doing, and
+    // Continue is not offered beside them. The composer owns this rule —
+    // the view reads `continue` from it, as it reads `stop` (seventh
+    // round: the view applied the same rule first, so nothing here ran).
+    const carded = composerState({
+      status: "awaiting_approval",
+      parked: true,
+      interrupted: true,
+      waiting: 0,
+    });
+    expect(carded.title).toBe("Queue for after you answer");
+    expect(carded.continue).toBe(false);
+    const working = composerState({
+      status: "running",
+      parked: false,
+      interrupted: true,
+      waiting: 0,
+    });
+    expect(working.stop).toBe(true);
+    expect(working.continue).toBe(false);
   });
 
   it("sends when idle, and says so when queued messages are waiting", () => {
@@ -62,6 +68,7 @@ describe("composerState", () => {
       action: "send",
       title: "Send",
       stop: false,
+      continue: false,
     });
     expect(
       composerState({ status: "idle", parked: false, waiting: 2 }).placeholder,

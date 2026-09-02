@@ -152,7 +152,9 @@ interface TaskStore {
       denial whose result never landed, a question the view cannot
       parse. A message sent now queues behind it, so the view offers
       Continue, which drives, and the composer queues. Set by every log
-      read and cleared by a read that finds otherwise or that fails. */
+      read and cleared by a read that finds otherwise, or by a completed
+      drive whose read failed (its status word stands); a refused drive
+      leaves it, having consumed nothing. */
   interrupted: boolean;
   error: string | null;
 
@@ -570,10 +572,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
    * may need restoring. The not-current exits also return true: not "the
    * log was read" but "the result no longer matters to this session", so
    * a caller must still re-check its own token before acting on false.
+   *
+   * `ok` is whether the command itself completed: without a read, it is
+   * the only word on what the drive left behind.
    */
   const settle = async (
     sessionId: string,
     status: SessionStatus,
+    ok: boolean,
   ): Promise<boolean> => {
     if (!isCurrent(sessionId)) return true;
 
@@ -593,10 +599,15 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       set((s) => ({
         streaming: "",
         liveActions: [],
-        // Without a read, nothing can say the log is still open: the
-        // Continue affordance goes rather than outlive the action it
-        // was offered for.
-        interrupted: false,
+        // Without a read, the command's own ending says what it can. A
+        // command that completed left the engine's status word — an
+        // ended run closed the log, and a parked one drew its card by
+        // event — so the Continue affordance goes rather than outlive
+        // the action it was offered for. A refused command consumed
+        // nothing, so the last read's word stands (seventh-round review:
+        // clearing it here left an idle composer over an open log, every
+        // message queued and nothing to drain it).
+        interrupted: ok ? false : s.interrupted,
         // A parked status is kept so the card stays on screen; anything
         // else collapses to idle, and an unrecognized one says so.
         ...engineStatus(isParkedStatus(status) ? status : "idle", s.error),
@@ -733,7 +744,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // a send released any earlier would start a run this settle then
     // wiped (drive() releases the next caller when this returns, whatever
     // happened, so no waiter is left hanging).
-    return { ok, sawLog: await settle(sessionId, status) };
+    return { ok, sawLog: await settle(sessionId, status, ok) };
   };
 
   /**
@@ -1150,16 +1161,29 @@ function pendingFromLog(entries: SessionEntry[]): {
     }
   }
 
-  // The latest request whose call has no result is the parked approval.
-  // Decided but unanswered, no card is rebuilt: the engine logs the
-  // decision before executing and the result after, so either the tool
-  // is running now or the app died in between, and a read the engine
-  // will re-run without asking must not be asked here. The engine's
-  // `waiting` on the transcript says the log is still open; the store
-  // turns that into `interrupted` when no card came out of this read.
+  // The latest request whose call has no result decides, decided or not
+  // — replay()'s `awaiting`, which an approval's presence settles before
+  // any question is looked at. Decided but unanswered, no card is
+  // rebuilt: the engine logs the decision before executing and the
+  // result after, so either the tool is running now or the app died in
+  // between, and a read the engine will re-run without asking must not
+  // be asked here. The engine's `waiting` on the transcript says the log
+  // is still open; the store turns that into `interrupted` when no card
+  // came out of this read. Walking on past it drew what the engine is
+  // not waiting on — an ask_user call the same turn announced but the
+  // engine never reached, or the withdrawn request a re-presented card
+  // superseded — and both cards refused every answer (seventh-round
+  // review).
+  let awaiting: (typeof requests)[number] | null = null;
   for (let i = requests.length - 1; i >= 0; i -= 1) {
-    const { entry, index } = requests[i];
-    if (resolved.has(index) || decided.has(entry.id)) continue;
+    if (!resolved.has(requests[i].index)) {
+      awaiting = requests[i];
+      break;
+    }
+  }
+  if (awaiting) {
+    const { entry, index } = awaiting;
+    if (decided.has(entry.id)) return idle;
     return {
       pendingApproval: {
         requestId: entry.id,

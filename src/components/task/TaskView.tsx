@@ -135,14 +135,13 @@ export function TaskView({
   // moves up into the flow the moment a request holds it.
   const { settled: settledItems, waiting: waitingItems } =
     splitTrailingPending(shownItems);
-  // The log holds something the view could not draw a card for, and no
-  // run is live to finish it: the task was interrupted, Continue is
-  // offered, and a message queues behind it.
-  const stalled = interrupted && !running && !parked;
+  // What the task offers, Continue included: the log holds something the
+  // view could not draw a card for, and no run is live to finish it. One
+  // rule, owned by the composer (seventh-round review).
   const composer = composerState({
     status,
     parked,
-    interrupted: stalled,
+    interrupted,
     waiting: shownItems.filter((item) => item.pending).length,
   });
 
@@ -496,7 +495,7 @@ export function TaskView({
             />
           ) : null}
 
-          {stalled ? (
+          {composer.continue ? (
             // The app was closed partway through an action the log still
             // holds open — an approved action, a denial whose result never
             // landed, a question this view cannot draw. The log cannot say
