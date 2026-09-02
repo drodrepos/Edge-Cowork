@@ -624,6 +624,127 @@ describe("open", () => {
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingApproval).toBeNull();
     expect(useTaskStore.getState().status).toBe("idle");
+    // …but the state is named, so the view can offer to continue.
+    expect(useTaskStore.getState().interrupted).toEqual({
+      summary: "Write report.md",
+    });
+  });
+
+  it("names no interruption once the approved action's result landed", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+        {
+          t: "approval_decision",
+          request_id: "r1",
+          ts: 2,
+          decision: "approved",
+          remember: false,
+        },
+        toolResult("c1", "ok"),
+      ]),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().interrupted).toBeNull();
+  });
+
+  it("continue drives, and the re-presented card replaces the interruption", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+        assistantWithCall("a1", "c1"),
+        approvalRequest("r1", "c1", "Write report.md"),
+        {
+          t: "approval_decision",
+          request_id: "r1",
+          ts: 2,
+          decision: "approved",
+          remember: false,
+        },
+      ]),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().interrupted).not.toBeNull();
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      onEvent({
+        type: "permissionRequest",
+        requestId: "r1",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write report.md",
+        args: {},
+        destructive: false,
+        canRemember: true,
+        backupRearm: false,
+      });
+      onEvent({ type: "taskState", state: "awaiting_approval" });
+      return Promise.resolve("awaiting_approval");
+    });
+    await useTaskStore.getState().continueRun();
+    expect(api.runTurn).toHaveBeenCalledTimes(1);
+    const s = useTaskStore.getState();
+    expect(s.pendingApproval?.requestId).toBe("r1");
+    expect(s.interrupted).toBeNull();
+    expect(s.status).toBe("awaiting_approval");
+  });
+
+  it("a run parked on a question does not resurrect a stale live approval card", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    // A live approval card a restore left behind, now consumed.
+    useTaskStore.setState({
+      pendingApproval: {
+        requestId: "r1",
+        callId: "c1",
+        tool: "write_file",
+        tier: "write",
+        summary: "Write a.txt",
+        args: {},
+        destructive: false,
+        canRemember: false,
+      },
+    });
+    const questions: AskUserArgs = {
+      questions: [
+        {
+          question: "Which?",
+          header: "Pick",
+          options: [
+            { label: "A", description: "" },
+            { label: "B", description: "" },
+          ],
+          multi_select: false,
+        },
+      ],
+    };
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      onEvent({ type: "askUser", callId: "q1", questions });
+      onEvent({ type: "taskState", state: "awaiting_answer" });
+      return Promise.resolve("awaiting_answer");
+    });
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "sent-1", ts: 1, content: "go", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [{ id: "q1", name: "ask_user", arguments: questions }],
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
+    await useTaskStore.getState().send("go");
+    const s = useTaskStore.getState();
+    expect(s.pendingApproval).toBeNull();
+    expect(s.pendingQuestions?.callId).toBe("q1");
+    expect(s.status).toBe("awaiting_answer");
   });
 
   it("discards a slow read when a newer session has been opened", async () => {
@@ -2167,13 +2288,11 @@ describe("running a turn", () => {
   it("keeps a card the engine re-presented from the crash window, though the log holds its decision", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
-    let emit: (event: AgentEvent) => void = () => {};
     (api.sendMessage as Mock).mockResolvedValue(fresh());
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
-      emit = onEvent;
       // The engine re-presents the decided-but-unexecuted card by event
       // and parks on it.
-      emit({
+      onEvent({
         type: "permissionRequest",
         requestId: "r1",
         callId: "c1",
@@ -2185,7 +2304,7 @@ describe("running a turn", () => {
         canRemember: true,
         backupRearm: false,
       });
-      emit({ type: "taskState", state: "awaiting_approval" });
+      onEvent({ type: "taskState", state: "awaiting_approval" });
       return Promise.resolve("awaiting_approval");
     });
     (api.getTranscript as Mock).mockResolvedValue(

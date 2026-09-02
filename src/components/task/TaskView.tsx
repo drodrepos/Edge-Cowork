@@ -64,12 +64,14 @@ export function TaskView({
     error,
     pendingApproval,
     pendingQuestions,
+    interrupted,
   } = useTaskStore();
   const send = useTaskStore((s) => s.send);
   const stop = useTaskStore((s) => s.stop);
   const respondToApproval = useTaskStore((s) => s.respondToApproval);
   const answer = useTaskStore((s) => s.answer);
   const reloadCard = useTaskStore((s) => s.reloadCard);
+  const continueRun = useTaskStore((s) => s.continueRun);
   const settings = useAppStore((s) => s.settings);
   const model = activeModel(settings);
   // The approval card's confinement line names this task's folders.
@@ -487,6 +489,29 @@ export function TaskView({
                 void answer(pendingQuestions, answers)
               }
             />
+          ) : null}
+
+          {interrupted &&
+          !running &&
+          !parked &&
+          !pendingApproval &&
+          !pendingQuestions ? (
+            // The app was closed while an approved action was being
+            // carried out. The log cannot say whether it ran, so no card
+            // is redrawn; continuing lets the engine find out — it re-runs
+            // a read on its own and asks again about a change.
+            <div className="ec-msg ec-msg--assistant">
+              <p className="ec-task__working">
+                The task was interrupted while carrying out an approved action (
+                {interrupted.summary}).
+              </p>
+              <button
+                className="ec-task__setup"
+                onClick={() => void continueRun()}
+              >
+                Continue
+              </button>
+            </div>
           ) : null}
 
           {needsCardReload(status, pendingApproval, pendingQuestions) ? (

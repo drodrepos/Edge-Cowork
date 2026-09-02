@@ -458,44 +458,30 @@ impl SessionRuntime {
 
     /// Put a card back after a resolution failed before its point of no
     /// return. Every such site — the five in this file — goes through
-    /// here, so the three things a restore must get right live in one
+    /// here, so the two things a restore must get right live in one
     /// place:
     ///
     /// 1. In memory: `pending` holds the card again, so a retry answers
     ///    it instead of hearing "already answered".
     /// 2. On disk, the parked status — WITHOUT the status event. Running
-    ///    was written first (a parked status must always mean an open
-    ///    card, since that status decides whether the next message queues
-    ///    behind one), so the converse is kept here: an open card with
-    ///    "running" on disk made the next message read as fresh. No event,
-    ///    because the frontend reacts to a parked status with no card by
-    ///    showing its "card could not be loaded" affordance (its
-    ///    `needsCardReload`); it re-reads the log after the error and
-    ///    rebuilds the card from there, which is where it belongs.
-    /// 3. Only for a card the frontend CAN rebuild from the log: an
-    ///    approval whose request is undecided, or a question (its
-    ///    unanswered ask_user call). A card re-presented after a crash —
-    ///    `prior_decision` set, the decision already in the log — is one
-    ///    the frontend's `pendingFromLog` skips on purpose, so a parked
-    ///    status for it would queue every message behind a card nobody
-    ///    can see. Such a card keeps "running": the next message is fresh,
-    ///    and its drive re-presents the card from memory, as resume does.
+    ///    was written at the top of the resolution; the status is the
+    ///    sidebar's and the view's word for what the task is doing, and
+    ///    nothing else reads it (whether a message queues is decided from
+    ///    the log, never from this field). No event, because the frontend
+    ///    reacts to a parked status with no card by showing its "card
+    ///    could not be loaded" affordance; it re-reads the log after the
+    ///    error and rebuilds the card from there, which is where it
+    ///    belongs.
     ///
     /// A refused status write is reported; the log still holds the card,
     /// and a rebuilt runtime reads the park from there.
     fn restore_card(&mut self, pending: Pending) {
         let status = match &pending {
-            Pending::Approval {
-                prior_decision: None,
-                ..
-            } => Some(SessionStatus::AwaitingApproval),
-            Pending::Approval { .. } => None,
-            Pending::Question { .. } => Some(SessionStatus::AwaitingAnswer),
+            Pending::Approval { .. } => SessionStatus::AwaitingApproval,
+            Pending::Question { .. } => SessionStatus::AwaitingAnswer,
         };
         self.pending = Some(pending);
-        if let Some(status) = status
-            && let Err(e) = self.write_status(status)
-        {
+        if let Err(e) = self.write_status(status) {
             tracing::error!(session = %self.meta.id, error = %e, "the card is open but its status could not be restored");
         }
     }
@@ -521,14 +507,12 @@ impl SessionRuntime {
 
     /// Append a user message — the tests' path; the app appends through
     /// its own appender. The rule is the app's: queued when a card is
-    /// parked (a run in flight cannot be asked, since this takes `&mut
-    /// self`); anything else, an interrupted run included, is a fresh
-    /// message that starts a run.
+    /// open (the app reads that from the log's pending interaction; here
+    /// it is this instance's `pending`, the same fact), since a run in
+    /// flight cannot be asked — this takes `&mut self`. Anything else, an
+    /// interrupted run included, is a fresh message that starts a run.
     pub fn send_message(&mut self, content: &str) -> Result<(), RuntimeError> {
-        let queued = matches!(
-            self.status,
-            SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
-        );
+        let queued = self.pending.is_some();
         self.store.append(
             &self.meta.id,
             &SessionEntry::User {
@@ -2322,15 +2306,33 @@ impl SessionRuntime {
     /// [`Self::resume`] minus the finish — see [`RunOutcome`].
     pub async fn resume_step(&mut self) -> Result<RunOutcome, RuntimeError> {
         match self.pending.clone() {
-            Some(Pending::Question { call, .. }) => {
-                if let Ok(questions) = AskUserArgs::parse(&call.arguments) {
-                    self.emit(AgentEvent::AskUser {
-                        call_id: call.id.clone(),
-                        questions,
-                    });
+            Some(Pending::Question { call, remaining }) => {
+                match AskUserArgs::parse(&call.arguments) {
+                    Ok(questions) => {
+                        self.emit(AgentEvent::AskUser {
+                            call_id: call.id.clone(),
+                            questions,
+                        });
+                        self.set_status(SessionStatus::AwaitingAnswer)?;
+                        Ok(RunOutcome::Ended(SessionStatus::AwaitingAnswer))
+                    }
+                    // A call the validator rejects is answered with its error,
+                    // exactly as dispatch answers it — never parked: nothing
+                    // could draw a card for it, and a park nobody can answer
+                    // is a task that never replies again (reached only when a
+                    // crash fell between the step and its dispatch).
+                    Err(e) => {
+                        self.pending = None;
+                        self.record_tool_result(
+                            &call.id,
+                            &call.name,
+                            ToolResultStatus::Error,
+                            e.to_result_value(),
+                        )?;
+                        let outcome = self.dispatch_calls(remaining).await?;
+                        self.carry_on(outcome).await
+                    }
                 }
-                self.set_status(SessionStatus::AwaitingAnswer)?;
-                Ok(RunOutcome::Ended(SessionStatus::AwaitingAnswer))
             }
             Some(Pending::Approval {
                 request_id,
@@ -2369,24 +2371,7 @@ impl SessionRuntime {
                         // prior_decision here would now erase the very
                         // signal the real guard reads (fifteenth round).
                         self.emit_approval_card(request_id, &card, tier, summary);
-                        if prior_decision.is_none() {
-                            self.set_status(SessionStatus::AwaitingApproval)?;
-                        } else {
-                            // A card re-presented from the crash window: the
-                            // log holds its request WITH a decision, and the
-                            // frontend rebuilds no card from that (an answered
-                            // request whose slow tool is still running looks
-                            // the same). The card the user sees is the event
-                            // above, so the disk keeps "running" — a parked
-                            // status there would queue every message after a
-                            // relaunch behind a card nothing can draw. This
-                            // instance is parked, and says so (the same rule
-                            // as restore_card).
-                            self.status = SessionStatus::AwaitingApproval;
-                            self.emit(AgentEvent::TaskState {
-                                state: SessionStatus::AwaitingApproval,
-                            });
-                        }
+                        self.set_status(SessionStatus::AwaitingApproval)?;
                         Ok(RunOutcome::Ended(SessionStatus::AwaitingApproval))
                     }
                 }

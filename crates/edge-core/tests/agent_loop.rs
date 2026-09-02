@@ -1358,11 +1358,12 @@ async fn a_failed_target_check_restores_the_card_with_its_status() {
 }
 
 /// A card re-presented after a crash (its decision already in the log)
-/// is one the frontend cannot rebuild from the log, so a failed
-/// resolution keeps "running" on disk for it: the next message is fresh,
-/// and its drive re-presents the card from memory, as resume does.
+/// is parked like any other, on disk as in memory, and a failed
+/// resolution puts it back the same way. Whether a message queues behind
+/// it is the log's call (the decided request has no result), never this
+/// status's.
 #[tokio::test]
-async fn a_re_presented_card_keeps_running_when_its_resolution_fails() {
+async fn a_re_presented_card_is_parked_like_any_other() {
     use std::os::unix::fs::PermissionsExt;
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         vec![
@@ -1410,8 +1411,8 @@ async fn a_re_presented_card_keeps_running_when_its_resolution_fails() {
     assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
     assert_eq!(
         h.store.load_meta(&h.session_id).unwrap().status,
-        SessionStatus::Running,
-        "re-presented from memory: the disk does not say parked, since the log cannot rebuild this card"
+        SessionStatus::AwaitingApproval,
+        "parked on disk as in memory"
     );
 
     let log = h.log_path();
@@ -1419,11 +1420,11 @@ async fn a_re_presented_card_keeps_running_when_its_resolution_fails() {
     let failed = h.rt.resolve_approval(None, true, None, false).await;
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(failed.is_err());
-    assert_eq!(h.rt.status(), SessionStatus::Running, "not parked on disk");
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
     assert_eq!(
         h.store.load_meta(&h.session_id).unwrap().status,
-        SessionStatus::Running,
-        "the frontend cannot rebuild this card from the log; a parked status would queue every message behind it"
+        SessionStatus::AwaitingApproval,
+        "the card came back with its status"
     );
 
     // The retry answers the card held in memory and runs.
@@ -1434,6 +1435,70 @@ async fn a_re_presented_card_keeps_running_when_its_resolution_fails() {
         SessionStatus::Idle
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "replaced");
+}
+
+/// An ask_user call the validator rejects is answered with its error on
+/// resume, as dispatch answers it — never parked: nothing could draw a
+/// card for it, and a park nobody can answer is a task that never
+/// replies again. Reached only when a crash fell between the step and
+/// its dispatch.
+#[tokio::test]
+async fn an_unparsable_question_on_resume_is_answered_with_an_error_not_parked() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Fine, no questions.")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    let u1 = user_ids(&h.entries())[0].clone();
+    h.append(&SessionEntry::Assistant {
+        id: "a1".into(),
+        ts: 2,
+        content: None,
+        tool_calls: vec![ToolCall {
+            id: "q1".into(),
+            name: "ask_user".into(),
+            arguments: json!({"questions": "not a list"}),
+        }],
+        model: "mock-model".into(),
+        usage: None,
+        stop: None,
+        interrupted: false,
+        answers_through: Some(u1),
+    });
+    h.store
+        .set_status(&h.session_id, SessionStatus::Running)
+        .unwrap();
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.status(),
+        SessionStatus::AwaitingAnswer,
+        "replay parks on the call"
+    );
+
+    assert_eq!(h.rt.resume().await.unwrap(), SessionStatus::Idle);
+    assert!(
+        h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, status: ToolResultStatus::Error, .. } if call_id == "q1"
+        )),
+        "the call is answered with its error"
+    );
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Idle
+    );
+    assert!(
+        !h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::AskUser { .. })),
+        "no card was announced"
+    );
+    assert_eq!(
+        h.server.requests().await.len(),
+        1,
+        "the model was told and replied"
+    );
 }
 
 /// The answer-record restore site: an answer the log refuses hands the

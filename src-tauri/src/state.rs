@@ -108,10 +108,15 @@ impl Appender {
     /// is queued. Behind a run live in this process it is: the run's own
     /// final check ([`AppState::end_run`]) takes the same lock, so a run
     /// that is still listed will read the log again before it ends and
-    /// find the message. Behind a parked card it is too: nothing runs
+    /// find the message. Behind an open card it is too: nothing runs
     /// until the card is answered, and the message joins the turn after
-    /// it. Anything else — idle, interrupted, or a "running" left behind
-    /// by a crash — is a fresh message, and the caller starts the run.
+    /// it. Whether a card is open is read from the LOG — replay's pending
+    /// interaction, the same reading the engine wakes up with — never
+    /// from the meta status, which is the sidebar's word and can lag the
+    /// log around a crash; five review rounds chased the cases where the
+    /// two disagreed. Anything else — idle, interrupted, a "running" left
+    /// behind by a crash — is a fresh message, and the caller starts the
+    /// run.
     pub fn append_user(&self, session_id: &str, content: &str) -> AppResult<SentMessage> {
         let lock = session_lock(&self.locks, session_id)?;
         let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -120,12 +125,10 @@ impl Appender {
             .lock()
             .map_err(|_| AppError::Message("run table lock poisoned".into()))?
             .contains_key(session_id);
-        let meta = self.sessions.load_meta(session_id)?;
         let queued = live
-            || matches!(
-                meta.status,
-                SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
-            );
+            || edge_core::storage::replay::replay(&self.sessions.entries(session_id)?)
+                .pending
+                .is_some();
         let id = edge_core::storage::new_id();
         self.sessions.append(
             session_id,
@@ -435,20 +438,22 @@ impl AppState {
     /// on its way out. Decided under the run-table lock, so a run cannot
     /// slip in between the look and the choice.
     pub fn forget_session(&self, session_id: &str) {
-        // A poisoned run table cannot say whether a run is live; the entry
-        // goes now rather than leak (the method this replaced always
-        // dropped it).
-        let live = self
-            .running
-            .lock()
-            .map(|table| table.contains_key(session_id))
-            .unwrap_or(false);
-        if live {
-            if let Ok(mut set) = self.deleted_mid_run.lock() {
-                set.insert(session_id.to_string());
+        // The table guard is held across the look and the choice: end_run
+        // consults the deleted set under the same guard, so the two cannot
+        // interleave and leave both entries behind. A poisoned table
+        // cannot say whether a run is live; the entry goes now rather than
+        // leak.
+        match self.running.lock() {
+            Ok(table) if table.contains_key(session_id) => {
+                if let Ok(mut set) = self.deleted_mid_run.lock() {
+                    set.insert(session_id.to_string());
+                }
             }
-        } else if let Ok(mut map) = self.locks.lock() {
-            map.remove(session_id);
+            _ => {
+                if let Ok(mut map) = self.locks.lock() {
+                    map.remove(session_id);
+                }
+            }
         }
     }
 
@@ -668,35 +673,108 @@ mod tests {
         assert!(state.register_run(&id, CancellationToken::new()).is_ok());
     }
 
-    /// Parked on a card: queued (it joins the turn after the answer).
-    /// A stale "running" left by a crash, with nothing live: fresh.
+    /// Whether a card is open is read from the log, whatever the meta
+    /// status says: a parked status over a settled log never queues (that
+    /// was the wedge), and an open card — undecided, or decided with no
+    /// result, the crash window — queues under any status.
     #[test]
-    fn a_message_is_queued_behind_a_card_but_not_behind_a_stale_running() {
+    fn a_message_queues_behind_a_card_the_log_holds_open_whatever_the_status_says() {
+        use edge_core::permission::RiskTier;
+        use edge_core::protocol::ToolCall;
+        use edge_core::storage::sessions::{ApprovalOutcome, ToolResultStatus};
         let tmp = TempDir::new().unwrap();
         let state = state_at(&tmp);
         let id = task(&state);
-        for parked in [
+        let append = |e: &SessionEntry| state.sessions.append(&id, e).unwrap();
+        append(&SessionEntry::User {
+            id: "u1".into(),
+            ts: 1,
+            content: "write it".into(),
+            queued: false,
+        });
+        append(&SessionEntry::Assistant {
+            id: "a1".into(),
+            ts: 2,
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({"path": "/g/a.md", "content": "x"}),
+            }],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+            answers_through: Some("u1".into()),
+        });
+        append(&SessionEntry::ApprovalRequest {
+            id: "r1".into(),
+            ts: 3,
+            call_id: "c1".into(),
+            tool: "write_file".into(),
+            summary: "Write a.md".into(),
+            risk: RiskTier::Write,
+            paused_after: None,
+            backup_id: None,
+            backup_fresh: false,
+            backup_error: None,
+            backup_rearm: false,
+            escalation: None,
+            target_digest: None,
+            trash_detail: None,
+        });
+        // An undecided card: queued under every status, "running" included.
+        for status in [
+            SessionStatus::Running,
+            SessionStatus::Idle,
             SessionStatus::AwaitingApproval,
-            SessionStatus::AwaitingAnswer,
         ] {
-            state.sessions.set_status(&id, parked).unwrap();
+            state.sessions.set_status(&id, status).unwrap();
             assert!(
                 state
                     .appender()
-                    .append_user(&id, "while parked")
+                    .append_user(&id, "while the card is up")
                     .unwrap()
-                    .queued
+                    .queued,
+                "{status:?}: the log holds an open card"
             );
         }
-        for not_parked in [
-            SessionStatus::Running,
-            SessionStatus::Interrupted,
-            SessionStatus::Idle,
+        // The crash window — decided, no result: still an open card.
+        append(&SessionEntry::ApprovalDecision {
+            request_id: "r1".into(),
+            ts: 4,
+            decision: ApprovalOutcome::Approved,
+            message: None,
+            remember: false,
+        });
+        state
+            .sessions
+            .set_status(&id, SessionStatus::Running)
+            .unwrap();
+        assert!(
+            state
+                .appender()
+                .append_user(&id, "after the quit")
+                .unwrap()
+                .queued
+        );
+        // Settled: the result landed. A parked status left on disk queues
+        // nothing — the log says nothing is waiting.
+        append(&SessionEntry::Tool {
+            call_id: "c1".into(),
+            ts: 5,
+            name: "write_file".into(),
+            status: ToolResultStatus::Ok,
+            result: serde_json::json!({}),
+        });
+        for status in [
+            SessionStatus::AwaitingApproval,
+            SessionStatus::AwaitingAnswer,
         ] {
-            state.sessions.set_status(&id, not_parked).unwrap();
+            state.sessions.set_status(&id, status).unwrap();
             assert!(
                 !state.appender().append_user(&id, "fresh").unwrap().queued,
-                "{not_parked:?} with no live run starts a run"
+                "{status:?} over a settled log: a fresh message starts a run"
             );
         }
     }
