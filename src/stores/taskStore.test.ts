@@ -1152,7 +1152,7 @@ describe("running a turn", () => {
     await sending;
   });
 
-  it("a refused duplicate drive leaves no ending behind", async () => {
+  it("an answer during a run waits for the run, and a card the log does not hold is dropped", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     const run = deferred<string>();
@@ -1160,7 +1160,8 @@ describe("running a turn", () => {
     (api.runTurn as Mock).mockImplementation(() => run.promise);
     const sending = useTaskStore.getState().send("hello");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
-    // A stale card answered while the run is in flight: the backend refuses.
+    // A stale card answered while the run is in flight: the answer waits
+    // for the run to be entirely over rather than race it to the backend.
     useTaskStore.setState({
       status: "awaiting_approval",
       pendingApproval: {
@@ -1174,14 +1175,18 @@ describe("running a turn", () => {
         canRemember: false,
       },
     });
-    (api.resolveApproval as Mock).mockRejectedValue(
-      new Error(
-        "This task is already working. Wait for it to finish, or stop it first.",
-      ),
-    );
-    await useTaskStore.getState().respondToApproval("r-stale", true, {});
+    const answering = useTaskStore
+      .getState()
+      .respondToApproval("r-stale", true, {});
+    await Promise.resolve();
+    expect(api.resolveApproval).not.toHaveBeenCalled();
     run.resolve("idle");
     await sending;
+    await answering;
+    // The run's own read of the log held no such card, so there was
+    // nothing to answer: no call, no error, no ending.
+    expect(api.resolveApproval).not.toHaveBeenCalled();
+    expect(useTaskStore.getState().pendingApproval).toBeNull();
     useTaskStore.getState().clear();
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().error).toBeNull();
@@ -1972,6 +1977,118 @@ describe("running a turn", () => {
     expect(useTaskStore.getState().streaming).toBe("second run");
     runB.resolve("idle");
     await second;
+  });
+
+  it("a message sent while the previous settle's read is in flight survives that read", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation(() => run.promise);
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+
+    // The run's command returns; its settle's read is slow — and it was
+    // taken before the next message was appended.
+    const slow = deferred<Transcript>();
+    (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
+    run.resolve("idle");
+    await vi.waitFor(() => expect(api.getTranscript).toHaveBeenCalledTimes(2));
+    (api.sendMessage as Mock).mockResolvedValue({ id: "u2", queued: false });
+    (api.runTurn as Mock).mockResolvedValue("idle");
+    const second = useTaskStore.getState().send("again");
+    await vi.waitFor(() =>
+      expect(api.sendMessage).toHaveBeenLastCalledWith("A", "again"),
+    );
+    expect(useTaskStore.getState().items.map((i) => i.key)).toContain("u2");
+
+    // The stale snapshot lands: the message sent after it stays.
+    slow.resolve(
+      transcript([
+        { t: "user", id: "sent-1", ts: 1, content: "hello", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: "Hi.",
+          model: "m",
+          interrupted: false,
+        },
+      ]),
+    );
+    await sending;
+    expect(useTaskStore.getState().items.map((i) => i.key)).toEqual([
+      "sent-1",
+      "a1",
+      "u2",
+    ]);
+    await second;
+  });
+
+  it("an approval waits for the parked drive's settle, and the card is not redrawn over its run", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("write it");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({
+      type: "permissionRequest",
+      requestId: "r1",
+      callId: "c1",
+      tool: "write_file",
+      tier: "write",
+      summary: "Write a.md",
+      args: {},
+      destructive: false,
+      canRemember: true,
+      backupRearm: false,
+    });
+    emit({ type: "taskState", state: "awaiting_approval" });
+
+    // The parked drive's command returns; its settle's read is slow.
+    const parkedLog = transcript([
+      { t: "user", id: "sent-1", ts: 1, content: "write it", queued: false },
+      assistantWithCall("a1", "c1"),
+      approvalRequest("r1", "c1", "Write a.md"),
+    ]);
+    const slow = deferred<Transcript>();
+    (api.getTranscript as Mock).mockImplementationOnce(() => slow.promise);
+    run.resolve("awaiting_approval");
+    await vi.waitFor(() => expect(api.getTranscript).toHaveBeenCalledTimes(2));
+
+    // The user approves while that read is in flight.
+    let emitB: (event: AgentEvent) => void = () => {};
+    const runB = deferred<string>();
+    (api.resolveApproval as Mock).mockImplementation(
+      (_id: string, _r: string, _d: unknown, onEvent) => {
+        emitB = onEvent;
+        return runB.promise;
+      },
+    );
+    const approving = useTaskStore.getState().respondToApproval("r1", true, {});
+    await Promise.resolve();
+    expect(api.resolveApproval).not.toHaveBeenCalled();
+
+    // The snapshot lands (it still holds the open card); only then does
+    // the answer go through, and the card is gone for good.
+    slow.resolve(parkedLog);
+    await sending;
+    await vi.waitFor(() =>
+      expect(api.resolveApproval).toHaveBeenCalledTimes(1),
+    );
+    expect(useTaskStore.getState().pendingApproval).toBeNull();
+    emitB({ type: "textDelta", delta: "Writing" });
+    expect(useTaskStore.getState().streaming).toBe("Writing");
+    expect(useTaskStore.getState().pendingApproval).toBeNull();
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    runB.resolve("idle");
+    await approving;
   });
 
   it("a send waiting on a forgotten task's record is released when that drive returns", async () => {

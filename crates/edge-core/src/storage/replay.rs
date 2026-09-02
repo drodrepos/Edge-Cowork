@@ -12,6 +12,15 @@ use crate::tools::trash::TrashDetail;
 /// The ask_user tool is intercepted by the loop, never dispatched.
 pub const ASK_USER_TOOL: &str = "ask_user";
 
+/// The event the engine appends when a run ends — idle after a quiet log,
+/// a Stop, or an error; never when the app crashes out of a run. It is
+/// the one fact both readers of "where did the run end" need: replay
+/// resets the blast-radius state there, and the host asks whether a user
+/// message was logged after the last one. Recorded by the engine at the
+/// finish, never reconstructed from log position or kept in memory
+/// (queueing unit, third round: both reconstructions had holes).
+pub const RUN_ENDED: &str = "run_ended";
+
 /// Appended, on the wire only, to a reply the log marks interrupted — cut
 /// by the user's Stop or a dropped stream. Replayed bare, the truncated
 /// text read as a finished answer: asked to go on, a model put a title on
@@ -189,15 +198,12 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     let mut placed = Placed::default();
     let mut answered: HashMap<String, String> = HashMap::new();
 
-    // Blast-radius state for the run in flight. A non-queued user message
-    // is a run boundary (queued ones are consumed mid-run); the gate resets
-    // there, so the replayed state must too. The two halves reset at
-    // different moments, by their safety polarity: "keep approving" ends
-    // at the fresh message itself — a run the app crashed out of must not
-    // lend its resume to the user's next request — while the spent count
-    // holds until a step has answered that message, so the same crash
-    // cannot refill a budget a remembered rule had already used (queueing
-    // unit reviews, both rounds).
+    // Blast-radius state for the run in flight. The gate resets where the
+    // engine recorded that a run ended (`RUN_ENDED`), so a run the app
+    // crashed out of — no event — keeps its spent count for the pause
+    // card it still owes. "Keep approving" is the one thing a crashed run
+    // must NOT lend to the user's next request, so it also ends at any
+    // fresh (non-queued) message, which only reaches a crashed session.
     let mut unattended_calls: Vec<ToolCall> = Vec::new();
     let mut bulk_resumed = false;
 
@@ -213,17 +219,20 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     held.push(HeldUser {
                         id: id.clone(),
                         content: content.clone(),
-                        queued: *queued,
                     });
                 } else {
                     // Log order is wire order: anything held (a queued
                     // message a finished step did not see) goes first.
                     flush_held(&mut held, &mut messages, &mut placed);
-                    placed.push(&mut messages, id, content, *queued);
+                    placed.push(&mut messages, id, content);
                 }
                 if !queued {
                     bulk_resumed = false;
                 }
+            }
+            SessionEntry::Event { kind, .. } if kind == RUN_ENDED => {
+                unattended_calls.clear();
+                bulk_resumed = false;
             }
             SessionEntry::Assistant {
                 id: step_id,
@@ -257,12 +266,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 messages.push(ChatMessage::assistant(wire_content, tool_calls.clone()));
 
                 // Everything placed since the last step was in this one's
-                // request: answered by it. A fresh message among them is
-                // the run boundary the spent count resets at.
-                if placed.fresh_since_step {
-                    unattended_calls.clear();
-                    placed.fresh_since_step = false;
-                }
+                // request: answered by it.
                 for user_id in placed.since_step.drain(..) {
                     answered.insert(user_id, step_id.clone());
                 }
@@ -518,7 +522,6 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
 struct HeldUser {
     id: String,
     content: String,
-    queued: bool,
 }
 
 /// Bookkeeping for user messages placed on the wire.
@@ -529,25 +532,20 @@ struct Placed {
     /// Entry ids placed since the last assistant message — the messages
     /// no request has contained yet.
     since_step: Vec<String>,
-    /// A non-queued message is among them: the next step starts a run.
-    fresh_since_step: bool,
 }
 
 impl Placed {
-    fn push(&mut self, messages: &mut Vec<ChatMessage>, id: &str, content: &str, queued: bool) {
+    fn push(&mut self, messages: &mut Vec<ChatMessage>, id: &str, content: &str) {
         messages.push(ChatMessage::user(content.to_string()));
         self.last = Some(id.to_string());
         self.since_step.push(id.to_string());
-        if !queued {
-            self.fresh_since_step = true;
-        }
     }
 }
 
 /// Place every held message, in log order.
 fn flush_held(held: &mut Vec<HeldUser>, messages: &mut Vec<ChatMessage>, placed: &mut Placed) {
     for h in held.drain(..) {
-        placed.push(messages, &h.id, &h.content, h.queued);
+        placed.push(messages, &h.id, &h.content);
     }
 }
 
@@ -1283,45 +1281,20 @@ mod tests {
         );
     }
 
-    /// The blast-radius counters reset at a fresh message only once a step
-    /// has answered it. A fresh message with no step yet — the tail of a
-    /// log the app crashed out of — leaves the crashed run's count in
-    /// place, so the pause card the user was owed still comes up.
-    #[test]
-    fn a_fresh_message_no_step_has_answered_keeps_the_previous_run_s_counters() {
-        let log = vec![
-            user("u1", "tidy the folder"),
-            through(
-                assistant_calls(
-                    "a1",
-                    vec![call("c1", "write_file"), call("c2", "write_file")],
-                ),
-                "u1",
-            ),
-            tool_ok("c1", "write_file"),
-            tool_ok("c2", "write_file"),
-            user("u2", "and now this"),
-        ];
-        let state = replay(&log);
-        assert_eq!(
-            state.unattended_calls.len(),
-            2,
-            "nothing has run for u2 yet: the crashed run's two unattended writes still count"
-        );
-
-        let mut answered = log.clone();
-        answered.push(through(assistant_text("a2", "Done."), "u2"));
-        assert!(
-            replay(&answered).unattended_calls.is_empty(),
-            "once a step answers the fresh message, the run it started has a fresh budget"
-        );
+    fn run_ended() -> SessionEntry {
+        SessionEntry::Event {
+            kind: RUN_ENDED.into(),
+            ts: 0,
+            data: serde_json::json!({}),
+        }
     }
 
-    /// "Keep approving" ends at the fresh message itself, while the spent
-    /// count waits for the answering step: a run the app crashed out of
-    /// lends its count to the pause card, never its resume.
+    /// The blast-radius state resets where the engine recorded that a run
+    /// ended. A run the app crashed out of recorded nothing, so its spent
+    /// count carries into the resume — the pause card it owes still comes
+    /// up — while "keep approving" ends at the user's fresh message.
     #[test]
-    fn a_fresh_message_drops_keep_approving_at_once_but_keeps_the_count() {
+    fn the_run_ended_event_is_the_boundary_and_a_crash_keeps_the_count_but_not_the_resume() {
         let pause = |id: &str, call_id: &str| {
             let mut r = request(id, call_id);
             if let SessionEntry::ApprovalRequest { paused_after, .. } = &mut r {
@@ -1329,7 +1302,7 @@ mod tests {
             }
             r
         };
-        let log = vec![
+        let run = vec![
             user("u1", "tidy the folder"),
             through(
                 assistant_calls(
@@ -1343,22 +1316,33 @@ mod tests {
             decision("r2", ApprovalOutcome::Approved, false),
             tool_ok("c2", "write_file"),
         ];
-        let mid_run = replay(&log);
-        assert!(mid_run.bulk_resumed, "the pause card was approved");
+        let mid_run = replay(&run);
+        assert!(mid_run.bulk_resumed);
         assert_eq!(mid_run.unattended_calls.len(), 1);
 
-        let mut after_crash = log.clone();
-        after_crash.push(user("u2", "now clean out the drafts"));
-        let state = replay(&after_crash);
+        // Crashed out, then the user's next message: count kept, resume gone.
+        let mut crashed = run.clone();
+        crashed.push(user("u2", "now clean out the drafts"));
+        let state = replay(&crashed);
+        assert_eq!(
+            state.unattended_calls.len(),
+            1,
+            "the owed pause card still counts"
+        );
         assert!(
             !state.bulk_resumed,
             "the next request gets its pause card back"
         );
-        assert_eq!(
-            state.unattended_calls.len(),
-            1,
-            "the count still holds until a step answers the fresh message"
-        );
+
+        // Ended properly: the event resets both, before anything follows —
+        // a message the host drove on for after a Stop included, though
+        // that one is logged queued.
+        let mut ended = run.clone();
+        ended.push(run_ended());
+        ended.push(queued("u2", "sent right after the stop"));
+        let state = replay(&ended);
+        assert!(state.unattended_calls.is_empty());
+        assert!(!state.bulk_resumed);
     }
 
     /// The engine's own account of which step answered each message —

@@ -387,6 +387,13 @@ impl AppState {
             if table.get(&claim.session_id).map(|(id, _)| *id) == Some(claim.id) {
                 table.remove(&claim.session_id);
             }
+            // A task deleted while this run worked: its lock entry goes
+            // with the run, since the delete could not know the run would
+            // take the lock once more on its way out.
+            if !self.root.session_dir(&claim.session_id).is_dir() {
+                drop(table);
+                self.forget_session_lock(&claim.session_id);
+            }
         }
         decided
     }
@@ -781,6 +788,24 @@ mod tests {
         state.appender().append_user(&id, "hello").unwrap();
         assert_eq!(state.locks.lock().unwrap().len(), 1);
         state.forget_session_lock(&id);
+        assert!(state.locks.lock().unwrap().is_empty());
+    }
+
+    /// Deleted while its run worked: the run's own end drops the entry it
+    /// re-took on the way out, so the map does not grow by one per such
+    /// delete (third-round review).
+    #[test]
+    fn a_run_ending_after_its_task_was_deleted_leaves_no_lock_entry() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        let claim = state.register_run(&id, CancellationToken::new()).unwrap();
+        state.cancel_run(&id);
+        state.sessions.delete(&id).unwrap();
+        state.forget_session_lock(&id);
+        state
+            .end_run(&claim, || Ok(Some(SessionStatus::Idle)))
+            .unwrap();
         assert!(state.locks.lock().unwrap().is_empty());
     }
 

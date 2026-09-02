@@ -241,16 +241,11 @@ pub struct SessionRuntime {
     orphaned_calls: Vec<ToolCall>,
     plan: Option<PlanArgs>,
     run_start: Option<Instant>,
-    /// Recorded by [`Self::finish_run`]: the newest user message in the
-    /// log at the moment the run ended (`Some(None)` when there was none;
-    /// `None` when no finish has been recorded, or its log read failed).
-    /// The host compares the log's newest user message against this to
-    /// tell a message sent after the run ended from one queued before —
-    /// a fact recorded here, at the finish, never reconstructed from log
-    /// position (the first version did, and a Stop before any step
-    /// re-drove the stopped message; fix-round review).
-    finish_mark: Option<Option<String>>,
     run_actions: u32,
+    /// Model turns this run has started: with none, and no action, the
+    /// run did nothing and earns no receipt (a drive that found nothing
+    /// left to do).
+    run_turns: u32,
 }
 
 /// Deepest directory containing both paths.
@@ -292,8 +287,8 @@ impl SessionRuntime {
             orphaned_calls: Vec::new(),
             plan: None,
             run_start: None,
-            finish_mark: None,
             run_actions: 0,
+            run_turns: 0,
         }
     }
 
@@ -453,9 +448,12 @@ impl SessionRuntime {
         let _ = self.events.send(event);
     }
 
+    /// Disk first, memory after: a status the disk refused is not the
+    /// session's status, and the callers that restore a card on failure
+    /// rely on this instance still reading as parked.
     fn set_status(&mut self, status: SessionStatus) -> Result<(), RuntimeError> {
-        self.status = status;
         self.meta = self.store.set_status(&self.meta.id, status)?;
+        self.status = status;
         self.emit(AgentEvent::TaskState { state: status });
         Ok(())
     }
@@ -515,19 +513,22 @@ impl SessionRuntime {
         Ok(turn_needed(&replay::replay(&entries)))
     }
 
-    /// A user message sent after this run ended: the log's newest user
-    /// message when it differs from the one the finish recorded. Such a
-    /// message was marked queued only because the run's claim was still
-    /// listed, so the host drives on for it. Anything the finish already
-    /// saw — queued while the reply streamed or a tool ran, or the very
-    /// message a Stop cut short — waits for the next send, as a Stop
-    /// promises. `None` also when no finish was recorded.
+    /// A user message logged after this run's recorded end (the last
+    /// `run_ended` event). Such a message was marked queued only because
+    /// the run's claim was still listed, so the host drives on for it.
+    /// Anything logged before the end — queued while the reply streamed
+    /// or a tool ran, or the very message a Stop cut short — waits for the
+    /// next send, as a Stop promises. One backward scan of the log; `None`
+    /// also when no end was recorded.
     pub fn user_sent_after_finish(&self) -> Result<Option<String>, RuntimeError> {
-        let Some(mark) = &self.finish_mark else {
-            return Ok(None);
-        };
-        let newest = newest_user_id(&self.store.entries(&self.meta.id)?);
-        Ok(if newest != *mark { newest } else { None })
+        let tail = self.store.last_entry_matching(&self.meta.id, |e| {
+            matches!(e, SessionEntry::User { .. })
+                || matches!(e, SessionEntry::Event { kind, .. } if kind == replay::RUN_ENDED)
+        })?;
+        Ok(match tail {
+            Some(SessionEntry::User { id, .. }) => Some(id),
+            _ => None,
+        })
     }
 
     /// Install a fresh cancellation token for a run the host drives on
@@ -599,24 +600,39 @@ impl SessionRuntime {
     /// for the next one. Public for the host's locked finish (see
     /// [`Self::run_until_quiet`]).
     pub fn finish_run(&mut self) -> Result<SessionStatus, RuntimeError> {
-        // The mark first: a message appended after this read is one the
-        // run ended without, whatever else happens below. A failed read
-        // leaves no mark, and the host then never drives on.
-        self.finish_mark = self
-            .store
-            .entries(&self.meta.id)
-            .ok()
-            .map(|entries| newest_user_id(&entries));
+        // The end of the run is recorded in the log before anything else:
+        // replay resets the blast-radius state there, and the host asks
+        // whether a message was logged after it. Recorded first, a crash
+        // between the two writes reads back as an interrupted run whose
+        // count the event has already reset — the accurate reading. A
+        // failed append is reported, and the log then simply carries no
+        // boundary for this run.
+        if let Err(e) = self.store.append(
+            &self.meta.id,
+            &SessionEntry::Event {
+                kind: replay::RUN_ENDED.into(),
+                ts: now_ms(),
+                data: json!({}),
+            },
+        ) {
+            tracing::error!(session = %self.meta.id, error = %e, "the run's end could not be recorded");
+        }
         self.set_status(SessionStatus::Idle)?;
-        if let Some(start) = self.run_start.take() {
+        // A run that started no turn and ran no action did nothing — a
+        // drive that found the log already answered — and earns no
+        // receipt.
+        if let Some(start) = self.run_start.take()
+            && (self.run_turns > 0 || self.run_actions > 0)
+        {
             self.emit(AgentEvent::TurnFinished {
                 duration_ms: start.elapsed().as_millis() as u64,
                 action_count: self.run_actions,
             });
         }
-        // The counter resets when a run ends, not when one starts, so work
+        // The counters reset when a run ends, not when one starts, so work
         // done on the resume path (before the loop is entered) still counts.
         self.run_actions = 0;
+        self.run_turns = 0;
         // Same boundary for the blast radius: the next run gets a fresh
         // budget and no standing bulk resume.
         self.gate.run_ended();
@@ -656,6 +672,7 @@ impl SessionRuntime {
         // calling a queued message queued the moment a request holds it.
         let seen = replayed.last_user_id.clone();
         self.set_status(SessionStatus::Running)?;
+        self.run_turns += 1;
         self.emit(AgentEvent::TurnStarted {
             turn_id: new_id(),
             answers_through: seen.clone(),
@@ -1554,6 +1571,25 @@ impl SessionRuntime {
                 .into(),
             ));
         };
+        // Running is written BEFORE anything that could settle the card,
+        // never after: a parked status on disk must always mean an open
+        // card in the log, because that status decides whether the next
+        // message queues behind a card. Written after the decision entry,
+        // a quit or a failed meta write between the two left a parked
+        // status over a settled log, and every later message queued behind
+        // nothing — a wedge nothing could undo. Written here, any failure
+        // below leaves "running" over a card the log still holds open,
+        // which this instance keeps and a rebuilt runtime reads straight
+        // back as parked. A refused status write hands the card back
+        // untouched (queueing unit, third round).
+        if let Err(e) = self.set_status(SessionStatus::Running) {
+            self.pending = Some(Pending::Approval {
+                request_id,
+                prior_decision,
+                card,
+            });
+            return Err(e);
+        }
         // The one lookup this resolution needs: the degradation checks,
         // the forfeit bookkeeping, and the execution all speak about the
         // same call.
@@ -1887,14 +1923,6 @@ impl SessionRuntime {
             });
             return Err(e.into());
         }
-        // The decision is on disk and nothing below hands the card back:
-        // executing again, and the status says so from here rather than
-        // from the next model turn. A quit while the approved tool ran
-        // used to leave the meta parked over a settled log, and every
-        // later send queued behind a card that no longer existed; written
-        // any earlier, a resolution that failed its checks left "running"
-        // over a card still open (queueing unit reviews, both rounds).
-        self.set_status(SessionStatus::Running)?;
         let ApprovalCard {
             call,
             remaining,
@@ -2174,6 +2202,14 @@ impl SessionRuntime {
                 json!({"skipped": true, "note": "The user skipped these questions. Proceed with sensible defaults."})
             }
         };
+        // Running before the answer lands, for the reason given at the
+        // decision entry in resolve_approval_step: a parked status must
+        // always mean an open card. A failed status write leaves the
+        // question parked in memory and in the log alike.
+        if let Err(e) = self.set_status(SessionStatus::Running) {
+            self.pending = Some(Pending::Question { call, remaining });
+            return Err(e);
+        }
         // The question is consumed only once its answer is on disk: a
         // failed append otherwise destroyed the parked question in this
         // runtime instance while recording nothing (ninth round).
@@ -2182,9 +2218,6 @@ impl SessionRuntime {
             self.pending = Some(Pending::Question { call, remaining });
             return Err(e);
         }
-        // The answer is on disk: executing again from here (see
-        // resolve_approval_step).
-        self.set_status(SessionStatus::Running)?;
 
         let outcome = self.dispatch_calls(remaining).await?;
         self.carry_on(outcome).await
@@ -2256,14 +2289,6 @@ impl SessionRuntime {
             None => self.run_until_quiet().await,
         }
     }
-}
-
-/// The newest user message in a log, by entry id.
-fn newest_user_id(entries: &[SessionEntry]) -> Option<String> {
-    entries.iter().rev().find_map(|e| match e {
-        SessionEntry::User { id, .. } => Some(id.clone()),
-        _ => None,
-    })
 }
 
 /// Anything left for the model to react to? User input, or fresh tool

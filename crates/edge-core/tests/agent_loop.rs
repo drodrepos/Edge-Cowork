@@ -860,8 +860,12 @@ async fn a_stop_leaves_the_queued_message_for_the_next_run() {
 
     let entries = h.entries();
     let ids = user_ids(&entries);
+    let last_step = entries
+        .iter()
+        .rev()
+        .find(|e| matches!(e, SessionEntry::Assistant { .. }));
     assert!(
-        matches!(entries.last(), Some(SessionEntry::Assistant { interrupted: true, answers_through: Some(m), .. }) if *m == ids[0]),
+        matches!(last_step, Some(SessionEntry::Assistant { interrupted: true, answers_through: Some(m), .. }) if *m == ids[0]),
         "the stopped step still records what it saw: {entries:?}"
     );
     assert_eq!(h.server.requests().await.len(), 1, "a Stop does not run on");
@@ -1044,13 +1048,20 @@ async fn acting_on_an_approval_sets_running_before_the_tool_starts() {
     );
 }
 
-/// The host's question after a run ends: was a message sent AFTER the
-/// finish? The finish records the log's newest message; only a newer one
-/// counts. One queued while the reply streamed or a tool ran sits inside
-/// the mark and waits; so does the very message a Stop cut short before
-/// any step landed (the first version re-drove it — fix-round review).
+fn run_ended_events(entries: &[SessionEntry]) -> usize {
+    entries
+        .iter()
+        .filter(|e| matches!(e, SessionEntry::Event { kind, .. } if kind == "run_ended"))
+        .count()
+}
+
+/// The host's question after a run ends: was a message logged AFTER the
+/// run's recorded end? The finish appends a `run_ended` event; only a
+/// message after it counts. One queued while the reply streamed or a
+/// tool ran sits before the event and waits; so does the very message a
+/// Stop cut short before any step landed.
 #[tokio::test]
-async fn only_a_message_newer_than_the_finish_mark_counts_as_sent_after_the_run() {
+async fn only_a_message_logged_after_the_recorded_end_counts_as_sent_after_the_run() {
     // A Stop before any step: the stopped message is inside the mark.
     let mut h = Harness::start(
         vec![MockTurn::text("never requested")],
@@ -1066,6 +1077,7 @@ async fn only_a_message_newer_than_the_finish_mark_counts_as_sent_after_the_run(
             .any(|e| matches!(e, SessionEntry::Assistant { .. })),
         "no step landed"
     );
+    assert_eq!(run_ended_events(&h.entries()), 1, "the end was recorded");
     assert_eq!(h.server.requests().await.len(), 0);
     assert_eq!(
         h.rt.user_sent_after_finish().unwrap(),
@@ -1073,7 +1085,7 @@ async fn only_a_message_newer_than_the_finish_mark_counts_as_sent_after_the_run(
         "the stopped message is not re-driven"
     );
 
-    // A message sent after the finish is newer than the mark.
+    // A message logged after the recorded end counts.
     h.append(&queued_entry("sent after the stop"));
     let ids = user_ids(&h.entries());
     assert_eq!(
@@ -1110,11 +1122,14 @@ async fn only_a_message_newer_than_the_finish_mark_counts_as_sent_after_the_run(
     assert!(!h.rt.cancel_token().is_cancelled());
 }
 
-/// A resolution that fails before its point of no return — here the
-/// decision entry cannot be written — leaves the status parked, as the
-/// log still is; "running" is written only once the decision is on disk.
+/// A parked status on disk must always mean an open card in the log —
+/// that status decides whether the next message queues behind a card.
+/// So "running" is written BEFORE the entry that settles the card: a
+/// failed decision write then leaves "running" over a card the log still
+/// holds, which a rebuilt runtime reads straight back as parked; and a
+/// failed status write leaves the card open in memory and in the log.
 #[tokio::test]
-async fn a_failed_resolution_leaves_the_status_parked() {
+async fn a_parked_status_always_means_an_open_card() {
     use std::os::unix::fs::PermissionsExt;
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
         vec![
@@ -1133,31 +1148,92 @@ async fn a_failed_resolution_leaves_the_status_parked() {
         SessionStatus::AwaitingApproval
     );
 
+    // The status write fails (the session directory refuses new files):
+    // nothing settles, the card stays open, in memory as on disk.
+    let dir = h.store.data_root().session_dir(&h.session_id);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let failed = h.rt.resolve_approval(None, true, None, false).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
+    assert!(
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::ApprovalDecision { .. })),
+        "no decision landed"
+    );
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::AwaitingApproval
+    );
+
+    // The decision write fails (the log refuses appends): "running" is
+    // already on disk over a card the log still holds open — the state a
+    // quit between the two writes also leaves — and a rebuilt runtime
+    // reads the park back from the log.
     let log = h.log_path();
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o444)).unwrap();
     let failed = h.rt.resolve_approval(None, true, None, false).await;
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(failed.is_err(), "the decision could not be written");
+    assert!(failed.is_err());
     assert_eq!(
         h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Running,
+        "running over an open card: the recoverable direction"
+    );
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.status(), SessionStatus::AwaitingApproval);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
         SessionStatus::AwaitingApproval,
-        "the card is still open, on disk as in the log"
+        "the card is re-presented from the log"
     );
 
-    // The retry goes through, and running is written on the way.
-    h.drain_events();
+    // The retry goes through.
     assert_eq!(
         h.rt.resolve_approval(None, true, None, false)
             .await
             .unwrap(),
         SessionStatus::Idle
     );
-    assert!(h.drain_events().iter().any(|e| matches!(
-        e,
-        AgentEvent::TaskState {
-            state: SessionStatus::Running
-        }
-    )));
+    assert!(h.grant.path().join("doc.md").exists());
+}
+
+/// A run that started no turn and ran no action — a drive that found the
+/// log already answered — records its end but earns no receipt.
+#[tokio::test]
+async fn a_run_that_did_nothing_records_its_end_without_a_receipt() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("Done.")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(run_ended_events(&h.entries()), 1);
+    assert_eq!(
+        h.drain_events()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::TurnFinished { .. }))
+            .count(),
+        1
+    );
+
+    // Nothing left to do: a second drive ends at once.
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.resume().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(h.server.requests().await.len(), 1, "no request was made");
+    assert_eq!(
+        run_ended_events(&h.entries()),
+        2,
+        "its end is still recorded"
+    );
+    assert!(
+        !h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::TurnFinished { .. })),
+        "no receipt for a run that did nothing"
+    );
 }
 
 /// A crash mid-run, then the user's next message: the budget a
@@ -2117,6 +2193,12 @@ async fn blast_radius_state_survives_reload_while_parked() {
         stop: None,
         interrupted: false,
         answers_through: None,
+    });
+    // …and records its end, which is where the next run's budget begins.
+    h.append(&SessionEntry::Event {
+        kind: "run_ended".into(),
+        ts: 11,
+        data: json!({}),
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 0);

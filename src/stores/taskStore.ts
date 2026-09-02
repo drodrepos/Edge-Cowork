@@ -222,18 +222,44 @@ interface LiveRun {
 const liveRuns = new Map<string, LiveRun>();
 
 /**
- * Drives in flight, by session: each settles when its drive is entirely
- * over — the command returned AND its own transcript read applied. A
- * fresh send waits on this before it drives, so two drives never share
- * one record and a late settle never wipes the next run's rows
- * (queueing unit reviews: the backend releases its claim before its
- * reply lands, so a send in that window is fresh while the previous
- * drive is still returning; and the run record is removed BEFORE the
- * settle, so the record cannot be what the send waits on). Settled by
- * the drive whatever happened, so a task deleted mid-run never leaves a
- * waiter hanging.
+ * The drive in flight for each session: settles when it is entirely over
+ * — the command returned AND its own transcript read applied. Every
+ * drive waits on the one before it, and a card is cleared only after
+ * that wait, so drives never overlap: no late settle can land on a newer
+ * run's rows or redraw a card the user just answered, and no second
+ * drive can share or overwrite the first's record (queueing unit
+ * reviews: the backend releases its claim before its reply lands, so a
+ * send in that window is fresh while the previous drive is still
+ * returning). Settled by the drive whatever happened, so a task deleted
+ * mid-run never leaves a waiter hanging.
  */
 const driving = new Map<string, Promise<void>>();
+
+/** Wait until no drive is in flight for the session. */
+async function afterDrives(sessionId: string): Promise<void> {
+  let prior = driving.get(sessionId);
+  while (prior) {
+    await prior;
+    prior = driving.get(sessionId);
+  }
+}
+
+/**
+ * A log read's items, plus the user messages on screen that the read
+ * does not hold. The log only grows, so a message whose entry id the
+ * snapshot lacks was appended after the read — sent while it was in
+ * flight — and an optimistic bubble still under its local key is
+ * awaiting its reply; both stay, in their order, rather than vanish
+ * until the next read (third-round review).
+ */
+export function withNewerThan(
+  fromLog: TranscriptItem[],
+  onScreen: readonly TranscriptItem[],
+): TranscriptItem[] {
+  const known = new Set(fromLog.map((i) => i.key));
+  const newer = onScreen.filter((i) => i.kind === "user" && !known.has(i.key));
+  return newer.length ? [...fromLog, ...newer] : fromLog;
+}
 
 /**
  * Mark the queued items a request has taken as no longer pending: every
@@ -556,7 +582,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
     set({
-      items: toItems(entries, answered),
+      items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
       ...(live &&
       fromLog.pendingApproval &&
@@ -592,6 +618,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // This drive's record — never over another's: a record already here
     // belongs to a run in flight, and only the drive that made a record
     // removes it (fix-round review).
+    await afterDrives(sessionId);
     const owner = {};
     let over = () => {};
     const inFlight = new Promise<void>((resolve) => {
@@ -666,7 +693,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     const { entries, answered } = transcript;
     const pending = pendingFromLog(entries);
     const patch: Partial<TaskStore> = {
-      items: toItems(entries, answered),
+      items: withNewerThan(toItems(entries, answered), get().items),
       ...pending,
       error: null,
     };
@@ -873,19 +900,22 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       }
       if (sent.queued) return;
 
-      // A fresh message, but a drive may still be in flight here: the
-      // backend released that run's claim before its reply reached the
-      // drive. Wait for that drive to be entirely over rather than start
-      // a second one over its record or under its settle.
-      const prior = driving.get(sessionId);
-      if (prior) await prior;
+      // A fresh message. A drive may still be in flight here — the
+      // backend released that run's claim before its reply reached it —
+      // and drive() waits for it to be entirely over first.
       await drive(sessionId, (onEvent) => api.runTurn(sessionId, onEvent));
     },
 
     respondToApproval: async (requestId, approved, options) => {
       const sessionId = get().sessionId;
+      if (!sessionId) return;
+      // The drive that parked here may still be applying its own read
+      // of the log; the card is cleared only once it is over, or that
+      // read would redraw it over the answer's run.
+      await afterDrives(sessionId);
+      if (!isCurrent(sessionId)) return;
       const pending = get().pendingApproval;
-      if (!sessionId || !pending) return;
+      if (!pending) return;
       // A click aimed at a card that is no longer the open one must not
       // reach the engine as an answer to the replacement.
       if (pending.requestId !== requestId) return;
@@ -914,8 +944,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 
     answer: async (saw, answers) => {
       const sessionId = get().sessionId;
+      if (!sessionId) return;
+      // Same wait as respondToApproval, for the same reason.
+      await afterDrives(sessionId);
+      if (!isCurrent(sessionId)) return;
       const pending = get().pendingQuestions;
-      if (!sessionId || !pending) return;
+      if (!pending) return;
       // A submit aimed at a card that is no longer the open one must not
       // reach the engine as an answer to the replacement. The comparison
       // is the render-bound card's CONTENT, not just the id (models
