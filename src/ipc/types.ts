@@ -87,6 +87,10 @@ export interface ProfileChange {
 export interface Transcript {
   entries: SessionEntry[];
   answered: Record<string, string>;
+  /** The log holds an open interaction, so a message sent now queues
+      behind it — the engine's own reading, the same one the send
+      decision uses. */
+  waiting: boolean;
 }
 
 /** What a send hands back: the entry's id, and whether the message is

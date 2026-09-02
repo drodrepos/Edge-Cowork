@@ -145,14 +145,15 @@ interface TaskStore {
   /** Set while the run is parked waiting on the user. */
   pendingApproval: PendingApproval | null;
   pendingQuestions: PendingQuestions | null;
-  /** The task was interrupted while carrying out an approved action: the
-      log's last request is decided but has no result, and no run is
-      live to finish it. The log cannot say whether the action ran (a
-      slow tool still running looks the same), so no card is rebuilt;
-      the view offers Continue, which drives, and the engine re-runs a
-      read or asks again about a write. Cleared by every log read that
-      finds otherwise. */
-  interrupted: { summary: string } | null;
+  /** The log holds an open interaction the view cannot draw a card for
+      — the engine's `waiting` with no card rebuilt: an approved action
+      the app was closed during (the log cannot say whether it ran, and
+      the engine decides on resume whether to re-run or ask again), a
+      denial whose result never landed, a question the view cannot
+      parse. A message sent now queues behind it, so the view offers
+      Continue, which drives, and the composer queues. Set by every log
+      read and cleared by a read that finds otherwise or that fails. */
+  interrupted: boolean;
   error: string | null;
 
   open: (sessionId: string) => Promise<void>;
@@ -253,6 +254,25 @@ async function afterDrives(sessionId: string): Promise<void> {
     await prior;
     prior = driving.get(sessionId);
   }
+}
+
+/**
+ * The engine says the log holds an open interaction, and this read drew
+ * no card for it: the state the view offers Continue for. One rule for
+ * every card the log cannot rebuild — an approved action the app was
+ * closed during, a denial whose result never landed, a question the
+ * view cannot parse — sourced from the engine's own reading rather than
+ * re-derived here (seventh-round review: the view's own derivation
+ * named only one of the three and called a denial an approval).
+ */
+export function interruptedFrom(
+  waiting: boolean,
+  fromLog: {
+    pendingApproval: PendingApproval | null;
+    pendingQuestions: PendingQuestions | null;
+  },
+): boolean {
+  return waiting && !fromLog.pendingApproval && !fromLog.pendingQuestions;
 }
 
 /**
@@ -573,6 +593,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       set((s) => ({
         streaming: "",
         liveActions: [],
+        // Without a read, nothing can say the log is still open: the
+        // Continue affordance goes rather than outlive the action it
+        // was offered for.
+        interrupted: false,
         // A parked status is kept so the card stays on screen; anything
         // else collapses to idle, and an unrecognized one says so.
         ...engineStatus(isParkedStatus(status) ? status : "idle", s.error),
@@ -589,7 +613,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // questions get no such preference — the live and log-rebuilt payloads
     // are render-equivalent (validQuestions mirrors the engine validator),
     // so the log's card simply wins (tenth round).
-    const { entries, answered } = transcript;
+    const { entries, answered, waiting } = transcript;
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
     // A card the engine re-presented from the crash window — its request
@@ -607,6 +631,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     set({
       items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
+      // The engine says the log is open; this read drew no card for it.
+      interrupted: interruptedFrom(waiting, fromLog),
       ...(live &&
       fromLog.pendingApproval &&
       live.requestId === fromLog.pendingApproval.requestId
@@ -616,7 +642,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         ? {
             pendingApproval: live,
             pendingQuestions: null,
-            interrupted: null,
+            interrupted: false,
             status,
           }
         : {}),
@@ -732,11 +758,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       return false;
     }
     if (token !== openToken || !isCurrent(sessionId)) return false;
-    const { entries, answered } = transcript;
+    const { entries, answered, waiting } = transcript;
     const pending = pendingFromLog(entries);
     const patch: Partial<TaskStore> = {
       items: withNewerThan(toItems(entries, answered), get().items),
       ...pending,
+      interrupted: interruptedFrom(waiting, pending),
       error: null,
     };
     // A run in flight is reconciled against this very snapshot — on
@@ -798,7 +825,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     lastRun: null,
     pendingApproval: null,
     pendingQuestions: null,
-    interrupted: null,
+    interrupted: false,
     error: null,
 
     open: async (sessionId) => {
@@ -812,7 +839,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         lastRun: null,
         pendingApproval: null,
         pendingQuestions: null,
-        interrupted: null,
+        interrupted: false,
         error: null,
         // A task with a run in flight is working from the first paint: an
         // idle composer here let a send race the transcript read
@@ -859,7 +886,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         lastRun: null,
         pendingApproval: null,
         pendingQuestions: null,
-        interrupted: null,
+        interrupted: false,
         error: null,
         status: "idle",
       });
@@ -889,6 +916,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       const likelyQueued =
         liveRuns.has(sessionId) ||
         isParkedStatus(get().status) ||
+        get().interrupted ||
         Boolean(get().pendingApproval || get().pendingQuestions);
       set({
         items: [
@@ -1057,13 +1085,11 @@ export const useTaskStore = create<TaskStore>((set, get) => {
 function pendingFromLog(entries: SessionEntry[]): {
   pendingApproval: PendingApproval | null;
   pendingQuestions: PendingQuestions | null;
-  interrupted: { summary: string } | null;
   status: SessionStatus;
 } {
   const idle = {
     pendingApproval: null,
     pendingQuestions: null,
-    interrupted: null,
     status: "idle" as SessionStatus,
   };
 
@@ -1125,23 +1151,16 @@ function pendingFromLog(entries: SessionEntry[]): {
   }
 
   // The latest request whose call has no result is the parked approval.
-  // Decided but unanswered, it is the crash window: the engine logs the
+  // Decided but unanswered, no card is rebuilt: the engine logs the
   // decision before executing and the result after, so either the tool
-  // is running now (the view knows: a run is live) or the app died in
-  // between. No card is rebuilt — a read the engine will re-run without
-  // asking must not be asked here — but the state is named, and the
-  // view offers to continue.
+  // is running now or the app died in between, and a read the engine
+  // will re-run without asking must not be asked here. The engine's
+  // `waiting` on the transcript says the log is still open; the store
+  // turns that into `interrupted` when no card came out of this read.
   for (let i = requests.length - 1; i >= 0; i -= 1) {
     const { entry, index } = requests[i];
-    if (resolved.has(index)) continue;
-    if (decided.has(entry.id)) {
-      return {
-        ...idle,
-        interrupted: { summary: entry.summary },
-      };
-    }
+    if (resolved.has(index) || decided.has(entry.id)) continue;
     return {
-      interrupted: null,
       pendingApproval: {
         requestId: entry.id,
         callId: entry.call_id,
@@ -1184,7 +1203,6 @@ function pendingFromLog(entries: SessionEntry[]): {
   return {
     pendingApproval: null,
     pendingQuestions: { callId: asked.id, questions },
-    interrupted: null,
     status: "awaiting_answer",
   };
 }

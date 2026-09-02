@@ -22,6 +22,38 @@ describe("composerState", () => {
     }
   });
 
+  it("queues behind an interruption, and says to continue", () => {
+    const s = composerState({
+      status: "idle",
+      parked: false,
+      interrupted: true,
+      waiting: 0,
+    });
+    expect(s).toEqual({
+      placeholder: "Press Continue above, or queue a message for after…",
+      action: "queue",
+      title: "Queue for after the task continues",
+      stop: false,
+    });
+    // A card, or a run, outranks it: they say what the task is doing.
+    expect(
+      composerState({
+        status: "awaiting_approval",
+        parked: true,
+        interrupted: true,
+        waiting: 0,
+      }).title,
+    ).toBe("Queue for after you answer");
+    expect(
+      composerState({
+        status: "running",
+        parked: false,
+        interrupted: true,
+        waiting: 0,
+      }).stop,
+    ).toBe(true);
+  });
+
   it("sends when idle, and says so when queued messages are waiting", () => {
     expect(
       composerState({ status: "idle", parked: false, waiting: 0 }),

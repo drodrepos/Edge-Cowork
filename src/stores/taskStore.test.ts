@@ -49,7 +49,8 @@ globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
 const transcript = (
   entries: Array<SessionEntry | Record<string, unknown>>,
   answered: Record<string, string> = {},
-): Transcript => ({ entries: entries as SessionEntry[], answered });
+  waiting = false,
+): Transcript => ({ entries: entries as SessionEntry[], answered, waiting });
 
 /** The backend's reply to a message that starts a run. */
 let sentSeq = 0;
@@ -624,10 +625,130 @@ describe("open", () => {
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingApproval).toBeNull();
     expect(useTaskStore.getState().status).toBe("idle");
-    // …but the state is named, so the view can offer to continue.
-    expect(useTaskStore.getState().interrupted).toEqual({
-      summary: "Write report.md",
+    // …and with the engine's word that the log is open, the state is
+    // named, so the view can offer to continue.
+    expect(useTaskStore.getState().interrupted).toBe(false);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Write report.md"),
+          {
+            t: "approval_decision",
+            request_id: "r1",
+            ts: 2,
+            decision: "approved",
+            remember: false,
+          },
+        ],
+        {},
+        true,
+      ),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().interrupted).toBe(true);
+  });
+
+  it("the interruption is the engine's word, whatever the card's kind", async () => {
+    // A denial whose result never landed, and a question this view
+    // cannot draw: no card either way, and the engine says the log is
+    // open — Continue is offered for both, with no claim about which.
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "delete it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Delete report.md"),
+          {
+            t: "approval_decision",
+            request_id: "r1",
+            ts: 2,
+            decision: "denied",
+            remember: false,
+          },
+        ],
+        {},
+        true,
+      ),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().interrupted).toBe(true);
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+          {
+            t: "assistant",
+            id: "a1",
+            ts: 2,
+            content: null,
+            tool_calls: [
+              {
+                id: "q1",
+                name: "ask_user",
+                arguments: { questions: "not a list" },
+              },
+            ],
+            model: "m",
+            interrupted: false,
+          },
+        ],
+        {},
+        true,
+      ),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().pendingQuestions).toBeNull();
+    expect(useTaskStore.getState().interrupted).toBe(true);
+    // A card the view CAN draw is not an interruption.
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Write report.md"),
+        ],
+        {},
+        true,
+      ),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().pendingApproval?.requestId).toBe("r1");
+    expect(useTaskStore.getState().interrupted).toBe(false);
+  });
+
+  it("a message sent while interrupted is drawn as queued from the start", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Write report.md"),
+          {
+            t: "approval_decision",
+            request_id: "r1",
+            ts: 2,
+            decision: "approved",
+            remember: false,
+          },
+        ],
+        {},
+        true,
+      ),
+    );
+    await useTaskStore.getState().open("A");
+    const reply = deferred<SentMessage>();
+    (api.sendMessage as Mock).mockImplementation(() => reply.promise);
+    const sending = useTaskStore.getState().send("any update?");
+    expect(useTaskStore.getState().items.at(-1)).toMatchObject({
+      text: "any update?",
+      queued: true,
+      pending: true,
     });
+    reply.resolve(queued("u2"));
+    await sending;
+    expect(api.runTurn).not.toHaveBeenCalled();
   });
 
   it("names no interruption once the approved action's result landed", async () => {
@@ -647,26 +768,57 @@ describe("open", () => {
       ]),
     );
     await useTaskStore.getState().open("A");
-    expect(useTaskStore.getState().interrupted).toBeNull();
+    expect(useTaskStore.getState().interrupted).toBe(false);
+  });
+
+  it("a read that fails after a run drops the interruption rather than outlive it", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Write report.md"),
+          {
+            t: "approval_decision",
+            request_id: "r1",
+            ts: 2,
+            decision: "approved",
+            remember: false,
+          },
+        ],
+        {},
+        true,
+      ),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().interrupted).toBe(true);
+    (api.runTurn as Mock).mockResolvedValue("idle");
+    (api.getTranscript as Mock).mockRejectedValue(new Error("gone"));
+    await useTaskStore.getState().continueRun();
+    expect(useTaskStore.getState().interrupted).toBe(false);
   });
 
   it("continue drives, and the re-presented card replaces the interruption", async () => {
     (api.getTranscript as Mock).mockResolvedValue(
-      transcript([
-        { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
-        assistantWithCall("a1", "c1"),
-        approvalRequest("r1", "c1", "Write report.md"),
-        {
-          t: "approval_decision",
-          request_id: "r1",
-          ts: 2,
-          decision: "approved",
-          remember: false,
-        },
-      ]),
+      transcript(
+        [
+          { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
+          assistantWithCall("a1", "c1"),
+          approvalRequest("r1", "c1", "Write report.md"),
+          {
+            t: "approval_decision",
+            request_id: "r1",
+            ts: 2,
+            decision: "approved",
+            remember: false,
+          },
+        ],
+        {},
+        true,
+      ),
     );
     await useTaskStore.getState().open("A");
-    expect(useTaskStore.getState().interrupted).not.toBeNull();
+    expect(useTaskStore.getState().interrupted).toBe(true);
     (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
       onEvent({
         type: "permissionRequest",
@@ -687,7 +839,7 @@ describe("open", () => {
     expect(api.runTurn).toHaveBeenCalledTimes(1);
     const s = useTaskStore.getState();
     expect(s.pendingApproval?.requestId).toBe("r1");
-    expect(s.interrupted).toBeNull();
+    expect(s.interrupted).toBe(false);
     expect(s.status).toBe("awaiting_approval");
   });
 

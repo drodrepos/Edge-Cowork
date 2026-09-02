@@ -135,9 +135,14 @@ export function TaskView({
   // moves up into the flow the moment a request holds it.
   const { settled: settledItems, waiting: waitingItems } =
     splitTrailingPending(shownItems);
+  // The log holds something the view could not draw a card for, and no
+  // run is live to finish it: the task was interrupted, Continue is
+  // offered, and a message queues behind it.
+  const stalled = interrupted && !running && !parked;
   const composer = composerState({
     status,
     parked,
+    interrupted: stalled,
     waiting: shownItems.filter((item) => item.pending).length,
   });
 
@@ -491,27 +496,18 @@ export function TaskView({
             />
           ) : null}
 
-          {interrupted &&
-          !running &&
-          !parked &&
-          !pendingApproval &&
-          !pendingQuestions ? (
-            // The app was closed while an approved action was being
-            // carried out. The log cannot say whether it ran, so no card
-            // is redrawn; continuing lets the engine find out — it re-runs
-            // a read on its own and asks again about a change.
-            <div className="ec-msg ec-msg--assistant">
-              <p className="ec-task__working">
-                The task was interrupted while carrying out an approved action (
-                {interrupted.summary}).
-              </p>
-              <button
-                className="ec-task__setup"
-                onClick={() => void continueRun()}
-              >
-                Continue
-              </button>
-            </div>
+          {stalled ? (
+            // The app was closed partway through an action the log still
+            // holds open — an approved action, a denial whose result never
+            // landed, a question this view cannot draw. The log cannot say
+            // what happened, so no card is redrawn; continuing lets the
+            // engine find out and ask again if it must. One sentence that
+            // is true in every case.
+            <Notice
+              text="The task was interrupted before it could finish. Continue to pick up where it left off."
+              action="Continue"
+              onAction={() => void continueRun()}
+            />
           ) : null}
 
           {needsCardReload(status, pendingApproval, pendingQuestions) ? (
@@ -519,18 +515,11 @@ export function TaskView({
             // plus a failed transcript read). The card is safe in the log;
             // never redraw a consumed one — offer the honest reload
             // instead of a silent empty view.
-            <div className="ec-msg ec-msg--assistant">
-              <p className="ec-task__working">
-                The task is waiting for your input, but the card couldn't be
-                loaded.
-              </p>
-              <button
-                className="ec-task__setup"
-                onClick={() => void reloadCard()}
-              >
-                Reload the card
-              </button>
-            </div>
+            <Notice
+              text="The task is waiting for your input, but the card couldn't be loaded."
+              action="Reload the card"
+              onAction={() => void reloadCard()}
+            />
           ) : null}
 
           {streaming ? (
@@ -728,6 +717,26 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       className={`ec-msg__tool ec-msg__copy${copied ? " is-copied" : ""}`}
       onClick={() => void copy()}
     />
+  );
+}
+
+/** A notice in the transcript with one thing to do about it. */
+function Notice({
+  text,
+  action,
+  onAction,
+}: {
+  text: string;
+  action: string;
+  onAction: () => void;
+}) {
+  return (
+    <div className="ec-msg ec-msg--assistant">
+      <p className="ec-task__working">{text}</p>
+      <button className="ec-task__setup" onClick={onAction}>
+        {action}
+      </button>
+    </div>
   );
 }
 

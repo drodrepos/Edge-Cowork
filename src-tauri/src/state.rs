@@ -777,6 +777,31 @@ mod tests {
                 "{status:?} over a settled log: a fresh message starts a run"
             );
         }
+        // An unanswered question is an open card too.
+        append(&SessionEntry::Assistant {
+            id: "a2".into(),
+            ts: 6,
+            content: None,
+            tool_calls: vec![ToolCall {
+                id: "q1".into(),
+                name: "ask_user".into(),
+                arguments: serde_json::json!({"questions": []}),
+            }],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+            answers_through: None,
+        });
+        state.sessions.set_status(&id, SessionStatus::Idle).unwrap();
+        assert!(
+            state
+                .appender()
+                .append_user(&id, "while the question is up")
+                .unwrap()
+                .queued,
+            "an unanswered question queues the message"
+        );
     }
 
     /// An error in the decision releases the claim too: a run that failed

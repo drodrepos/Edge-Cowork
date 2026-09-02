@@ -235,6 +235,13 @@ pub struct Transcript {
     /// User entry id → the assistant entry that answered it. A queued
     /// message absent here is still waiting.
     pub answered: std::collections::HashMap<String, String>,
+    /// The log holds an open interaction — replay's pending, the same
+    /// fact the send decision reads — so a message sent now queues
+    /// behind it. The view draws the card when the log lets it; when it
+    /// cannot (a decision with no result, a question it cannot parse),
+    /// this is what tells it to offer Continue instead of an idle
+    /// composer over a queue nothing will drain.
+    pub waiting: bool,
 }
 
 /// Read a session's full log. On a blocking thread because transcripts grow
@@ -248,8 +255,12 @@ pub async fn get_transcript(
     let sessions = state.sessions.clone();
     tokio::task::spawn_blocking(move || {
         let entries = sessions.entries(&session_id)?;
-        let answered = edge_core::storage::replay::replay(&entries).answered;
-        Ok(Transcript { entries, answered })
+        let replayed = edge_core::storage::replay::replay(&entries);
+        Ok(Transcript {
+            entries,
+            waiting: replayed.pending.is_some(),
+            answered: replayed.answered,
+        })
     })
     .await
     .map_err(join_err)?
@@ -258,11 +269,10 @@ pub async fn get_transcript(
 // ------------------------------------------------------------------- runs
 
 /// Append a user message. The reply says whether it is queued — behind a
-/// run live in this process or a parked card — or a fresh message the
-/// caller now drives; the decision is the appender's, under the run-table
-/// lock. Deliberately does NOT build a runtime — replaying the log and
-/// reading the keychain just to write one line would freeze the window
-/// on every send. The file work runs on a blocking thread.
+/// run live in this process or an open card — or a fresh message the
+/// caller now drives; the decision is the appender's, under the session
+/// lock, and reads the log (no runtime is built, no keychain touched).
+/// The file work runs on a blocking thread.
 #[tauri::command]
 pub async fn send_message(
     state: State<'_, AppState>,

@@ -466,8 +466,9 @@ impl SessionRuntime {
     /// 2. On disk, the parked status — WITHOUT the status event. Running
     ///    was written at the top of the resolution; the status is the
     ///    sidebar's and the view's word for what the task is doing, and
-    ///    nothing else reads it (whether a message queues is decided from
-    ///    the log, never from this field). No event, because the frontend
+    ///    the crash marker a rebuilt runtime reads ("running" at load
+    ///    means interrupted). Whether a message queues is decided from
+    ///    the log, never from this field. No event, because the frontend
     ///    reacts to a parked status with no card by showing its "card
     ///    could not be loaded" affordance; it re-reads the log after the
     ///    error and rebuilds the card from there, which is where it
@@ -1640,17 +1641,14 @@ impl SessionRuntime {
                 .into(),
             ));
         };
-        // Running is written BEFORE anything that could settle the card,
-        // never after: a parked status on disk must always mean an open
-        // card in the log, because that status decides whether the next
-        // message queues behind a card. Written after the decision entry,
-        // a quit or a failed meta write between the two left a parked
-        // status over a settled log, and every later message queued behind
-        // nothing — a wedge nothing could undo. Written here, any failure
-        // below leaves "running" over a card the log still holds open,
-        // which this instance keeps and a rebuilt runtime reads straight
-        // back as parked. A refused status write hands the card back
-        // untouched (queueing unit, third round).
+        // Running is written here, before the checks and the decision
+        // entry: from this point the task is acting on the answer, and
+        // the status is what the sidebar and the view say about it (and
+        // what a rebuilt runtime reads as "interrupted" when the app died
+        // mid-run). Nothing decides from it whether a message queues —
+        // that is read from the log. Any failure below hands the card
+        // back with its parked status (restore_card); a refused status
+        // write hands the card back untouched.
         if let Err(e) = self.set_status(SessionStatus::Running) {
             self.pending = Some(Pending::Approval {
                 request_id,
@@ -2274,10 +2272,10 @@ impl SessionRuntime {
                 json!({"skipped": true, "note": "The user skipped these questions. Proceed with sensible defaults."})
             }
         };
-        // Running before the answer lands, for the reason given at the
-        // decision entry in resolve_approval_step: a parked status must
-        // always mean an open card. A failed status write leaves the
-        // question parked in memory and in the log alike.
+        // Running before the answer lands, as at the decision entry in
+        // resolve_approval_step: acting on the answer from here. A failed
+        // status write leaves the question parked in memory and in the
+        // log alike.
         if let Err(e) = self.set_status(SessionStatus::Running) {
             self.pending = Some(Pending::Question { call, remaining });
             return Err(e);
@@ -2307,32 +2305,17 @@ impl SessionRuntime {
     pub async fn resume_step(&mut self) -> Result<RunOutcome, RuntimeError> {
         match self.pending.clone() {
             Some(Pending::Question { call, remaining }) => {
-                match AskUserArgs::parse(&call.arguments) {
-                    Ok(questions) => {
-                        self.emit(AgentEvent::AskUser {
-                            call_id: call.id.clone(),
-                            questions,
-                        });
-                        self.set_status(SessionStatus::AwaitingAnswer)?;
-                        Ok(RunOutcome::Ended(SessionStatus::AwaitingAnswer))
-                    }
-                    // A call the validator rejects is answered with its error,
-                    // exactly as dispatch answers it — never parked: nothing
-                    // could draw a card for it, and a park nobody can answer
-                    // is a task that never replies again (reached only when a
-                    // crash fell between the step and its dispatch).
-                    Err(e) => {
-                        self.pending = None;
-                        self.record_tool_result(
-                            &call.id,
-                            &call.name,
-                            ToolResultStatus::Error,
-                            e.to_result_value(),
-                        )?;
-                        let outcome = self.dispatch_calls(remaining).await?;
-                        self.carry_on(outcome).await
-                    }
-                }
+                // Handed back to dispatch, which owns the ask_user rule in
+                // both directions: a call it can parse re-parks — card
+                // before status, the same card and remaining list — and
+                // one it cannot is answered with its error, never parked
+                // (a park nobody can answer is a task that never replies
+                // again; reached when a crash fell between the step and
+                // its dispatch). One rule, one place.
+                self.pending = None;
+                let calls: Vec<ToolCall> = std::iter::once(call).chain(remaining).collect();
+                let outcome = self.dispatch_calls(calls).await?;
+                self.carry_on(outcome).await
             }
             Some(Pending::Approval {
                 request_id,
