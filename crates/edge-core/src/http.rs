@@ -1,0 +1,37 @@
+use std::time::Duration;
+
+use futures_util::StreamExt;
+
+pub fn client(connect: Duration, total: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(connect)
+        .timeout(total)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub struct Body {
+    pub bytes: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub async fn read_capped(response: reqwest::Response, cap: usize) -> Result<Body, reqwest::Error> {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let room = cap.saturating_sub(bytes.len());
+        if chunk.len() > room {
+            bytes.extend_from_slice(&chunk[..room]);
+            return Ok(Body {
+                bytes,
+                truncated: true,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Body {
+        bytes,
+        truncated: false,
+    })
+}

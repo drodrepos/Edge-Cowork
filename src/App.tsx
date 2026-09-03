@@ -241,6 +241,7 @@ export default function App() {
           inert={showSettings || openProjectId != null}
           // The chip and the empty-state nudge are both about models.
           onOpenSettings={() => openSettingsAt("models")}
+          onManageSearch={() => openSettingsAt("search")}
           onRevealTask={(id) => void revealTask(id)}
           onOpenProject={openProjectView}
         />

@@ -1345,6 +1345,7 @@ const ERROR_LABELS: Record<string, string> = {
     "nothing was changed — the backup record couldn't be written",
   stale_overwrite:
     "nothing was changed — the file has to be read again before it's replaced",
+  key_rejected: "search key rejected — replace it in Settings",
   failed: "failed",
 };
 

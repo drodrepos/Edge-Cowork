@@ -30,4 +30,8 @@ model_label: string,
  * scope. Only explicit user action (the grant dialog or the quick-pick)
  * adds to it; sessions from before folder grants load as empty.
  */
-session_grants: Array<string>, created_at: number, updated_at: number, };
+session_grants: Array<string>, 
+/**
+ * The web-search provider this task uses; None is "Search off".
+ */
+search_provider_id?: string | null, created_at: number, updated_at: number, };

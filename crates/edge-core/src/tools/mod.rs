@@ -8,6 +8,7 @@ pub mod fs;
 pub mod interaction;
 pub mod shell;
 pub mod trash;
+pub mod web;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -31,6 +32,8 @@ pub enum ToolError {
     Io(String),
     #[error("{0}")]
     Failed(String),
+    #[error("{0}")]
+    KeyRejected(String),
 }
 
 impl ToolError {
@@ -41,6 +44,7 @@ impl ToolError {
             ToolError::Sandbox(_) => "outside_working_folders",
             ToolError::Io(_) => "io_error",
             ToolError::Failed(_) => "failed",
+            ToolError::KeyRejected(_) => "key_rejected",
         };
         serde_json::json!({"error": {"type": kind, "message": self.to_string()}})
     }

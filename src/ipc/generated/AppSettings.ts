@@ -2,7 +2,7 @@
 import type { Appearance } from "./Appearance";
 import type { ModelConfig } from "./ModelConfig";
 import type { PermissionMode } from "./PermissionMode";
-import type { SearchConfig } from "./SearchConfig";
+import type { SearchProviderConfig } from "./SearchProviderConfig";
 
 export type AppSettings = { appearance: Appearance, 
 /**
@@ -17,7 +17,11 @@ active_model_id: string | null, active_profile_id: string | null,
  * Extra OpenAI-compatible endpoints to probe alongside the well-known
  * local ports.
  */
-custom_endpoints: Array<string>, search: SearchConfig | null, 
+custom_endpoints: Array<string>, search_providers: Array<SearchProviderConfig>, 
+/**
+ * The provider new tasks start on; None is "Search off".
+ */
+last_search_provider_id: string | null, 
 /**
  * True once first-run setup has been completed.
  */

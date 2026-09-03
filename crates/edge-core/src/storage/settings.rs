@@ -9,6 +9,7 @@ use std::fs;
 use serde::{Deserialize, Serialize};
 
 use crate::permission::PermissionMode;
+use crate::search::SearchKind;
 use crate::storage::new_id;
 use crate::storage::paths::DataRoot;
 use crate::storage::sessions::StorageError;
@@ -34,19 +35,6 @@ pub enum ModelKind {
     Cloud,
 }
 
-/// How web search happens for a given model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../src/ipc/generated/")]
-pub enum SearchMode {
-    /// The harness runs searches with the user's search-provider key.
-    Harness,
-    /// The provider retrieves web content server-side; no search tool.
-    Provider,
-    #[default]
-    None,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct ModelConfig {
@@ -68,8 +56,10 @@ pub struct ModelConfig {
     /// 0.0 = most predictable, 2.0 = most varied.
     #[serde(default = "default_temperature")]
     pub temperature: f64,
+    /// True for an endpoint that retrieves web content server-side; the
+    /// app then offers no search of its own for this model.
     #[serde(default)]
-    pub search_mode: SearchMode,
+    pub searches_web: bool,
 }
 
 fn default_context_window() -> u32 {
@@ -91,19 +81,18 @@ impl ModelConfig {
             has_api_key: false,
             context_window: default_context_window(),
             temperature: default_temperature(),
-            search_mode: SearchMode::None,
+            searches_web: false,
         }
     }
 }
 
-/// A web-search provider the user configured (split-key setups).
+/// A web-search provider the user added. Its API key lives in the
+/// keychain under [`crate::keychain::search_account`] of `id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../src/ipc/generated/")]
-pub struct SearchConfig {
-    /// Adapter id: exa, brave, perplexity, tavily, parallel.
-    pub provider: String,
-    #[serde(default)]
-    pub has_api_key: bool,
+pub struct SearchProviderConfig {
+    pub id: String,
+    pub kind: SearchKind,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
@@ -126,7 +115,10 @@ pub struct AppSettings {
     #[serde(default)]
     pub custom_endpoints: Vec<String>,
     #[serde(default)]
-    pub search: Option<SearchConfig>,
+    pub search_providers: Vec<SearchProviderConfig>,
+    /// The provider new tasks start on; None is "Search off".
+    #[serde(default)]
+    pub last_search_provider_id: Option<String>,
     /// True once first-run setup has been completed.
     #[serde(default)]
     pub onboarded: bool,
@@ -145,7 +137,8 @@ impl Default for AppSettings {
             active_model_id: None,
             active_profile_id: None,
             custom_endpoints: Vec::new(),
-            search: None,
+            search_providers: Vec::new(),
+            last_search_provider_id: None,
             onboarded: false,
         }
     }
@@ -179,6 +172,21 @@ impl AppSettings {
         self.model_configs.retain(|m| m.id != id);
         if self.active_model_id.as_deref() == Some(id) {
             self.active_model_id = self.model_configs.first().map(|m| m.id.clone());
+        }
+    }
+
+    pub fn search_provider(&self, id: &str) -> Option<&SearchProviderConfig> {
+        self.search_providers.iter().find(|p| p.id == id)
+    }
+
+    pub fn search_provider_of_kind(&self, kind: SearchKind) -> Option<&SearchProviderConfig> {
+        self.search_providers.iter().find(|p| p.kind == kind)
+    }
+
+    pub fn remove_search_provider(&mut self, id: &str) {
+        self.search_providers.retain(|p| p.id != id);
+        if self.last_search_provider_id.as_deref() == Some(id) {
+            self.last_search_provider_id = None;
         }
     }
 }
@@ -288,6 +296,77 @@ mod tests {
             }
         }
         assert_no_key_field(&parsed);
+    }
+
+    #[test]
+    fn search_providers_and_the_last_selection_round_trip_without_key_material() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::at(tmp.path().into());
+        let mut s = AppSettings::default();
+        s.search_providers.push(SearchProviderConfig {
+            id: "sp-1".into(),
+            kind: SearchKind::Exa,
+        });
+        s.last_search_provider_id = Some("sp-1".into());
+        let mut model = ModelConfig::new_local("M", "http://m/v1", "m");
+        model.searches_web = true;
+        s.upsert_model(model);
+        save(&root, &s).unwrap();
+        let back = load(&root).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.search_provider("sp-1").unwrap().kind, SearchKind::Exa);
+        assert_eq!(
+            back.search_provider_of_kind(SearchKind::Exa).unwrap().id,
+            "sp-1"
+        );
+        assert!(back.search_provider_of_kind(SearchKind::Brave).is_none());
+        assert!(back.model_configs[0].searches_web);
+
+        let raw = std::fs::read_to_string(root.root().join("settings.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["search_providers"][0]["kind"], "exa");
+        assert_eq!(parsed["search_providers"][0].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removing_a_search_provider_clears_a_last_selection_that_named_it() {
+        let mut s = AppSettings::default();
+        for (id, kind) in [("a", SearchKind::Brave), ("b", SearchKind::Tavily)] {
+            s.search_providers.push(SearchProviderConfig {
+                id: id.into(),
+                kind,
+            });
+        }
+        s.last_search_provider_id = Some("a".into());
+        s.remove_search_provider("b");
+        assert_eq!(s.last_search_provider_id.as_deref(), Some("a"));
+        s.remove_search_provider("a");
+        assert_eq!(s.last_search_provider_id, None);
+        assert!(s.search_providers.is_empty());
+    }
+
+    #[test]
+    fn settings_written_before_this_design_still_load() {
+        let raw = serde_json::json!({
+            "appearance": "dark",
+            "last_permission_mode": "ask_every_time",
+            "model_configs": [{
+                "id": "m1", "label": "L", "kind": "local", "base_url": "http://x/v1",
+                "model": "m", "has_api_key": false, "context_window": 4096,
+                "temperature": 0.5, "search_mode": "none"
+            }],
+            "active_model_id": "m1",
+            "active_profile_id": null,
+            "custom_endpoints": [],
+            "search": null,
+            "onboarded": true
+        });
+        let s: AppSettings = serde_json::from_value(raw).unwrap();
+        assert_eq!(s.model_configs[0].label, "L");
+        assert!(!s.model_configs[0].searches_web);
+        assert!(s.search_providers.is_empty());
+        assert_eq!(s.last_search_provider_id, None);
+        assert!(s.onboarded);
     }
 
     #[test]

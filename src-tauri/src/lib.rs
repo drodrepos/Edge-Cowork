@@ -61,6 +61,10 @@ pub fn run() {
             commands::delete_model_config,
             commands::set_active_model,
             commands::set_model_api_key,
+            commands::add_search_provider,
+            commands::set_search_api_key,
+            commands::delete_search_provider,
+            commands::set_search_provider,
             commands::detect_local_servers,
             commands::add_custom_endpoint,
         ])

@@ -5,10 +5,12 @@
 
 pub mod agent;
 pub mod digest;
+pub mod http;
 pub mod keychain;
 pub mod permission;
 pub mod protocol;
 pub mod provider;
 pub mod sandbox;
+pub mod search;
 pub mod storage;
 pub mod tools;

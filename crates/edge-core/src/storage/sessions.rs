@@ -155,6 +155,9 @@ pub struct SessionMeta {
     /// adds to it; sessions from before folder grants load as empty.
     #[serde(default)]
     pub session_grants: Vec<String>,
+    /// The web-search provider this task uses; None is "Search off".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_provider_id: Option<String>,
     #[ts(type = "number")]
     pub created_at: u64,
     #[ts(type = "number")]
@@ -413,6 +416,7 @@ impl SessionStore {
             permission_mode,
             model_label: model_label.to_string(),
             session_grants,
+            search_provider_id: None,
             created_at: now_ms(),
             updated_at: now_ms(),
         };
@@ -1020,6 +1024,7 @@ impl SessionStore {
             m.permission_mode = permission_mode;
             m.model_label = model_label.to_string();
             m.session_grants = session_grants.clone();
+            m.search_provider_id = None;
             m.created_at = now_ms();
             true
         })?;
@@ -1183,6 +1188,7 @@ impl SessionStore {
             // access; a branch that couldn't see those folders would replay
             // work it can no longer continue.
             session_grants: parent_meta.session_grants.clone(),
+            search_provider_id: parent_meta.search_provider_id.clone(),
             created_at: now_ms(),
             updated_at: now_ms(),
         };
@@ -2220,6 +2226,80 @@ mod tests {
         let loaded = s.load_meta(&m.id).unwrap();
         assert_eq!(loaded.session_grants, ["/g/b"]);
         assert!(s.is_blank(&loaded).unwrap());
+    }
+
+    #[test]
+    fn a_recycled_blank_drops_its_search_selection() {
+        let (_g, s) = store();
+        let m = blank_in(&s, "p");
+        s.update_meta(&m.id, |m| {
+            m.search_provider_id = Some("sp-1".into());
+            true
+        })
+        .unwrap();
+        let fresh = s
+            .recycle(
+                &m.id,
+                DEFAULT_TITLE,
+                "p",
+                PermissionMode::AskToMakeChanges,
+                "m",
+                None,
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(fresh.search_provider_id, None);
+        assert_eq!(s.load_meta(&m.id).unwrap().search_provider_id, None);
+    }
+
+    #[test]
+    fn a_branch_keeps_the_parents_search_selection() {
+        let (_g, s) = store();
+        let parent = s
+            .create(
+                "parent",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        s.update_meta(&parent.id, |m| {
+            m.search_provider_id = Some("sp-9".into());
+            true
+        })
+        .unwrap();
+        for e in sample_entries() {
+            s.append(&parent.id, &e).unwrap();
+        }
+        let branch = s.branch(&parent.id, "a2", "parent — branch").unwrap();
+        assert_eq!(branch.search_provider_id.as_deref(), Some("sp-9"));
+        assert_eq!(
+            s.load_meta(&branch.id)
+                .unwrap()
+                .search_provider_id
+                .as_deref(),
+            Some("sp-9")
+        );
+    }
+
+    #[test]
+    fn a_meta_without_a_search_selection_reads_as_search_off_and_writes_none() {
+        let (_g, s) = store();
+        let m = s
+            .create(
+                "t",
+                "p",
+                PermissionMode::AskEveryTime,
+                "m",
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(m.search_provider_id, None);
+        let raw = std::fs::read_to_string(s.meta_path(&m.id)).unwrap();
+        assert!(!raw.contains("search_provider_id"), "{raw}");
     }
 
     /// A lived-in task is never emptied by the recycle path.

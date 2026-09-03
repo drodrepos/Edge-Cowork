@@ -52,6 +52,7 @@ pub struct RuntimeConfig {
     /// The session's project instructions, already capped — empty when the
     /// task is in no project or the project was deleted.
     pub project_instructions: String,
+    pub model_searches_web: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -713,8 +714,10 @@ impl SessionRuntime {
         &mut self,
         replayed: &ReplayState,
     ) -> Result<TurnResult, RuntimeError> {
+        let today = prompt::today_local();
         let system = prompt::assemble(&PromptEnv {
             model_label: &self.config.model,
+            today: &today,
             folders: self
                 .ctx
                 .guard
@@ -725,6 +728,7 @@ impl SessionRuntime {
             permission_mode: self.gate.mode(),
             profile_instructions: &self.config.profile_instructions,
             project_instructions: &self.config.project_instructions,
+            web: crate::tools::web::access(self.registry.as_ref(), self.config.model_searches_web),
         });
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(replayed.messages.clone());

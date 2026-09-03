@@ -9,8 +9,8 @@ import { create } from "zustand";
 import * as api from "@/ipc/commands";
 import { useTaskStore } from "@/stores/taskStore";
 import type {
-  Appearance,
   AppSettings,
+  Appearance,
   DamagedProject,
   GrantRecord,
   ModelConfig,
@@ -18,6 +18,7 @@ import type {
   Profile,
   ProfileChange,
   Project,
+  SearchKind,
   SessionMeta,
 } from "@/ipc/types";
 
@@ -94,6 +95,13 @@ interface AppStore {
   deleteModel: (configId: string) => Promise<void>;
   setActiveModel: (configId: string) => Promise<void>;
   setModelApiKey: (configId: string, apiKey: string | null) => Promise<void>;
+  addSearchProvider: (kind: SearchKind, apiKey: string) => Promise<void>;
+  replaceSearchKey: (providerId: string, apiKey: string) => Promise<void>;
+  deleteSearchProvider: (providerId: string) => Promise<void>;
+  setSearchProvider: (
+    sessionId: string,
+    providerId: string | null,
+  ) => Promise<void>;
   setError: (message: string | null) => void;
   setNotice: (text: string | null) => void;
 }
@@ -317,6 +325,27 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setModelApiKey: async (configId, apiKey) =>
     set({ settings: await api.setModelApiKey(configId, apiKey) }),
+
+  addSearchProvider: async (kind, apiKey) =>
+    set({ settings: await api.addSearchProvider(kind, apiKey) }),
+
+  replaceSearchKey: async (providerId, apiKey) =>
+    set({ settings: await api.setSearchApiKey(providerId, apiKey) }),
+
+  deleteSearchProvider: async (providerId) =>
+    set({ settings: await api.deleteSearchProvider(providerId) }),
+
+  setSearchProvider: async (sessionId, providerId) => {
+    const updated = await api.setSearchProvider(sessionId, providerId);
+    listEpoch += 1;
+    const settings = get().settings;
+    set({
+      sessions: get().sessions.map((s) => (s.id === sessionId ? updated : s)),
+      settings: settings
+        ? { ...settings, last_search_provider_id: providerId }
+        : settings,
+    });
+  },
 
   setError: (message) => set({ error: message }),
 

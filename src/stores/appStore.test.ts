@@ -27,6 +27,10 @@ vi.mock("@/ipc/commands", () => ({
   listGrants: vi.fn(),
   revokeGrant: vi.fn(),
   setPermissionMode: vi.fn(),
+  setSearchProvider: vi.fn(),
+  addSearchProvider: vi.fn(),
+  setSearchApiKey: vi.fn(),
+  deleteSearchProvider: vi.fn(),
   setActiveProfile: vi.fn(),
   deleteProfile: vi.fn(),
   adoptOrphanedTasks: vi.fn(),
@@ -56,6 +60,7 @@ const meta = (id: string, title: string): SessionMeta => ({
   permission_mode: "ask_to_make_changes",
   model_label: "m",
   session_grants: [],
+  search_provider_id: null,
   created_at: 1,
   updated_at: 1,
 });
@@ -727,7 +732,8 @@ describe("setPermissionMode", () => {
         active_model_id: null,
         active_profile_id: null,
         custom_endpoints: [],
-        search: null,
+        search_providers: [],
+        last_search_provider_id: null,
         onboarded: true,
       },
     });

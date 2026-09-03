@@ -21,6 +21,7 @@ import type {
   ProfileChange,
   Project,
   ProjectsListing,
+  SearchKind,
   SentMessage,
   SessionMeta,
   SessionStatus,
@@ -203,6 +204,27 @@ export const setActiveModel = (configId: string) =>
 /** Pass null to clear the stored key. */
 export const setModelApiKey = (configId: string, apiKey: string | null) =>
   invoke<AppSettings>("set_model_api_key", { configId, apiKey });
+
+// -- web search
+
+export const addSearchProvider = (kind: SearchKind, apiKey: string) =>
+  invoke<AppSettings>("add_search_provider", { kind, apiKey });
+
+/** Overwrites the provider's saved key; the provider and every task's
+    selection stay as they are. */
+export const setSearchApiKey = (providerId: string, apiKey: string) =>
+  invoke<AppSettings>("set_search_api_key", { providerId, apiKey });
+
+/** Removes the provider and its key; tasks that selected it read as Search off. */
+export const deleteSearchProvider = (providerId: string) =>
+  invoke<AppSettings>("delete_search_provider", { providerId });
+
+/** Null is Search off. Applies from the next drive; also becomes the
+    default for new tasks. */
+export const setSearchProvider = (
+  sessionId: string,
+  providerId: string | null,
+) => invoke<SessionMeta>("set_search_provider", { sessionId, providerId });
 
 export const detectLocalServers = () =>
   invoke<DiscoveredEndpoint[]>("detect_local_servers");

@@ -1,0 +1,81 @@
+import * as Menu from "@radix-ui/react-dropdown-menu";
+import { Check, Globe, Lock } from "lucide-react";
+import { activeModel, useAppStore } from "@/stores/appStore";
+import { searchChipState } from "./searchChipState";
+
+export function SearchChip({
+  sessionId,
+  onManageSearch,
+}: {
+  sessionId: string;
+  onManageSearch: () => void;
+}) {
+  const session = useAppStore((s) =>
+    s.sessions.find((meta) => meta.id === sessionId),
+  );
+  const settings = useAppStore((s) => s.settings);
+  const setSearchProvider = useAppStore((s) => s.setSearchProvider);
+  const setError = useAppStore((s) => s.setError);
+
+  if (!session || !settings) return null;
+  const state = searchChipState({
+    model: activeModel(settings),
+    providers: settings.search_providers,
+    selectedId: session.search_provider_id ?? null,
+  });
+
+  const select = (providerId: string | null) => {
+    if (state.mode === "menu" && providerId === state.selectedId) return;
+    setSearchProvider(sessionId, providerId).catch((e) => setError(String(e)));
+  };
+
+  return (
+    <Menu.Root>
+      <Menu.Trigger asChild>
+        <button className="ec-composer__chip" title="Web search for this task">
+          {state.mode === "locked" ? (
+            <Lock size={14} strokeWidth={1.75} />
+          ) : (
+            <Globe size={14} strokeWidth={1.75} />
+          )}
+          <span className="ec-composer__chip-label">{state.label}</span>
+        </button>
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Content className="ec-menu" align="start" sideOffset={4}>
+          {state.mode === "locked" ? (
+            <Menu.Label className="ec-menu__note">{state.note}</Menu.Label>
+          ) : (
+            <>
+              <Menu.Item
+                className="ec-menu__item"
+                onSelect={() => select(null)}
+              >
+                <span className="ec-menu__grow">Off</span>
+                {state.selectedId === null ? (
+                  <Check size={13} strokeWidth={2} />
+                ) : null}
+              </Menu.Item>
+              {state.providers.map((provider) => (
+                <Menu.Item
+                  key={provider.id}
+                  className="ec-menu__item"
+                  onSelect={() => select(provider.id)}
+                >
+                  <span className="ec-menu__grow">{provider.name}</span>
+                  {state.selectedId === provider.id ? (
+                    <Check size={13} strokeWidth={2} />
+                  ) : null}
+                </Menu.Item>
+              ))}
+              <Menu.Separator className="ec-menu__separator" />
+              <Menu.Item className="ec-menu__item" onSelect={onManageSearch}>
+                Manage search…
+              </Menu.Item>
+            </>
+          )}
+        </Menu.Content>
+      </Menu.Portal>
+    </Menu.Root>
+  );
+}

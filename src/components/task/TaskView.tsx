@@ -35,15 +35,18 @@ import { composerState } from "./composerState";
 import { splitTrailingPending } from "./transcriptLayout";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
+import { SearchChip } from "./SearchChip";
 import "./TaskView.css";
 
 export function TaskView({
   onOpenSettings,
+  onManageSearch,
   onRevealTask,
   onOpenProject,
   inert = false,
 }: {
   onOpenSettings: () => void;
+  onManageSearch: () => void;
   /** Opens a task wherever it is, clearing any filter that would hide it
       — a fresh branch, or the banner's link back to the parent. */
   onRevealTask: (id: string) => void;
@@ -590,6 +593,7 @@ export function TaskView({
               )}
               {model?.label ?? "No model"}
             </button>
+            <SearchChip sessionId={sessionId} onManageSearch={onManageSearch} />
             <span className="ec-composer__spacer" />
             {composer.action === "queue" ? (
               // Beside Stop while a run works — shown once there is

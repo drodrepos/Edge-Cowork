@@ -6,17 +6,19 @@ use std::sync::Arc;
 
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{AnsweredQuestions, RunOutcome, RuntimeConfig, SessionRuntime};
-use edge_core::keychain::model_account;
+use edge_core::keychain::{model_account, search_account};
 use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
+use edge_core::search::{HttpSearch, SearchKind};
 use edge_core::storage::grants::{self, GrantRecord};
+use edge_core::storage::new_id;
 use edge_core::storage::profiles::Profile;
 use edge_core::storage::projects::{self, DamagedProject, Project, ProjectsListing};
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
-use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig};
+use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig, SearchProviderConfig};
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use serde::Serialize;
@@ -189,6 +191,17 @@ pub fn create_session(
         project_id,
         seed_grants,
     )?;
+    let session = match settings
+        .last_search_provider_id
+        .clone()
+        .filter(|id| settings.search_provider(id).is_some())
+    {
+        Some(id) => state.sessions.update_meta(&session.id, |m| {
+            m.search_provider_id = Some(id.clone());
+            true
+        })?,
+        None => session,
+    };
     Ok(NewTask { session, replaced })
 }
 
@@ -585,11 +598,31 @@ fn build_runtime(
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let events = events.unwrap_or(tx);
 
+    let mut registry = ToolRegistry::standard();
+    let provider = meta
+        .search_provider_id
+        .as_deref()
+        .and_then(|id| settings.search_provider(id))
+        .cloned();
+    if let (false, Some(provider)) = (model.searches_web, provider) {
+        let key = state
+            .secrets
+            .get(&search_account(&provider.id))
+            .map_err(|e| {
+                AppError::Message(format!(
+                    "The API key for {} could not be read from your keychain ({e}). \
+                     Replace it in Settings › Web Search, or set this task's search to Off.",
+                    provider.kind.display_name()
+                ))
+            })?;
+        registry = registry.with_web(Arc::new(HttpSearch::new(provider.kind, key)));
+    }
+
     Ok(SessionRuntime::load(
         session_id,
         state.sessions.clone(),
         Arc::new(OpenAiCompat::new(model.base_url.clone(), api_key)),
-        Arc::new(ToolRegistry::standard()),
+        Arc::new(registry),
         ctx,
         PermissionGate::new(meta.permission_mode),
         RuntimeConfig {
@@ -604,6 +637,7 @@ fn build_runtime(
                 .map(|p| p.effective_instructions())
                 .unwrap_or_default(),
             project_instructions,
+            model_searches_web: model.searches_web,
         },
         events,
     )?)
@@ -1092,6 +1126,114 @@ pub async fn set_model_api_key(
         }
         s.clone()
     })
+}
+
+// ------------------------------------------------------------ web search
+
+#[tauri::command]
+pub async fn add_search_provider(
+    state: State<'_, AppState>,
+    kind: SearchKind,
+    api_key: String,
+) -> AppResult<AppSettings> {
+    let key = api_key.trim().to_string();
+    if key.is_empty() {
+        return Err(AppError::Message("Enter the provider's API key.".into()));
+    }
+    if state.settings()?.search_provider_of_kind(kind).is_some() {
+        return Err(AppError::Message(format!(
+            "{} is already set up. Replace its key instead of adding it again.",
+            kind.display_name()
+        )));
+    }
+    let id = new_id();
+    let account = search_account(&id);
+    let secrets = state.secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        secrets
+            .set(&account, &key)
+            .map_err(|e| AppError::Message(e.to_string()))
+    })
+    .await
+    .map_err(join_err)??;
+    state.update_settings(|s| {
+        s.search_providers.push(SearchProviderConfig {
+            id: id.clone(),
+            kind,
+        });
+        s.clone()
+    })
+}
+
+#[tauri::command]
+pub async fn set_search_api_key(
+    state: State<'_, AppState>,
+    provider_id: String,
+    api_key: String,
+) -> AppResult<AppSettings> {
+    let key = api_key.trim().to_string();
+    if key.is_empty() {
+        return Err(AppError::Message("Enter the provider's API key.".into()));
+    }
+    if state.settings()?.search_provider(&provider_id).is_none() {
+        return Err(AppError::Message(
+            "This search provider is no longer set up.".into(),
+        ));
+    }
+    let account = search_account(&provider_id);
+    let secrets = state.secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        secrets
+            .set(&account, &key)
+            .map_err(|e| AppError::Message(e.to_string()))
+    })
+    .await
+    .map_err(join_err)??;
+    state.settings()
+}
+
+#[tauri::command]
+pub async fn delete_search_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> AppResult<AppSettings> {
+    let account = search_account(&provider_id);
+    let secrets = state.secrets.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = secrets.delete(&account);
+    })
+    .await
+    .map_err(join_err)?;
+    state.update_settings(|s| {
+        s.remove_search_provider(&provider_id);
+        s.clone()
+    })
+}
+
+#[tauri::command]
+pub fn set_search_provider(
+    state: State<'_, AppState>,
+    session_id: String,
+    provider_id: Option<String>,
+) -> AppResult<SessionMeta> {
+    if let Some(id) = provider_id.as_deref()
+        && state.settings()?.search_provider(id).is_none()
+    {
+        return Err(AppError::Message(
+            "That search provider is no longer set up. Pick another, or add one in Settings › Web Search."
+                .into(),
+        ));
+    }
+    let meta = state.sessions.update_meta(&session_id, |m| {
+        if m.search_provider_id == provider_id {
+            false
+        } else {
+            m.search_provider_id = provider_id.clone();
+            true
+        }
+    })?;
+    state.update_settings(|s| s.last_search_provider_id = provider_id)?;
+    Ok(meta)
 }
 
 // ---------------------------------------------------------------- models

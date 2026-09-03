@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   Cloud,
   Folder,
+  Globe,
   Monitor,
   Plus,
   RefreshCw,
@@ -17,6 +18,8 @@ import type {
   DiscoveredEndpoint,
   ModelConfig,
   Profile,
+  SearchKind,
+  SearchProviderConfig,
 } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
 import { folderName } from "@/components/task/FolderChip";
@@ -35,9 +38,10 @@ import {
   utf8Length,
 } from "@/lib/instructionsCap";
 import { UNKNOWN_PROFILE } from "@/lib/profilePill";
+import { SEARCH_KINDS, searchKindName } from "@/lib/searchKinds";
 import { moveTasksBody, orphanRowText } from "@/lib/moveTasksBody";
 
-export type Pane = "models" | "folders" | "profiles" | "appearance";
+export type Pane = "models" | "search" | "folders" | "profiles" | "appearance";
 
 /**
  * Claim Escape while an editor is open, so it closes just that editor and
@@ -101,6 +105,7 @@ export function SettingsPanel({
           {(
             [
               ["models", "Models"],
+              ["search", "Web Search"],
               ["folders", "Folder Access"],
               ["profiles", "Profiles"],
               ["appearance", "Appearance"],
@@ -122,6 +127,7 @@ export function SettingsPanel({
 
         <div className="ec-settings__pane">
           {pane === "models" ? <ModelsPane /> : null}
+          {pane === "search" ? <WebSearchPane /> : null}
           {pane === "folders" ? <FoldersPane /> : null}
           {pane === "profiles" ? <ProfilesPane /> : null}
           {pane === "appearance" ? <AppearancePane /> : null}
@@ -170,7 +176,7 @@ function ModelsPane() {
       has_api_key: false,
       context_window: 32768,
       temperature: 0.7,
-      search_mode: "none",
+      searches_web: false,
     });
   };
 
@@ -288,7 +294,7 @@ function ModelsPane() {
             has_api_key: false,
             context_window: 32768,
             temperature: 0.7,
-            search_mode: "none",
+            searches_web: false,
           })
         }
       >
@@ -444,6 +450,24 @@ function ModelEditor({
           }
         />
       </Field>
+
+      <label className="ec-check">
+        <input
+          type="checkbox"
+          checked={draft.searches_web}
+          onChange={(e) =>
+            setDraft({ ...draft, searches_web: e.target.checked })
+          }
+        />
+        <span className="ec-check__text">
+          <span>This model searches the web on its own</span>
+          <span className="ec-field__hint">
+            For services that retrieve web content server-side. While this model
+            is in use, the composer's search chip reads “included with model”
+            and Edge Cowork's own web search is not offered.
+          </span>
+        </span>
+      </label>
 
       {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 
@@ -915,6 +939,201 @@ function MoveTasksDialog({
 }
 
 // ------------------------------------------------------------- appearance
+
+function WebSearchPane() {
+  const settings = useAppStore((s) => s.settings);
+  const addSearchProvider = useAppStore((s) => s.addSearchProvider);
+  const replaceSearchKey = useAppStore((s) => s.replaceSearchKey);
+  const deleteSearchProvider = useAppStore((s) => s.deleteSearchProvider);
+  const [editor, setEditor] = useState<
+    { mode: "add" } | { mode: "replace"; provider: SearchProviderConfig } | null
+  >(null);
+  const [confirmDelete, setConfirmDelete] =
+    useState<SearchProviderConfig | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const providers = settings?.search_providers ?? [];
+  const available = SEARCH_KINDS.filter(
+    (kind) => !providers.some((p) => p.kind === kind),
+  );
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">Web Search</h2>
+      <p className="ec-settings__lede">
+        Add a search provider to let tasks search the web with your own key.
+        Each task picks a provider, or turns search off, from the search chip in
+        the composer.
+      </p>
+
+      {providers.length === 0 ? (
+        <p className="ec-settings__note">No search providers yet.</p>
+      ) : (
+        <ul className="ec-settings__models">
+          {providers.map((provider) => (
+            <li key={provider.id} className="ec-model">
+              <div className="ec-model__static">
+                <span className="ec-model__icon">
+                  <Globe size={14} strokeWidth={1.75} />
+                </span>
+                <span className="ec-model__text">
+                  <span className="ec-model__label">
+                    {searchKindName(provider.kind)}
+                  </span>
+                  <span className="ec-model__sub">
+                    API key saved in your Mac's keychain
+                  </span>
+                </span>
+              </div>
+              <Button onClick={() => setEditor({ mode: "replace", provider })}>
+                Replace key
+              </Button>
+              <IconButton
+                icon={Trash2}
+                label={`Remove ${searchKindName(provider.kind)}`}
+                onClick={() => setConfirmDelete(provider)}
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <ConfirmDialog
+        open={confirmDelete !== null}
+        title="Remove this search provider?"
+        body={`${
+          confirmDelete ? searchKindName(confirmDelete.kind) : ""
+        } will be removed from Edge Cowork and its API key deleted from your Mac's keychain. Tasks that were using it switch to Search off.`}
+        confirmLabel="Remove"
+        onCancel={() => setConfirmDelete(null)}
+        onConfirm={() => {
+          const target = confirmDelete;
+          setConfirmDelete(null);
+          if (target)
+            deleteSearchProvider(target.id).catch((e) => setError(String(e)));
+        }}
+      />
+
+      <Button
+        variant="outline"
+        icon={Plus}
+        disabled={available.length === 0}
+        onClick={() => setEditor({ mode: "add" })}
+      >
+        Add search provider
+      </Button>
+      <p className="ec-settings__note">
+        Models marked “searches the web on its own” don't use these providers.
+      </p>
+
+      {error ? <p className="ec-settings__error">{error}</p> : null}
+
+      {editor ? (
+        <SearchProviderEditor
+          kinds={available}
+          provider={editor.mode === "replace" ? editor.provider : null}
+          onCancel={() => setEditor(null)}
+          onSave={async (kind, apiKey) => {
+            if (editor.mode === "replace") {
+              await replaceSearchKey(editor.provider.id, apiKey);
+            } else {
+              await addSearchProvider(kind, apiKey);
+            }
+            setEditor(null);
+          }}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function SearchProviderEditor({
+  kinds,
+  provider,
+  onCancel,
+  onSave,
+}: {
+  kinds: SearchKind[];
+  provider: SearchProviderConfig | null;
+  onCancel: () => void;
+  onSave: (kind: SearchKind, apiKey: string) => Promise<void>;
+}) {
+  const [kind, setKind] = useState<SearchKind>(provider?.kind ?? kinds[0]);
+  const [apiKey, setApiKey] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  useEditorDirty(apiKey.length > 0);
+  useEscapeLayer(true, onCancel);
+
+  return (
+    <div className="ec-editor">
+      <h3 className="ec-editor__title">
+        {provider
+          ? `Replace the ${searchKindName(provider.kind)} key`
+          : "Add a search provider"}
+      </h3>
+
+      {provider ? null : (
+        <Field
+          label="Provider"
+          hint="Get a key from the provider's developer dashboard."
+        >
+          <select
+            className="ec-input"
+            value={kind}
+            onChange={(e) => setKind(e.target.value as SearchKind)}
+          >
+            {kinds.map((k) => (
+              <option key={k} value={k}>
+                {searchKindName(k)}
+              </option>
+            ))}
+          </select>
+        </Field>
+      )}
+
+      <Field
+        label="API key"
+        hint={
+          provider
+            ? "A key is saved in your Mac's keychain. The one you type replaces it."
+            : "Stored in your Mac's keychain, never in Edge Cowork's files."
+        }
+      >
+        <input
+          className="ec-input"
+          type="password"
+          value={apiKey}
+          onChange={(e) => setApiKey(e.target.value)}
+        />
+      </Field>
+
+      {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
+
+      <div className="ec-editor__actions">
+        <Button onClick={onCancel}>Cancel</Button>
+        <Button
+          variant="filled"
+          disabled={!apiKey.trim() || saving}
+          onClick={async () => {
+            setSaveError(null);
+            setSaving(true);
+            try {
+              await onSave(kind, apiKey);
+            } catch (e) {
+              setSaveError(String(e));
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          {saving ? "Saving…" : "Save"}
+        </Button>
+      </div>
+    </div>
+  );
+}
 
 function AppearancePane() {
   const settings = useAppStore((s) => s.settings);

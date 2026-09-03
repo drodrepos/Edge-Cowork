@@ -345,6 +345,26 @@ describe("toItems", () => {
     expect(actions[1].note).toBe("failed");
   });
 
+  it("names a rejected search key so the user knows what to fix", () => {
+    const items = toItems([
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [{ id: "c1", name: "web_search", arguments: {} }],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "web_search", "error", {
+        error: { type: "key_rejected" },
+      }),
+    ]);
+    expect((items[0].actions ?? [])[0].note).toBe(
+      "search key rejected — replace it in Settings",
+    );
+  });
+
   it("tells the user a bookkeeping-blocked write changed nothing", () => {
     // Eighth round: the engine blocks a bare write whose forfeit record
     // cannot land, with error type backup_bookkeeping_failed — a bare

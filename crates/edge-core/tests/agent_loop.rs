@@ -13,6 +13,7 @@ use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, Trasher};
+use edge_core::search::{SearchError, SearchHit, SearchKind, SearchProvider, SearchQuery};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, StorageError, ToolResultStatus,
@@ -94,6 +95,7 @@ impl Harness {
                 temperature: None,
                 profile_instructions: String::new(),
                 project_instructions: String::new(),
+                model_searches_web: false,
             },
             tx,
         );
@@ -122,6 +124,23 @@ impl Harness {
 
     /// Same, with the session's profile instructions in play.
     fn reload_with_profile(&mut self, mode: PermissionMode, instructions: &str) {
+        self.reload_full(
+            mode,
+            instructions,
+            Arc::new(ToolRegistry::standard()),
+            false,
+        );
+    }
+
+    /// Same, with the registry and the model's web declaration the host
+    /// would have composed.
+    fn reload_full(
+        &mut self,
+        mode: PermissionMode,
+        instructions: &str,
+        registry: Arc<ToolRegistry>,
+        model_searches_web: bool,
+    ) {
         // The mode a later rebuild must use is the CURRENT one, not the one
         // the harness started in: a test that tightens permissions mid-run
         // and then answers a card would otherwise have the answer land
@@ -137,7 +156,7 @@ impl Harness {
             &self.session_id,
             self.store.clone(),
             Arc::new(OpenAiCompat::new(self.server.base_url.clone(), None)),
-            Arc::new(ToolRegistry::standard()),
+            registry,
             ToolCtx {
                 guard: PathGuard::new([self.grant.path().to_path_buf()]).unwrap(),
                 trasher: Arc::new(GraveyardTrasher(graveyard.clone())),
@@ -153,6 +172,7 @@ impl Harness {
                 temperature: None,
                 profile_instructions: instructions.to_string(),
                 project_instructions: String::new(),
+                model_searches_web,
             },
             tx,
         )
@@ -450,6 +470,159 @@ async fn profile_instructions_reach_the_model() {
         system.contains("Always cite sources and prefer primary literature."),
         "the profile's instructions never reached the model: {system}"
     );
+    h.assert_no_rejections().await;
+}
+
+struct FakeSearch;
+
+#[async_trait::async_trait]
+impl SearchProvider for FakeSearch {
+    fn kind(&self) -> SearchKind {
+        SearchKind::Exa
+    }
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, SearchError> {
+        Ok(vec![SearchHit {
+            title: "Cocoa report".into(),
+            url: "https://example.com/cocoa".into(),
+            snippet: format!("about {}", query.query),
+            published: Some("2026-09-01".into()),
+        }])
+    }
+}
+
+fn web_registry() -> Arc<ToolRegistry> {
+    Arc::new(ToolRegistry::standard().with_web(Arc::new(FakeSearch)))
+}
+
+fn tool_names(request: &serde_json::Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn the_web_section_and_the_web_tools_follow_what_the_host_registered() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::text("one"),
+            MockTurn::text("two"),
+            MockTurn::text("three"),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("first").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+
+    h.reload_full(
+        PermissionMode::AskToMakeChanges,
+        "",
+        Arc::new(ToolRegistry::standard()),
+        true,
+    );
+    h.rt.send_message("second").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+
+    h.reload_full(PermissionMode::AskToMakeChanges, "", web_registry(), false);
+    h.rt.send_message("third").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+
+    let requests = h.server.requests().await;
+    let system = |i: usize| requests[i]["messages"][0]["content"].as_str().unwrap();
+
+    assert!(system(0).contains("You have no web access in this session"));
+    assert!(!tool_names(&requests[0]).iter().any(|n| n == "web_search"));
+
+    assert!(system(1).contains("Your model provider retrieves web content on your behalf"));
+    assert!(!tool_names(&requests[1]).iter().any(|n| n == "web_search"));
+
+    assert!(system(2).contains("Use web_search for anything time-sensitive"));
+    let names = tool_names(&requests[2]);
+    assert!(names.iter().any(|n| n == "web_search"), "{names:?}");
+    assert!(names.iter().any(|n| n == "web_fetch"), "{names:?}");
+    h.assert_no_rejections().await;
+}
+
+#[tokio::test]
+async fn a_web_search_runs_unasked_when_only_changes_ask() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("s1", "web_search", &json!({"query": "cocoa prices"})),
+            MockTurn::text("Cocoa is up."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.reload_full(PermissionMode::AskToMakeChanges, "", web_registry(), false);
+
+    h.rt.send_message("what are cocoa prices doing").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert!(
+        !h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. })),
+        "a search is a read: no card"
+    );
+
+    let requests = h.server.requests().await;
+    let tool_msg = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    let content = tool_msg["content"].as_str().unwrap();
+    assert!(content.contains("Cocoa report"), "{content}");
+    assert!(content.contains("https://example.com/cocoa"), "{content}");
+    assert!(content.contains("about cocoa prices"), "{content}");
+    assert!(content.contains("\"provider\":\"Exa\""), "{content}");
+    h.assert_no_rejections().await;
+}
+
+#[tokio::test]
+async fn a_web_search_parks_on_a_card_when_everything_asks() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("s1", "web_search", &json!({"query": "cocoa prices"})),
+            MockTurn::text("Cocoa is up."),
+        ],
+        PermissionMode::AskEveryTime,
+    )
+    .await;
+    h.reload_full(PermissionMode::AskEveryTime, "", web_registry(), false);
+
+    h.rt.send_message("what are cocoa prices doing").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::AwaitingApproval);
+    let card = h.drain_events().into_iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            tier,
+            summary,
+            can_remember,
+            ..
+        } => Some((tier, summary, can_remember)),
+        _ => None,
+    });
+    let (tier, summary, can_remember) = card.expect("a card parked");
+    assert_eq!(tier, RiskTier::Network);
+    assert_eq!(summary, "Search the web for “cocoa prices”");
+    assert!(can_remember);
+    assert_eq!(h.server.request_count(), 1, "nothing ran before the answer");
+
+    h.reload_full(PermissionMode::AskEveryTime, "", web_registry(), false);
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert!(h.tool_result("s1").contains("Cocoa report"));
     h.assert_no_rejections().await;
 }
 
@@ -2349,6 +2522,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             temperature: None,
             profile_instructions: String::new(),
             project_instructions: String::new(),
+            model_searches_web: false,
         },
         tx,
     );
@@ -6903,6 +7077,7 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             temperature: None,
             profile_instructions: String::new(),
             project_instructions: String::new(),
+            model_searches_web: false,
         },
         tx,
     );
