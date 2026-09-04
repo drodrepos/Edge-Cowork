@@ -13,7 +13,7 @@ use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, Trasher};
-use edge_core::search::{SearchError, SearchHit, SearchKind, SearchProvider, SearchQuery};
+use edge_core::search::{Page, SearchError, SearchHit, SearchKind, SearchProvider, SearchQuery};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, StorageError, ToolResultStatus,
@@ -488,6 +488,14 @@ impl SearchProvider for FakeSearch {
             published: Some("2026-09-01".into()),
         }])
     }
+    async fn read(&self, url: &str) -> Result<Page, SearchError> {
+        Ok(Page {
+            url: url.into(),
+            title: Some("Cocoa report".into()),
+            text: format!("Full text read through the provider for {url}"),
+            published: None,
+        })
+    }
 }
 
 fn web_registry() -> Arc<ToolRegistry> {
@@ -630,8 +638,8 @@ async fn a_web_search_parks_on_a_card_when_everything_asks() {
 async fn a_page_read_card_offers_no_always_allow_and_a_second_read_parks_again() {
     let mut h = Harness::start(
         vec![
-            MockTurn::tool_call("f1", "web_fetch", &json!({"url": "http://127.0.0.1:1/a"})),
-            MockTurn::tool_call("f2", "web_fetch", &json!({"url": "http://127.0.0.1:1/b"})),
+            MockTurn::tool_call("f1", "web_fetch", &json!({"url": "https://example.com/a"})),
+            MockTurn::tool_call("f2", "web_fetch", &json!({"url": "https://example.com/b"})),
             MockTurn::text("Done."),
         ],
         PermissionMode::AskEveryTime,
@@ -656,7 +664,7 @@ async fn a_page_read_card_offers_no_always_allow_and_a_second_read_parks_again()
     let (tool, can_remember, summary) = card.expect("a card parked");
     assert_eq!(tool, "web_fetch");
     assert!(!can_remember, "a page read is judged one URL at a time");
-    assert_eq!(summary, "Read http://127.0.0.1:1/a");
+    assert_eq!(summary, "Read https://example.com/a");
 
     h.reload_full(PermissionMode::AskEveryTime, "", web_registry(), false);
     let status = h.rt.resolve_approval(None, true, None, true).await.unwrap();
@@ -669,10 +677,11 @@ async fn a_page_read_card_offers_no_always_allow_and_a_second_read_parks_again()
         AgentEvent::PermissionRequest { summary, .. } => Some(summary),
         _ => None,
     });
-    assert_eq!(second.as_deref(), Some("Read http://127.0.0.1:1/b"));
+    assert_eq!(second.as_deref(), Some("Read https://example.com/b"));
     assert!(
-        h.tool_result("f1").contains("not a public address"),
-        "the approved read ran and was refused by the host policy"
+        h.tool_result("f1")
+            .contains("Full text read through the provider for https://example.com/a"),
+        "the approved read went through the provider"
     );
     h.assert_no_rejections().await;
 }

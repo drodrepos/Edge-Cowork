@@ -3,37 +3,11 @@ use std::time::Duration;
 use futures_util::StreamExt;
 
 pub fn client(connect: Duration, total: Duration) -> reqwest::Client {
-    builder(connect, total)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-pub fn client_without_redirects(connect: Duration, total: Duration) -> reqwest::Client {
-    builder(connect, total)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-pub fn client_pinned(
-    connect: Duration,
-    total: Duration,
-    domain: &str,
-    addrs: &[std::net::SocketAddr],
-) -> reqwest::Client {
-    builder(connect, total)
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .resolve_to_addrs(domain, addrs)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
-fn builder(connect: Duration, total: Duration) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(connect)
         .timeout(total)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 pub struct Body {

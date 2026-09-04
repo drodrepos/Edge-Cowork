@@ -732,7 +732,7 @@ function ProfilesPane() {
                   ? `Remove ${profile.name}`
                   : "The only profile can't be removed"
               }
-              disabled={profiles.length <= 1 || draft !== null}
+              disabled={profiles.length <= 1}
               onClick={() => setMove({ remove: profile })}
             />
           </li>

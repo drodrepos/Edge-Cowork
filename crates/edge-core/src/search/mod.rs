@@ -1,5 +1,6 @@
-//! Web search through the user's own provider key. Each supported provider
-//! has a hand-written adapter: search APIs never converged on one shape.
+//! Web search and page reading through the user's own provider key. Each
+//! supported provider has a hand-written adapter: search APIs never
+//! converged on one shape.
 
 pub mod adapters;
 
@@ -41,6 +42,13 @@ impl SearchKind {
             SearchKind::Tavily => "Tavily",
         }
     }
+
+    pub fn reads_pages(self) -> bool {
+        matches!(
+            self,
+            SearchKind::Exa | SearchKind::Firecrawl | SearchKind::Parallel | SearchKind::Tavily
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +62,16 @@ pub struct SearchHit {
     pub title: String,
     pub url: String,
     pub snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Page {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published: Option<String>,
 }
@@ -80,16 +98,22 @@ pub enum SearchError {
         provider: &'static str,
         detail: String,
     },
+    #[error("{provider} cannot read pages; work from the passages in its search results")]
+    Unsupported { provider: &'static str },
 }
 
 #[async_trait]
 pub trait SearchProvider: Send + Sync {
     fn kind(&self) -> SearchKind;
+    fn reads_pages(&self) -> bool {
+        self.kind().reads_pages()
+    }
     async fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, SearchError>;
+    async fn read(&self, url: &str) -> Result<Page, SearchError>;
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
 const RESPONSE_CAP: usize = 4 * 1024 * 1024;
 const ERROR_BODY_CHARS: usize = 200;
 
@@ -107,23 +131,16 @@ impl HttpSearch {
             client: crate::http::client(CONNECT_TIMEOUT, TOTAL_TIMEOUT),
         }
     }
-}
 
-#[async_trait]
-impl SearchProvider for HttpSearch {
-    fn kind(&self) -> SearchKind {
-        self.kind
-    }
-
-    async fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, SearchError> {
+    async fn call(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<serde_json::Value, SearchError> {
         let provider = self.kind.display_name();
-        let response = adapters::request(self.kind, &self.client, &self.key, query)
-            .send()
-            .await
-            .map_err(|e| SearchError::Transport {
-                provider,
-                detail: e.to_string(),
-            })?;
+        let response = request.send().await.map_err(|e| SearchError::Transport {
+            provider,
+            detail: e.to_string(),
+        })?;
         let status = response.status();
         let body = crate::http::read_capped(response, RESPONSE_CAP)
             .await
@@ -135,15 +152,37 @@ impl SearchProvider for HttpSearch {
         if let Some(error) = status_error(provider, status, &text) {
             return Err(error);
         }
-        let json: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| SearchError::Shape {
-                provider,
-                detail: e.to_string(),
-            })?;
+        serde_json::from_str(&text).map_err(|e| SearchError::Shape {
+            provider,
+            detail: e.to_string(),
+        })
+    }
+}
+
+#[async_trait]
+impl SearchProvider for HttpSearch {
+    fn kind(&self) -> SearchKind {
+        self.kind
+    }
+
+    async fn search(&self, query: &SearchQuery) -> Result<Vec<SearchHit>, SearchError> {
+        let provider = self.kind.display_name();
+        let json = self
+            .call(adapters::request(self.kind, &self.client, &self.key, query))
+            .await?;
         let mut hits = adapters::parse(self.kind, &json)
             .map_err(|detail| SearchError::Shape { provider, detail })?;
         hits.truncate(query.max_results);
         Ok(hits)
+    }
+
+    async fn read(&self, url: &str) -> Result<Page, SearchError> {
+        let provider = self.kind.display_name();
+        let request = adapters::read_request(self.kind, &self.client, &self.key, url)
+            .ok_or(SearchError::Unsupported { provider })?;
+        let json = self.call(request).await?;
+        adapters::parse_page(self.kind, &json, url)
+            .map_err(|detail| SearchError::Shape { provider, detail })
     }
 }
 
@@ -189,6 +228,23 @@ mod tests {
     }
 
     #[test]
+    fn four_of_six_providers_read_pages() {
+        let readers: Vec<SearchKind> = SearchKind::ALL
+            .into_iter()
+            .filter(|k| k.reads_pages())
+            .collect();
+        assert_eq!(
+            readers,
+            [
+                SearchKind::Exa,
+                SearchKind::Firecrawl,
+                SearchKind::Parallel,
+                SearchKind::Tavily
+            ]
+        );
+    }
+
+    #[test]
     fn error_body_excerpts_are_short_and_single_line() {
         let long = format!("line one\n\n   line   two {}", "x".repeat(400));
         let e = excerpt(&long);
@@ -229,6 +285,10 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "Exa rejected the saved API key, so web search is unavailable until the user replaces it in Settings › Web Search. Do not retry the search; tell the user."
+        );
+        assert_eq!(
+            SearchError::Unsupported { provider: "Brave" }.to_string(),
+            "Brave cannot read pages; work from the passages in its search results"
         );
     }
 }

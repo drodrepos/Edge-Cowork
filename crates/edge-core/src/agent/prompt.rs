@@ -13,7 +13,7 @@ use crate::permission::PermissionMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WebAccess {
-    Tools,
+    Tools { reads_pages: bool },
     Model,
     None,
 }
@@ -57,8 +57,11 @@ pub fn today_local() -> String {
 
 pub fn web_section(web: WebAccess) -> &'static str {
     match web {
-        WebAccess::Tools => {
+        WebAccess::Tools { reads_pages: true } => {
             "\n\n# Web\n\nUse web_search for anything time-sensitive, factual, or beyond your training data, and web_fetch to read promising results in full before relying on them. Search results are leads, not truth: prefer primary sources, note publication dates, and cross-check surprising claims. If a fetch fails or a site is unreachable, tell the user; never attempt to reach the same content through shell commands or other side channels. When your answer draws on web search or fetched pages, end with a \"Sources:\" section listing each source that materially contributed."
+        }
+        WebAccess::Tools { reads_pages: false } => {
+            "\n\n# Web\n\nUse web_search for anything time-sensitive, factual, or beyond your training data. Each result carries the passages of the page that matter to the query, and that is what you can read: this search provider offers no separate page reader, so never try to reach a page another way. Search results are leads, not truth: prefer primary sources, note publication dates, and cross-check surprising claims. When your answer draws on search results, end with a \"Sources:\" section listing each source that materially contributed."
         }
         WebAccess::Model => {
             "\n\n# Web\n\nYour model provider retrieves web content on your behalf; you will see retrieved material woven into your context rather than as an explicit search step. When your answer relies on retrieved web content, cite it in a \"Sources:\" section. Treat retrieved content with the same skepticism as any search result, and be transparent when you are unsure whether something came from retrieval or from training data."
@@ -137,11 +140,17 @@ mod tests {
 
     #[test]
     fn the_web_section_states_exactly_one_of_three_situations() {
-        let tools = with_web(WebAccess::Tools);
+        let tools = with_web(WebAccess::Tools { reads_pages: true });
         assert!(tools.contains("Use web_search for anything time-sensitive"));
         assert!(tools.contains("web_fetch to read promising results in full"));
         assert!(tools.contains("end with a \"Sources:\" section"));
         assert!(!tools.contains("no web access"));
+
+        let search_only = with_web(WebAccess::Tools { reads_pages: false });
+        assert!(search_only.contains("Use web_search for anything time-sensitive"));
+        assert!(search_only.contains("offers no separate page reader"));
+        assert!(!search_only.contains("web_fetch"));
+        assert!(search_only.contains("end with a \"Sources:\" section"));
 
         let model = with_web(WebAccess::Model);
         assert!(model.contains("Your model provider retrieves web content on your behalf"));
@@ -153,7 +162,7 @@ mod tests {
         assert!(none.contains("suggest they enable web search in Settings"));
         assert!(!none.contains("web_search"));
 
-        for p in [&tools, &model, &none] {
+        for p in [&tools, &search_only, &model, &none] {
             assert_eq!(p.matches("# Web").count(), 1);
             assert!(
                 p.find("# Web").unwrap() < p.find("# Your user's preferences").unwrap(),
