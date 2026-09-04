@@ -1,9 +1,17 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use regex::Regex;
+use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::states::RawKind;
+use html5ever::tokenizer::{
+    BufferQueue, CharacterTokens, EndTag, StartTag, Tag, TagToken, Token, TokenSink,
+    TokenSinkResult, Tokenizer, TokenizerOpts,
+};
 use reqwest::Url;
 use serde_json::{Value, json};
 
@@ -20,7 +28,8 @@ pub const WEB_FETCH: &str = "web_fetch";
 pub const MAX_RESULTS: u64 = 10;
 const DEFAULT_RESULTS: u64 = 5;
 const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+pub const FETCH_DEADLINE: Duration = Duration::from_secs(60);
 const FETCH_BODY_CAP: usize = 2 * 1024 * 1024;
 pub const FETCH_TEXT_CHARS: usize = 16_000;
 pub const MAX_REDIRECTS: usize = 10;
@@ -121,6 +130,8 @@ pub struct WebFetch {
     deadline: Duration,
     #[cfg(test)]
     loopback_port: Option<u16>,
+    #[cfg(test)]
+    fake_dns: Option<(String, SocketAddr)>,
 }
 
 impl Default for WebFetch {
@@ -134,11 +145,13 @@ impl WebFetch {
         Self {
             client: crate::http::client_without_redirects(
                 FETCH_CONNECT_TIMEOUT,
-                FETCH_TOTAL_TIMEOUT,
+                FETCH_REQUEST_TIMEOUT,
             ),
-            deadline: FETCH_TOTAL_TIMEOUT,
+            deadline: FETCH_DEADLINE,
             #[cfg(test)]
             loopback_port: None,
+            #[cfg(test)]
+            fake_dns: None,
         }
     }
 
@@ -146,6 +159,14 @@ impl WebFetch {
     fn allowing_loopback(port: u16) -> Self {
         Self {
             loopback_port: Some(port),
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    fn resolving(name: &str, addr: SocketAddr) -> Self {
+        Self {
+            fake_dns: Some((name.to_string(), addr)),
             ..Self::new()
         }
     }
@@ -164,16 +185,40 @@ impl WebFetch {
         false
     }
 
-    async fn get(&self, url: &Url, pinned: &[SocketAddr]) -> Result<reqwest::Response, ToolError> {
+    async fn addresses(&self, url: &Url) -> Result<Vec<SocketAddr>, ToolError> {
+        if self.exempt(url) {
+            return Ok(Vec::new());
+        }
+        #[cfg(test)]
+        if let Some((name, addr)) = &self.fake_dns
+            && url.host_str() == Some(name.as_str())
+        {
+            return Ok(vec![*addr]);
+        }
+        public_addresses(url).await
+    }
+
+    async fn get(
+        &self,
+        url: &Url,
+        pinned: &[SocketAddr],
+        clients: &mut HashMap<String, reqwest::Client>,
+    ) -> Result<reqwest::Response, ToolError> {
         let client = if pinned.is_empty() {
             self.client.clone()
         } else {
-            crate::http::client_pinned(
-                FETCH_CONNECT_TIMEOUT,
-                FETCH_TOTAL_TIMEOUT,
-                url.host_str().unwrap_or_default(),
-                pinned,
-            )
+            let host = url.host_str().unwrap_or_default().to_string();
+            clients
+                .entry(host.clone())
+                .or_insert_with(|| {
+                    crate::http::client_pinned(
+                        FETCH_CONNECT_TIMEOUT,
+                        FETCH_REQUEST_TIMEOUT,
+                        &host,
+                        pinned,
+                    )
+                })
+                .clone()
         };
         client
             .get(url.clone())
@@ -191,13 +236,10 @@ impl WebFetch {
     async fn follow(&self, first: Url) -> Result<reqwest::Response, ToolError> {
         let mut url = first.clone();
         let mut hops = 0;
+        let mut clients = HashMap::new();
         loop {
-            let pinned = if self.exempt(&url) {
-                Vec::new()
-            } else {
-                public_addresses(&url).await?
-            };
-            let response = self.get(&url, &pinned).await?;
+            let pinned = self.addresses(&url).await?;
+            let response = self.get(&url, &pinned, &mut clients).await?;
             if !response.status().is_redirection() {
                 return Ok(response);
             }
@@ -299,8 +341,8 @@ impl Tool for WebFetch {
         match tokio::time::timeout(self.deadline, self.read(&url)).await {
             Ok(result) => result,
             Err(_) => Err(ToolError::Failed(format!(
-                "{url} took longer than {} seconds to read",
-                self.deadline.as_secs()
+                "{url} took longer than {:.1} seconds to read",
+                self.deadline.as_secs_f64()
             ))),
         }
     }
@@ -387,15 +429,20 @@ pub async fn public_addresses(url: &Url) -> Result<Vec<SocketAddr>, ToolError> {
     if addrs.is_empty() {
         return Err(ToolError::Failed(format!("{url} resolved to no address")));
     }
+    choose_public(&addrs).map_err(|ip| refused(format!("{bare} ({ip})")))
+}
+
+pub fn choose_public(addrs: &[SocketAddr]) -> Result<Vec<SocketAddr>, IpAddr> {
     let public: Vec<SocketAddr> = addrs
         .iter()
         .copied()
         .filter(|a| is_public(a.ip()))
         .collect();
-    if public.is_empty() {
-        return Err(refused(format!("{bare} ({})", addrs[0].ip())));
+    match (public.is_empty(), addrs.first()) {
+        (true, Some(first)) => Err(first.ip()),
+        (true, None) => Ok(Vec::new()),
+        (false, _) => Ok(public),
     }
-    Ok(public)
 }
 
 pub fn is_public(ip: IpAddr) -> bool {
@@ -418,10 +465,13 @@ pub fn is_public(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v6) => {
             let s = v6.segments();
+            let tail = Ipv4Addr::from(((s[6] as u32) << 16) | s[7] as u32);
             let embedded = if s[0] == 0x2002 {
                 Some(Ipv4Addr::from(((s[1] as u32) << 16) | s[2] as u32))
-            } else if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
-                Some(Ipv4Addr::from(((s[6] as u32) << 16) | s[7] as u32))
+            } else if (s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0])
+                || (s[0..4] == [0, 0, 0, 0] && s[4] == 0xffff && s[5] == 0)
+            {
+                Some(tail)
             } else {
                 None
             };
@@ -451,78 +501,123 @@ pub fn is_local_name(name: &str) -> bool {
         || n.ends_with(".ip6.arpa")
 }
 
-const ATTRIBUTES: &str = r#"(?:[^>"']|"[^"]*"|'[^']*')*"#;
+const BLOCKS: &[&str] = &[
+    "p",
+    "div",
+    "li",
+    "ul",
+    "ol",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "tr",
+    "td",
+    "th",
+    "section",
+    "article",
+    "header",
+    "footer",
+    "main",
+    "nav",
+    "aside",
+    "blockquote",
+    "pre",
+    "table",
+    "dd",
+    "dt",
+    "figure",
+    "figcaption",
+    "form",
+    "fieldset",
+    "details",
+    "summary",
+    "br",
+    "hr",
+];
+
+const SKIPPED: &[&str] = &["script", "style", "noscript", "template", "svg"];
+
+#[derive(Default)]
+struct TextSink {
+    text: Rc<RefCell<String>>,
+    title: Rc<RefCell<String>>,
+    skipping: Cell<usize>,
+    in_title: Cell<bool>,
+}
+
+impl TextSink {
+    fn tag(&self, tag: Tag) -> TokenSinkResult<()> {
+        let name: &str = &tag.name;
+        match tag.kind {
+            StartTag => {
+                if name == "title" {
+                    self.in_title.set(true);
+                    return TokenSinkResult::RawData(RawKind::Rcdata);
+                }
+                if SKIPPED.contains(&name) {
+                    if tag.self_closing {
+                        return TokenSinkResult::Continue;
+                    }
+                    self.skipping.set(self.skipping.get() + 1);
+                    return match name {
+                        "script" => TokenSinkResult::RawData(RawKind::ScriptData),
+                        "style" | "noscript" => TokenSinkResult::RawData(RawKind::Rawtext),
+                        _ => TokenSinkResult::Continue,
+                    };
+                }
+                if self.skipping.get() == 0 && BLOCKS.contains(&name) {
+                    self.text.borrow_mut().push('\n');
+                }
+            }
+            EndTag => {
+                if name == "title" {
+                    self.in_title.set(false);
+                } else if SKIPPED.contains(&name) {
+                    self.skipping.set(self.skipping.get().saturating_sub(1));
+                } else if self.skipping.get() == 0 && BLOCKS.contains(&name) {
+                    self.text.borrow_mut().push('\n');
+                }
+            }
+        }
+        TokenSinkResult::Continue
+    }
+}
+
+impl TokenSink for TextSink {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+        match token {
+            TagToken(tag) => self.tag(tag),
+            CharacterTokens(chars) => {
+                if self.in_title.get() {
+                    self.title.borrow_mut().push_str(&chars);
+                } else if self.skipping.get() == 0 {
+                    self.text.borrow_mut().push_str(&chars);
+                }
+                TokenSinkResult::Continue
+            }
+            _ => TokenSinkResult::Continue,
+        }
+    }
+}
 
 pub fn html_to_text(html: &str) -> (Option<String>, String) {
-    let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>")
-        .unwrap()
-        .captures(html)
-        .map(|c| tidy_inline(&decode_entities(&strip_tags(&c[1]))))
-        .filter(|t| !t.is_empty())
-        .map(|t| clip(&t, TITLE_CHARS));
-    let mut text = html.to_string();
-    for tag in ["script", "style", "noscript", "template", "svg", "head"] {
-        let pattern = Regex::new(&format!(r"(?is)<{tag}\b(?:[^>]*[^/>])?>.*?</{tag}\s*>")).unwrap();
-        text = pattern.replace_all(&text, " ").into_owned();
-    }
-    text = Regex::new(r"(?s)<!--.*?-->")
-        .unwrap()
-        .replace_all(&text, " ")
-        .into_owned();
-    text = Regex::new(&format!(
-        r"(?is)</?(p|div|li|ul|ol|h[1-6]|tr|td|th|section|article|header|footer|main|nav|aside|blockquote|pre|table|dd|dt|figure|figcaption|form|fieldset)\b{ATTRIBUTES}>|<br\s*/?>|<hr\s*/?>"
-    ))
-    .unwrap()
-    .replace_all(&text, "\n")
-    .into_owned();
-    let text = decode_entities(&strip_tags(&text));
-    (title, tidy_text(&text))
-}
-
-fn strip_tags(s: &str) -> String {
-    Regex::new(&format!(r"(?s)<[a-zA-Z/!?]{ATTRIBUTES}>"))
-        .unwrap()
-        .replace_all(s, "")
-        .into_owned()
-}
-
-fn decode_entities(s: &str) -> String {
-    Regex::new(r"&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);")
-        .unwrap()
-        .replace_all(s, |caps: &regex::Captures| {
-            let entity = &caps[1];
-            let decoded = if let Some(hex) = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-            {
-                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-            } else if let Some(dec) = entity.strip_prefix('#') {
-                dec.parse::<u32>().ok().and_then(char::from_u32)
-            } else {
-                match entity {
-                    "amp" => Some('&'),
-                    "lt" => Some('<'),
-                    "gt" => Some('>'),
-                    "quot" => Some('"'),
-                    "apos" => Some('\''),
-                    "nbsp" => Some(' '),
-                    "ndash" => Some('–'),
-                    "mdash" => Some('—'),
-                    "hellip" => Some('…'),
-                    "copy" => Some('©'),
-                    "rsquo" => Some('’'),
-                    "lsquo" => Some('‘'),
-                    "rdquo" => Some('”'),
-                    "ldquo" => Some('“'),
-                    _ => None,
-                }
-            };
-            match decoded {
-                Some(c) => c.to_string(),
-                None => caps[0].to_string(),
-            }
-        })
-        .into_owned()
+    let sink = TextSink::default();
+    let text = Rc::clone(&sink.text);
+    let title = Rc::clone(&sink.title);
+    let tokenizer = Tokenizer::new(sink, TokenizerOpts::default());
+    let input = BufferQueue::default();
+    input.push_back(StrTendril::from(html));
+    let _ = tokenizer.feed(&input);
+    tokenizer.end();
+    let title = tidy_inline(&title.borrow());
+    let title = (!title.is_empty()).then(|| clip(&title, TITLE_CHARS));
+    let text = tidy_text(&text.borrow());
+    (title, text)
 }
 
 fn tidy_inline(s: &str) -> String {
@@ -550,6 +645,7 @@ mod tests {
     use crate::search::{SearchHit, SearchKind};
     use std::io::{Read, Write};
     use std::sync::Mutex;
+    use std::sync::mpsc::RecvTimeoutError;
 
     struct RejectingProvider;
 
@@ -810,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn nat64_6to4_and_teredo_forms_are_judged_by_what_they_carry() {
+    fn embedded_ipv4_forms_are_judged_by_what_they_carry() {
         for ip in [
             "64:ff9b::a9fe:a9fe",
             "64:ff9b::7f00:1",
@@ -819,12 +915,30 @@ mod tests {
             "2002:c0a8:101::",
             "64:ff9b:1::a",
             "2001:0:1:2::3",
+            "::ffff:0:a9fe:a9fe",
+            "::ffff:0:7f00:1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip} should be refused");
         }
-        for ip in ["64:ff9b::808:808", "2002:808:808::"] {
+        for ip in ["64:ff9b::808:808", "2002:808:808::", "::ffff:0:808:808"] {
             assert!(is_public(ip.parse().unwrap()), "{ip} should be public");
         }
+    }
+
+    #[test]
+    fn a_mixed_address_set_keeps_the_public_ones_and_an_all_private_set_is_refused() {
+        let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.5:443".parse().unwrap();
+        let v6: SocketAddr = "[2606:4700::1111]:443".parse().unwrap();
+        assert_eq!(
+            choose_public(&[private, public, v6]).unwrap(),
+            vec![public, v6]
+        );
+        assert_eq!(
+            choose_public(&[private, "127.0.0.1:443".parse().unwrap()]).unwrap_err(),
+            private.ip()
+        );
+        assert!(choose_public(&[]).unwrap().is_empty());
     }
 
     #[test]
@@ -861,6 +975,7 @@ mod tests {
             "http://printer.local/",
             "http://169.254.169.254/latest/meta-data/",
             "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[::ffff:0:a9fe:a9fe]/",
         ] {
             let err = public_addresses(&Url::parse(url).unwrap())
                 .await
@@ -970,19 +1085,31 @@ mod tests {
     }
 
     #[test]
-    fn a_greater_than_inside_an_attribute_stays_inside_the_tag() {
+    fn quotes_inside_attributes_never_reach_the_text_balanced_or_not() {
         let (_, text) = html_to_text(r#"<p>Next <a href="/n" title="Next >">link</a></p>"#);
         assert_eq!(text, "Next link");
         let (_, text) = html_to_text(r#"<img alt="5 > 3" src="x.png"><p>After.</p>"#);
         assert_eq!(text, "After.");
         let (_, text) = html_to_text(r#"<div class='a>b' onclick="if (x>0) go()">Body</div>"#);
         assert_eq!(text, "Body");
+        let (_, text) = html_to_text(
+            r#"<p>Laptops.</p><img src="a.jpg" alt="The 15" laptop"><p>Model A costs $999.</p><img src="b.jpg" alt="The 17" laptop"><p>Model B costs $1299.</p>"#,
+        );
+        assert_eq!(text, "Laptops.\nModel A costs $999.\nModel B costs $1299.");
+        let (_, text) = html_to_text(
+            r#"<p>Specs.</p><img src="p.jpg" alt="The 15" laptop"><p>Weight 3.1 lbs.</p>"#,
+        );
+        assert_eq!(text, "Specs.\nWeight 3.1 lbs.");
+        let (title, _) = html_to_text(
+            r#"<html><head><title data-x="a>b">Real Title</title></head><body><p>x</p></body></html>"#,
+        );
+        assert_eq!(title.as_deref(), Some("Real Title"));
     }
 
     #[test]
     fn a_self_closed_svg_or_script_does_not_swallow_what_follows() {
         let (_, text) = html_to_text(
-            r#"<html><body><svg class="icon"/><p>One.</p><svg viewBox="0 0 1 1"><path d="M0 0"/></svg><p>Two.</p></body></html>"#,
+            r#"<html><body><svg class="icon"/><p>One.</p><svg viewBox="0 0 1 1"><path d="M0 0"/><text>hidden</text></svg><p>Two.</p></body></html>"#,
         );
         assert_eq!(text, "One.\nTwo.");
         let (title, text) = html_to_text(
@@ -990,6 +1117,14 @@ mod tests {
         );
         assert_eq!(title.as_deref(), Some("T"));
         assert_eq!(text, "First\nSecond\nThird paragraph.");
+    }
+
+    #[test]
+    fn script_bodies_that_mention_tags_and_comments_stay_out_of_the_text() {
+        let (_, text) = html_to_text(
+            r#"<p>Before</p><script>document.write("<p>no</p>"); // </p> <!-- x --></script><p>After</p><!-- <p>also no</p> --><p>End</p>"#,
+        );
+        assert_eq!(text, "Before\nAfter\nEnd");
     }
 
     #[test]
@@ -1058,6 +1193,8 @@ mod tests {
                 }
                 stream.write_all(&response).unwrap();
             }
+            std::thread::sleep(Duration::from_secs(5));
+            drop(tx);
         });
         (port, rx)
     }
@@ -1119,6 +1256,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_named_host_is_dialed_at_the_address_the_check_approved() {
+        let (port, rx) = serve(vec![page(
+            "text/html",
+            "<html><body><p>Pinned</p></body></html>",
+        )]);
+        let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let tool = WebFetch::resolving("pinned.example", addr);
+        let (_tmp, ctx) = ctx();
+        let out = tool
+            .execute(
+                json!({"url": format!("http://pinned.example:{port}/x")}),
+                &ctx,
+                &ExecOpts::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out["content"], "Pinned");
+        let request = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("get /x "), "{request}");
+        assert!(
+            request.contains(&format!("host: pinned.example:{port}")),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_redirect_off_the_public_internet_is_refused_at_that_hop() {
         let (port, rx) = serve(vec![redirect(b"http://10.0.0.1/secret")]);
         let tool = WebFetch::allowing_loopback(port);
@@ -1137,8 +1300,11 @@ mod tests {
         );
         assert!(rx.recv().unwrap().starts_with("GET /start "));
         assert!(
-            rx.recv_timeout(Duration::from_millis(200)).is_err(),
-            "no second request was made"
+            matches!(
+                rx.recv_timeout(Duration::from_millis(300)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the listener is still up and saw no second request"
         );
     }
 
@@ -1156,9 +1322,10 @@ mod tests {
             )
             .await
             .unwrap_err();
+        let message = err.to_string();
         assert!(
-            err.to_string().contains("took longer than 0 seconds"),
-            "{err}"
+            message.contains("took longer than 0.3 seconds to read"),
+            "{message}"
         );
         assert!(started.elapsed() < Duration::from_secs(2));
     }

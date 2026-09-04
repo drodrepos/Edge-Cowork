@@ -13,6 +13,7 @@ async-trait = "0.1"
 eventsource-stream = "0.2"
 futures-util = "0.3"
 globset = "0.4"
+html5ever = "0.38"
 # The keystore feature is load-bearing: with no platform feature the crate
 # silently compiles against its in-memory mock, which persists nothing, so
 # API keys would appear to save and then vanish.

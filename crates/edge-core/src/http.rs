@@ -11,6 +11,7 @@ pub fn client(connect: Duration, total: Duration) -> reqwest::Client {
 pub fn client_without_redirects(connect: Duration, total: Duration) -> reqwest::Client {
     builder(connect, total)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -23,6 +24,7 @@ pub fn client_pinned(
 ) -> reqwest::Client {
     builder(connect, total)
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .resolve_to_addrs(domain, addrs)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())

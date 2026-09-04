@@ -716,6 +716,7 @@ function ProfilesPane() {
               ) : null}
             </button>
             <Button
+              disabled={draft !== null}
               onClick={() => {
                 setDraft(profile);
                 setDraftOf(profile.id);
@@ -731,7 +732,7 @@ function ProfilesPane() {
                   ? `Remove ${profile.name}`
                   : "The only profile can't be removed"
               }
-              disabled={profiles.length <= 1}
+              disabled={profiles.length <= 1 || draft !== null}
               onClick={() => setMove({ remove: profile })}
             />
           </li>
@@ -744,7 +745,10 @@ function ProfilesPane() {
                 <span className="ec-model__sub">{orphanRowText(orphaned)}</span>
               </span>
             </span>
-            <Button onClick={() => setMove({ remove: null })}>
+            <Button
+              disabled={draft !== null}
+              onClick={() => setMove({ remove: null })}
+            >
               Move tasks…
             </Button>
           </li>
@@ -754,6 +758,7 @@ function ProfilesPane() {
       <Button
         variant="outline"
         icon={Plus}
+        disabled={draft !== null}
         onClick={() => {
           setDraftOf(null);
           setDraft({

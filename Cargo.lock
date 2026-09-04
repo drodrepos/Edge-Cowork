@@ -976,6 +976,7 @@ dependencies = [
  "eventsource-stream",
  "futures-util",
  "globset",
+ "html5ever",
  "keyring",
  "libc",
  "regex",
