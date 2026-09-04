@@ -1,4 +1,4 @@
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 const FETCH_BODY_CAP: usize = 2 * 1024 * 1024;
 pub const FETCH_TEXT_CHARS: usize = 16_000;
-const MAX_REDIRECTS: usize = 5;
+pub const MAX_REDIRECTS: usize = 10;
 const FETCH_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 
 pub fn access(registry: &ToolRegistry, model_searches_web: bool) -> WebAccess {
@@ -118,7 +118,9 @@ impl Tool for WebSearch {
 
 pub struct WebFetch {
     client: reqwest::Client,
-    allow_private: bool,
+    deadline: Duration,
+    #[cfg(test)]
+    loopback_port: Option<u16>,
 }
 
 impl Default for WebFetch {
@@ -134,20 +136,46 @@ impl WebFetch {
                 FETCH_CONNECT_TIMEOUT,
                 FETCH_TOTAL_TIMEOUT,
             ),
-            allow_private: false,
+            deadline: FETCH_TOTAL_TIMEOUT,
+            #[cfg(test)]
+            loopback_port: None,
         }
     }
 
     #[cfg(test)]
-    fn allowing_private() -> Self {
+    fn allowing_loopback(port: u16) -> Self {
         Self {
-            allow_private: true,
+            loopback_port: Some(port),
             ..Self::new()
         }
     }
 
-    async fn get(&self, url: &Url) -> Result<reqwest::Response, ToolError> {
-        self.client
+    #[cfg(test)]
+    fn with_deadline(self, deadline: Duration) -> Self {
+        Self { deadline, ..self }
+    }
+
+    fn exempt(&self, url: &Url) -> bool {
+        #[cfg(test)]
+        if let Some(port) = self.loopback_port {
+            return url.host_str() == Some("127.0.0.1") && url.port() == Some(port);
+        }
+        let _ = url;
+        false
+    }
+
+    async fn get(&self, url: &Url, pinned: &[SocketAddr]) -> Result<reqwest::Response, ToolError> {
+        let client = if pinned.is_empty() {
+            self.client.clone()
+        } else {
+            crate::http::client_pinned(
+                FETCH_CONNECT_TIMEOUT,
+                FETCH_TOTAL_TIMEOUT,
+                url.host_str().unwrap_or_default(),
+                pinned,
+            )
+        };
+        client
             .get(url.clone())
             .header(reqwest::header::USER_AGENT, FETCH_USER_AGENT)
             .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
@@ -164,17 +192,20 @@ impl WebFetch {
         let mut url = first.clone();
         let mut hops = 0;
         loop {
-            if !self.allow_private {
-                public_host(&url).await?;
-            }
-            let response = self.get(&url).await?;
+            let pinned = if self.exempt(&url) {
+                Vec::new()
+            } else {
+                public_addresses(&url).await?
+            };
+            let response = self.get(&url, &pinned).await?;
             if !response.status().is_redirection() {
                 return Ok(response);
             }
             let location = response
                 .headers()
                 .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
+                .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+                .map(str::to_owned)
                 .ok_or_else(|| {
                     ToolError::Failed(format!("{url} redirected without saying where"))
                 })?;
@@ -184,8 +215,48 @@ impl WebFetch {
                     "{first} redirected too many times"
                 )));
             }
-            url = next_hop(&url, location)?;
+            url = next_hop(&url, &location)?;
         }
+    }
+
+    async fn read(&self, url: &Url) -> Result<Value, ToolError> {
+        let response = self.follow(url.clone()).await?;
+        let status = response.status();
+        let final_url = response.url().to_string();
+        if !status.is_success() {
+            return Err(ToolError::Failed(format!("{final_url} returned {status}")));
+        }
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let kind = PageKind::from_content_type(&content_type).ok_or_else(|| {
+            ToolError::Failed(format!(
+                "{final_url} is not a text page (content type {})",
+                if content_type.is_empty() {
+                    "unknown"
+                } else {
+                    &content_type
+                }
+            ))
+        })?;
+        let body = crate::http::read_capped(response, FETCH_BODY_CAP)
+            .await
+            .map_err(|e| ToolError::Failed(format!("{final_url} could not be read: {e}")))?;
+        let raw = String::from_utf8_lossy(&body.bytes);
+        let (title, text) = match kind {
+            PageKind::Html => html_to_text(&raw),
+            PageKind::Text => (None, tidy_text(&raw)),
+        };
+        let (content, clipped) = clip_chars(&text, FETCH_TEXT_CHARS);
+        Ok(json!({
+            "url": final_url,
+            "title": title,
+            "content": content,
+            "truncated": body.truncated || clipped,
+        }))
     }
 }
 
@@ -225,43 +296,13 @@ impl Tool for WebFetch {
         _opts: &ExecOpts,
     ) -> Result<Value, ToolError> {
         let url = fetchable_url(req_str(&args, "url")?)?;
-        let response = self.follow(url.clone()).await?;
-        let status = response.status();
-        let final_url = response.url().to_string();
-        if !status.is_success() {
-            return Err(ToolError::Failed(format!("{final_url} returned {status}")));
+        match tokio::time::timeout(self.deadline, self.read(&url)).await {
+            Ok(result) => result,
+            Err(_) => Err(ToolError::Failed(format!(
+                "{url} took longer than {} seconds to read",
+                self.deadline.as_secs()
+            ))),
         }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let kind = PageKind::from_content_type(&content_type).ok_or_else(|| {
-            ToolError::Failed(format!(
-                "{final_url} is not a text page (content type {})",
-                if content_type.is_empty() {
-                    "unknown"
-                } else {
-                    &content_type
-                }
-            ))
-        })?;
-        let body = crate::http::read_capped(response, FETCH_BODY_CAP)
-            .await
-            .map_err(|e| ToolError::Failed(format!("{final_url} could not be read: {e}")))?;
-        let raw = String::from_utf8_lossy(&body.bytes);
-        let (title, text) = match kind {
-            PageKind::Html => html_to_text(&raw),
-            PageKind::Text => (None, tidy_text(&raw)),
-        };
-        let (content, clipped) = clip_chars(&text, FETCH_TEXT_CHARS);
-        Ok(json!({
-            "url": final_url,
-            "title": title,
-            "content": content,
-            "truncated": body.truncated || clipped,
-        }))
     }
 }
 
@@ -305,10 +346,15 @@ pub fn next_hop(from: &Url, location: &str) -> Result<Url, ToolError> {
             "{from} redirected to an address this app cannot read: {e}"
         ))
     })?;
-    fetchable_url(target.as_str())
+    match target.scheme() {
+        "http" | "https" => Ok(target),
+        scheme => Err(ToolError::Failed(format!(
+            "{from} redirected to a {scheme}:// address, which web_fetch cannot read"
+        ))),
+    }
 }
 
-pub async fn public_host(url: &Url) -> Result<(), ToolError> {
+pub async fn public_addresses(url: &Url) -> Result<Vec<SocketAddr>, ToolError> {
     let host = url
         .host_str()
         .ok_or_else(|| ToolError::InvalidArgs(format!("'url' names no host: {url}")))?;
@@ -320,7 +366,7 @@ pub async fn public_host(url: &Url) -> Result<(), ToolError> {
     };
     if let Ok(ip) = bare.parse::<IpAddr>() {
         return if is_public(ip) {
-            Ok(())
+            Ok(Vec::new())
         } else {
             Err(refused(ip.to_string()))
         };
@@ -330,10 +376,10 @@ pub async fn public_host(url: &Url) -> Result<(), ToolError> {
     }
     let port = url.port_or_known_default().unwrap_or(80);
     let name = bare.to_string();
-    let addrs: Vec<IpAddr> = tokio::task::spawn_blocking(move || {
+    let addrs: Vec<SocketAddr> = tokio::task::spawn_blocking(move || {
         (name.as_str(), port)
             .to_socket_addrs()
-            .map(|it| it.map(|a| a.ip()).collect::<Vec<_>>())
+            .map(|it| it.collect::<Vec<_>>())
     })
     .await
     .map_err(|e| ToolError::Failed(e.to_string()))?
@@ -341,10 +387,15 @@ pub async fn public_host(url: &Url) -> Result<(), ToolError> {
     if addrs.is_empty() {
         return Err(ToolError::Failed(format!("{url} resolved to no address")));
     }
-    match addrs.into_iter().find(|ip| !is_public(*ip)) {
-        Some(ip) => Err(refused(format!("{bare} ({ip})"))),
-        None => Ok(()),
+    let public: Vec<SocketAddr> = addrs
+        .iter()
+        .copied()
+        .filter(|a| is_public(a.ip()))
+        .collect();
+    if public.is_empty() {
+        return Err(refused(format!("{bare} ({})", addrs[0].ip())));
     }
+    Ok(public)
 }
 
 pub fn is_public(ip: IpAddr) -> bool {
@@ -366,16 +417,24 @@ pub fn is_public(ip: IpAddr) -> bool {
                 || o[0] >= 240)
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+            let s = v6.segments();
+            let embedded = if s[0] == 0x2002 {
+                Some(Ipv4Addr::from(((s[1] as u32) << 16) | s[2] as u32))
+            } else if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0, 0, 0, 0] {
+                Some(Ipv4Addr::from(((s[6] as u32) << 16) | s[7] as u32))
+            } else {
+                None
+            };
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()).or(embedded) {
                 return is_public(IpAddr::V4(v4));
             }
-            let s = v6.segments();
             !(v6.is_unspecified()
                 || v6.is_loopback()
                 || v6.is_multicast()
                 || v6.is_unique_local()
                 || v6.is_unicast_link_local()
-                || (s[0] == 0x2001 && s[1] == 0x0db8))
+                || (s[0] == 0x2001 && (s[1] == 0x0db8 || s[1] == 0))
+                || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1))
         }
     }
 }
@@ -391,6 +450,8 @@ pub fn is_local_name(name: &str) -> bool {
         || n.ends_with(".in-addr.arpa")
         || n.ends_with(".ip6.arpa")
 }
+
+const ATTRIBUTES: &str = r#"(?:[^>"']|"[^"]*"|'[^']*')*"#;
 
 pub fn html_to_text(html: &str) -> (Option<String>, String) {
     let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>")
@@ -408,9 +469,9 @@ pub fn html_to_text(html: &str) -> (Option<String>, String) {
         .unwrap()
         .replace_all(&text, " ")
         .into_owned();
-    text = Regex::new(
-        r"(?i)</?(p|div|li|ul|ol|h[1-6]|tr|td|th|section|article|header|footer|main|nav|aside|blockquote|pre|table|dd|dt|figure|figcaption|form|fieldset)\b[^>]*>|<br\s*/?>|<hr\s*/?>",
-    )
+    text = Regex::new(&format!(
+        r"(?is)</?(p|div|li|ul|ol|h[1-6]|tr|td|th|section|article|header|footer|main|nav|aside|blockquote|pre|table|dd|dt|figure|figcaption|form|fieldset)\b{ATTRIBUTES}>|<br\s*/?>|<hr\s*/?>"
+    ))
     .unwrap()
     .replace_all(&text, "\n")
     .into_owned();
@@ -419,7 +480,7 @@ pub fn html_to_text(html: &str) -> (Option<String>, String) {
 }
 
 fn strip_tags(s: &str) -> String {
-    Regex::new(r"(?s)<[a-zA-Z/!?][^>]*>")
+    Regex::new(&format!(r"(?s)<[a-zA-Z/!?]{ATTRIBUTES}>"))
         .unwrap()
         .replace_all(s, "")
         .into_owned()
@@ -749,6 +810,24 @@ mod tests {
     }
 
     #[test]
+    fn nat64_6to4_and_teredo_forms_are_judged_by_what_they_carry() {
+        for ip in [
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:5",
+            "2002:7f00:1::",
+            "2002:c0a8:101::",
+            "64:ff9b:1::a",
+            "2001:0:1:2::3",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip} should be refused");
+        }
+        for ip in ["64:ff9b::808:808", "2002:808:808::"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip} should be public");
+        }
+    }
+
+    #[test]
     fn local_names_are_refused_by_name() {
         for name in [
             "localhost",
@@ -781,19 +860,28 @@ mod tests {
             "http://localhost:3000/",
             "http://printer.local/",
             "http://169.254.169.254/latest/meta-data/",
+            "http://[64:ff9b::a9fe:a9fe]/",
         ] {
-            let err = public_host(&Url::parse(url).unwrap()).await.unwrap_err();
+            let err = public_addresses(&Url::parse(url).unwrap())
+                .await
+                .unwrap_err();
             assert!(
                 err.to_string().contains("not a public address"),
                 "{url}: {err}"
             );
         }
-        public_host(&Url::parse("http://8.8.8.8/").unwrap())
-            .await
-            .unwrap();
-        public_host(&Url::parse("http://[2001:4860:4860::8888]/").unwrap())
-            .await
-            .unwrap();
+        assert!(
+            public_addresses(&Url::parse("http://8.8.8.8/").unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            public_addresses(&Url::parse("http://[2001:4860:4860::8888]/").unwrap())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -827,8 +915,19 @@ mod tests {
             next_hop(&from, "http://other.example/z").unwrap().as_str(),
             "http://other.example/z"
         );
-        assert!(next_hop(&from, "file:///etc/passwd").is_err());
-        assert!(next_hop(&from, "javascript:alert(1)").is_err());
+        for location in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "intent://x#Intent;end",
+        ] {
+            let err = next_hop(&from, location).unwrap_err();
+            assert!(matches!(err, ToolError::Failed(_)), "{location}: {err}");
+            assert!(
+                err.to_string().contains("redirected to a")
+                    && err.to_string().contains("cannot read"),
+                "{location}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -868,6 +967,16 @@ mod tests {
             "<h1>Guide</h1><p>if (a < b) { run(); }</p><ul><li>First <b>bold</b></li><li>Second</li></ul>",
         );
         assert_eq!(text, "Guide\nif (a < b) { run(); }\nFirst bold\nSecond");
+    }
+
+    #[test]
+    fn a_greater_than_inside_an_attribute_stays_inside_the_tag() {
+        let (_, text) = html_to_text(r#"<p>Next <a href="/n" title="Next >">link</a></p>"#);
+        assert_eq!(text, "Next link");
+        let (_, text) = html_to_text(r#"<img alt="5 > 3" src="x.png"><p>After.</p>"#);
+        assert_eq!(text, "After.");
+        let (_, text) = html_to_text(r#"<div class='a>b' onclick="if (x>0) go()">Body</div>"#);
+        assert_eq!(text, "Body");
     }
 
     #[test]
@@ -933,7 +1042,7 @@ mod tests {
         assert!(PageKind::from_content_type("image/png").is_none());
     }
 
-    fn serve(responses: Vec<String>) -> (u16, std::sync::mpsc::Receiver<String>) {
+    fn serve(responses: Vec<Vec<u8>>) -> (u16, std::sync::mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -943,30 +1052,43 @@ mod tests {
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-                stream.write_all(response.as_bytes()).unwrap();
+                if response.is_empty() {
+                    std::thread::sleep(Duration::from_secs(3));
+                    continue;
+                }
+                stream.write_all(&response).unwrap();
             }
         });
         (port, rx)
     }
 
-    fn page(content_type: &str, body: &str) -> String {
+    fn page(content_type: &str, body: &str) -> Vec<u8> {
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
+        .into_bytes()
+    }
+
+    fn redirect(location: &[u8]) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 302 Found\r\nLocation: ".to_vec();
+        out.extend_from_slice(location);
+        out.extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        out
     }
 
     #[tokio::test]
-    async fn web_fetch_follows_a_redirect_and_reads_the_page_from_a_local_listener() {
+    async fn web_fetch_follows_redirects_and_reads_the_page_from_a_local_listener() {
         let (port, rx) = serve(vec![
-            "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            redirect(b"/next"),
+            redirect("/caf\u{e9}".as_bytes()),
             page(
                 "text/html",
                 "<html><head><title>Hi</title></head><body><p>Hello</p></body></html>",
             ),
             page("application/pdf", "%PDF-1.4"),
         ]);
-        let tool = WebFetch::allowing_private();
+        let tool = WebFetch::allowing_loopback(port);
         let (_tmp, ctx) = ctx();
         let url = format!("http://127.0.0.1:{port}/page");
         let out = tool
@@ -976,12 +1098,14 @@ mod tests {
         assert_eq!(out["title"], "Hi");
         assert_eq!(out["content"], "Hello");
         assert_eq!(out["truncated"], false);
-        assert_eq!(out["url"], format!("http://127.0.0.1:{port}/next"));
+        assert_eq!(out["url"], format!("http://127.0.0.1:{port}/caf%C3%A9"));
         let first = rx.recv().unwrap().to_ascii_lowercase();
         assert!(first.contains("user-agent: mozilla/5.0"), "{first}");
         assert!(first.contains("accept-language: en-us"), "{first}");
         let second = rx.recv().unwrap();
         assert!(second.starts_with("GET /next "), "{second}");
+        let third = rx.recv().unwrap();
+        assert!(third.starts_with("GET /caf%C3%A9 "), "{third}");
 
         let err = tool
             .execute(json!({"url": url}), &ctx, &ExecOpts::default())
@@ -992,5 +1116,50 @@ mod tests {
                 .contains("not a text page (content type application/pdf)"),
             "{err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_redirect_off_the_public_internet_is_refused_at_that_hop() {
+        let (port, rx) = serve(vec![redirect(b"http://10.0.0.1/secret")]);
+        let tool = WebFetch::allowing_loopback(port);
+        let (_tmp, ctx) = ctx();
+        let err = tool
+            .execute(
+                json!({"url": format!("http://127.0.0.1:{port}/start")}),
+                &ctx,
+                &ExecOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("10.0.0.1 is not a public address"),
+            "{err}"
+        );
+        assert!(rx.recv().unwrap().starts_with("GET /start "));
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "no second request was made"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_stalls_ends_at_one_deadline() {
+        let (port, _rx) = serve(vec![Vec::new()]);
+        let tool = WebFetch::allowing_loopback(port).with_deadline(Duration::from_millis(300));
+        let (_tmp, ctx) = ctx();
+        let started = std::time::Instant::now();
+        let err = tool
+            .execute(
+                json!({"url": format!("http://127.0.0.1:{port}/slow")}),
+                &ctx,
+                &ExecOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("took longer than 0 seconds"),
+            "{err}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

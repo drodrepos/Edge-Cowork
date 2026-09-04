@@ -253,10 +253,16 @@ function ModelsPane() {
                   <span className="ec-model__active">In use</span>
                 ) : null}
               </button>
-              <Button onClick={() => setEditing(config)}>Edit</Button>
+              <Button
+                disabled={editing !== null}
+                onClick={() => setEditing(config)}
+              >
+                Edit
+              </Button>
               <IconButton
                 icon={Trash2}
                 label={`Remove ${config.label}`}
+                disabled={editing !== null}
                 onClick={() => setConfirmDelete(config)}
               />
             </li>
@@ -284,6 +290,7 @@ function ModelsPane() {
       <Button
         variant="outline"
         icon={Plus}
+        disabled={editing !== null}
         onClick={() =>
           setEditing({
             id: crypto.randomUUID(),
@@ -305,6 +312,7 @@ function ModelsPane() {
 
       {editing ? (
         <ModelEditor
+          key={editing.id}
           config={editing}
           onCancel={() => setEditing(null)}
           onSave={async (config, apiKey) => {
@@ -985,12 +993,16 @@ function WebSearchPane() {
                   </span>
                 </span>
               </div>
-              <Button onClick={() => setEditor({ mode: "replace", provider })}>
+              <Button
+                disabled={editor !== null}
+                onClick={() => setEditor({ mode: "replace", provider })}
+              >
                 Replace key
               </Button>
               <IconButton
                 icon={Trash2}
                 label={`Remove ${searchKindName(provider.kind)}`}
+                disabled={editor !== null}
                 onClick={() => setConfirmDelete(provider)}
               />
             </li>
@@ -1017,7 +1029,7 @@ function WebSearchPane() {
       <Button
         variant="outline"
         icon={Plus}
-        disabled={available.length === 0}
+        disabled={available.length === 0 || editor !== null}
         onClick={() => setEditor({ mode: "add" })}
       >
         Add search provider
