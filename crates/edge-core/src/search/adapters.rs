@@ -15,7 +15,6 @@ pub fn request(kind: SearchKind, client: &Client, key: &str, q: &SearchQuery) ->
             .get("https://api.search.brave.com/res/v1/llm/context")
             .query(&[
                 ("q", q.query.as_str()),
-                ("count", &n.to_string()),
                 ("maximum_number_of_urls", &n.to_string()),
             ])
             .header("Accept", "application/json")
@@ -62,7 +61,7 @@ pub fn read_request(
         SearchKind::Exa => client
             .post("https://api.exa.ai/contents")
             .bearer_auth(key)
-            .json(&json!({"urls": [url], "text": {"maxCharacters": PAGE_CHARS}})),
+            .json(&json!({"urls": [url], "text": {"maxCharacters": PAGE_CHARS + 1}})),
         SearchKind::Firecrawl => client
             .post("https://api.firecrawl.dev/v2/scrape")
             .bearer_auth(key)
@@ -70,7 +69,10 @@ pub fn read_request(
         SearchKind::Parallel => client
             .post("https://api.parallel.ai/v1/extract")
             .header("x-api-key", key)
-            .json(&json!({"urls": [url], "full_content": true, "max_chars": PAGE_CHARS})),
+            .json(&json!({
+                "urls": [url],
+                "advanced_settings": {"full_content": {"max_chars_per_result": PAGE_CHARS + 1}}
+            })),
         SearchKind::Tavily => client
             .post("https://api.tavily.com/extract")
             .bearer_auth(key)
@@ -140,44 +142,102 @@ fn hit(kind: SearchKind, body: &Value, item: &Value) -> Option<SearchHit> {
     })
 }
 
-pub fn parse_page(kind: SearchKind, body: &Value, url: &str) -> Result<Page, String> {
+#[derive(Debug, PartialEq)]
+pub enum PageError {
+    Unreadable(String),
+    Shape(String),
+}
+
+impl From<String> for PageError {
+    fn from(detail: String) -> Self {
+        PageError::Shape(detail)
+    }
+}
+
+impl From<&str> for PageError {
+    fn from(detail: &str) -> Self {
+        PageError::Shape(detail.to_string())
+    }
+}
+
+pub fn parse_page(kind: SearchKind, body: &Value, url: &str) -> Result<Page, PageError> {
     if !body.is_object() {
-        return Err(format!("expected an object, got {}", type_name(body)));
+        return Err(format!("expected an object, got {}", type_name(body)).into());
     }
     let (page_url, title, content, published) = match kind {
         SearchKind::Exa => {
-            let item = first_result(body)?;
+            let Some(item) = first_result(body)? else {
+                let detail = body
+                    .pointer("/statuses/0/error")
+                    .map(|e| {
+                        let tag = text(e, "tag").unwrap_or_else(|| "unknown error".into());
+                        match e.get("httpStatusCode").and_then(Value::as_u64) {
+                            Some(code) => format!("{tag} (HTTP {code})"),
+                            None => tag,
+                        }
+                    })
+                    .unwrap_or_else(|| "no content was returned".into());
+                return Err(PageError::Unreadable(detail));
+            };
             (
                 text(item, "url"),
                 text(item, "title"),
-                item.get("text").and_then(Value::as_str).map(str::to_string),
+                text_block(item.get("text")),
                 text(item, "publishedDate"),
             )
         }
         SearchKind::Firecrawl => {
+            if body.get("success") == Some(&Value::Bool(false)) {
+                return Err(PageError::Unreadable(
+                    text(body, "error").unwrap_or_else(|| "the provider reported a failure".into()),
+                ));
+            }
             let data = body.get("data").ok_or("no data")?;
+            if let Some(code) = data
+                .pointer("/metadata/statusCode")
+                .and_then(Value::as_u64)
+                .filter(|c| *c >= 400)
+            {
+                let detail = match data.pointer("/metadata/error").and_then(Value::as_str) {
+                    Some(e) if !e.trim().is_empty() => {
+                        format!("the page returned HTTP {code}: {e}")
+                    }
+                    _ => format!("the page returned HTTP {code}"),
+                };
+                return Err(PageError::Unreadable(detail));
+            }
             (
                 data.pointer("/metadata/url")
                     .or_else(|| data.pointer("/metadata/sourceURL"))
                     .and_then(Value::as_str)
                     .map(str::to_string),
-                data.pointer("/metadata/title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                data.get("markdown")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                string_or_first(data.pointer("/metadata/title")),
+                text_block(data.get("markdown")),
                 None,
             )
         }
         SearchKind::Parallel => {
-            let item = first_result(body)?;
+            let Some(item) = first_result(body)? else {
+                let detail = body
+                    .pointer("/errors/0")
+                    .map(|e| {
+                        let kind = text(e, "error_type").unwrap_or_else(|| "unknown error".into());
+                        let kind = match e.get("http_status_code").and_then(Value::as_u64) {
+                            Some(code) => format!("{kind} (HTTP {code})"),
+                            None => kind,
+                        };
+                        match text(e, "content") {
+                            Some(content) => format!("{kind}: {content}"),
+                            None => kind,
+                        }
+                    })
+                    .unwrap_or_else(|| "no content was returned".into());
+                return Err(PageError::Unreadable(detail));
+            };
             (
                 text(item, "url"),
                 text(item, "title"),
-                item.get("full_content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
+                text_block(item.get("full_content"))
                     .or_else(|| joined_with(item, "excerpts", "\n\n")),
                 text(item, "publish_date"),
             )
@@ -188,23 +248,26 @@ pub fn parse_page(kind: SearchKind, body: &Value, url: &str) -> Result<Page, Str
                 .and_then(Value::as_array)
                 .and_then(|f| f.first())
             {
-                return Err(text(failed, "error").unwrap_or_else(|| "could not be read".into()));
+                return Err(PageError::Unreadable(
+                    text(failed, "error")
+                        .unwrap_or_else(|| "the provider could not fetch it".into()),
+                ));
             }
-            let item = first_result(body)?;
+            let item = first_result(body)?
+                .ok_or_else(|| PageError::Unreadable("no content was returned".into()))?;
             (
                 text(item, "url"),
                 None,
-                item.get("raw_content")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                text_block(item.get("raw_content")),
                 None,
             )
         }
         SearchKind::Brave | SearchKind::Perplexity => {
-            return Err(format!("{} cannot read pages", kind.display_name()));
+            return Err(format!("{} cannot read pages", kind.display_name()).into());
         }
     };
-    let content = content.ok_or("no page text in the response")?;
+    let content =
+        content.ok_or_else(|| PageError::Unreadable("no page text was returned".into()))?;
     Ok(Page {
         url: page_url.unwrap_or_else(|| url.to_string()),
         title: title.map(|t| clip(&t, TITLE_CHARS)),
@@ -213,11 +276,26 @@ pub fn parse_page(kind: SearchKind, body: &Value, url: &str) -> Result<Page, Str
     })
 }
 
-fn first_result(body: &Value) -> Result<&Value, String> {
+fn text_block(value: Option<&Value>) -> Option<String> {
+    let s = value?.as_str()?;
+    (!s.trim().is_empty()).then(|| s.to_string())
+}
+
+fn string_or_first(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(items) => items.iter().find_map(Value::as_str).map(str::to_string),
+        _ => None,
+    }
+    .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+    .filter(|s| !s.is_empty())
+}
+
+fn first_result(body: &Value) -> Result<Option<&Value>, PageError> {
     match body.get("results") {
-        Some(Value::Array(items)) => items.first().ok_or_else(|| "no results".to_string()),
-        Some(other) => Err(format!("results is {}", type_name(other))),
-        None => Err("no results".into()),
+        Some(Value::Array(items)) => Ok(items.first()),
+        Some(other) => Err(format!("results is {}", type_name(other)).into()),
+        None => Ok(None),
     }
 }
 
@@ -343,6 +421,10 @@ mod tests {
             .collect();
         assert!(pairs.contains(&("q".into(), "quarterly cocoa prices".into())));
         assert!(pairs.contains(&("maximum_number_of_urls".into(), "5".into())));
+        assert!(
+            !pairs.iter().any(|(k, _)| k == "count"),
+            "count narrows Brave's candidate pool; only the returned-url cap is sent"
+        );
 
         let expect = |kind: SearchKind, host: &str, path: &str, count_key: &str| {
             let req = built(kind);
@@ -395,8 +477,6 @@ mod tests {
                 "{kind:?}: the reads_pages flag and the read request must agree"
             );
         }
-        assert!(built_read(SearchKind::Brave).is_none());
-        assert!(built_read(SearchKind::Perplexity).is_none());
         let expect = |kind: SearchKind, host: &str, path: &str| {
             let req = built_read(kind).unwrap();
             assert_eq!(req.method(), reqwest::Method::POST, "{kind:?}");
@@ -408,8 +488,23 @@ mod tests {
         expect(SearchKind::Firecrawl, "api.firecrawl.dev", "/v2/scrape");
         expect(SearchKind::Parallel, "api.parallel.ai", "/v1/extract");
         expect(SearchKind::Tavily, "api.tavily.com", "/extract");
-    }
 
+        let exa: Value =
+            serde_json::from_str(&body_text(&built_read(SearchKind::Exa).unwrap())).unwrap();
+        assert_eq!(exa["text"]["maxCharacters"], PAGE_CHARS + 1);
+        let parallel: Value =
+            serde_json::from_str(&body_text(&built_read(SearchKind::Parallel).unwrap())).unwrap();
+        assert_eq!(parallel["urls"][0], URL);
+        assert_eq!(
+            parallel["advanced_settings"]["full_content"]["max_chars_per_result"],
+            PAGE_CHARS + 1
+        );
+        assert_eq!(
+            parallel.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["advanced_settings", "urls"],
+            "Parallel rejects fields outside its schema"
+        );
+    }
     #[test]
     fn brave_context_results_carry_joined_passages_and_a_dated_source() {
         let body = json!({
@@ -553,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn exa_contents_become_a_page() {
+    fn exa_contents_become_a_page_or_name_the_crawl_failure() {
         let body = json!({"requestId": "r", "results": [
             {"url": "https://example.com/cocoa", "title": "Cocoa report", "publishedDate": "2026-09-01", "text": "Full text of the report."}
         ]});
@@ -562,12 +657,34 @@ mod tests {
         assert_eq!(page.title.as_deref(), Some("Cocoa report"));
         assert_eq!(page.text, "Full text of the report.");
         assert_eq!(page.published.as_deref(), Some("2026-09-01"));
-        assert!(parse_page(SearchKind::Exa, &json!({"results": []}), URL).is_err());
-        assert!(parse_page(SearchKind::Exa, &json!({"results": [{"url": URL}]}), URL).is_err());
-    }
 
+        let not_found = json!({"results": [], "statuses": [
+            {"id": URL, "status": "error", "error": {"tag": "CRAWL_NOT_FOUND", "httpStatusCode": 404}}
+        ]});
+        assert_eq!(
+            parse_page(SearchKind::Exa, &not_found, URL).unwrap_err(),
+            PageError::Unreadable("CRAWL_NOT_FOUND (HTTP 404)".into())
+        );
+        assert_eq!(
+            parse_page(SearchKind::Exa, &json!({"results": []}), URL).unwrap_err(),
+            PageError::Unreadable("no content was returned".into())
+        );
+        assert_eq!(
+            parse_page(
+                SearchKind::Exa,
+                &json!({"results": [{"url": URL, "text": "  "}]}),
+                URL
+            )
+            .unwrap_err(),
+            PageError::Unreadable("no page text was returned".into())
+        );
+        assert!(matches!(
+            parse_page(SearchKind::Exa, &json!({"results": "nope"}), URL).unwrap_err(),
+            PageError::Shape(_)
+        ));
+    }
     #[test]
-    fn firecrawl_scrape_becomes_a_page() {
+    fn firecrawl_scrape_becomes_a_page_or_names_the_failure() {
         let body = json!({"success": true, "data": {
             "markdown": "# Cocoa\n\nBody text.",
             "metadata": {"title": "Cocoa", "sourceURL": "https://example.com/cocoa", "url": "https://example.com/cocoa/", "statusCode": 200}
@@ -576,21 +693,40 @@ mod tests {
         assert_eq!(page.url, "https://example.com/cocoa/");
         assert_eq!(page.title.as_deref(), Some("Cocoa"));
         assert_eq!(page.text, "# Cocoa\n\nBody text.");
-        assert!(
+
+        assert_eq!(
             parse_page(
                 SearchKind::Firecrawl,
                 &json!({"success": true, "data": {}}),
                 URL
             )
-            .is_err()
+            .unwrap_err(),
+            PageError::Unreadable("no page text was returned".into())
+        );
+        let gone = json!({"success": true, "data": {"markdown": "Not found", "metadata": {"statusCode": 404, "error": "Not Found"}}});
+        assert_eq!(
+            parse_page(SearchKind::Firecrawl, &gone, URL).unwrap_err(),
+            PageError::Unreadable("the page returned HTTP 404: Not Found".into())
+        );
+        let failed = json!({"success": false, "error": "Request timed out"});
+        assert_eq!(
+            parse_page(SearchKind::Firecrawl, &failed, URL).unwrap_err(),
+            PageError::Unreadable("Request timed out".into())
+        );
+        let titles = json!({"success": true, "data": {"markdown": "Body", "metadata": {"title": ["First title", "Second"], "url": URL}}});
+        assert_eq!(
+            parse_page(SearchKind::Firecrawl, &titles, URL)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("First title")
         );
     }
-
     #[test]
-    fn parallel_extract_becomes_a_page_from_full_content_or_excerpts() {
+    fn parallel_extract_becomes_a_page_or_names_the_failure() {
         let full = json!({"results": [
             {"url": URL, "title": "P", "publish_date": "2026-05-01", "full_content": "All of it.", "excerpts": ["one"]}
-        ]});
+        ], "errors": []});
         let page = parse_page(SearchKind::Parallel, &full, URL).unwrap();
         assert_eq!(page.text, "All of it.");
         assert_eq!(page.published.as_deref(), Some("2026-05-01"));
@@ -598,8 +734,14 @@ mod tests {
         let page = parse_page(SearchKind::Parallel, &excerpts, URL).unwrap();
         assert_eq!(page.text, "one\n\ntwo");
         assert_eq!(page.title, None);
+        let failed = json!({"results": [], "errors": [
+            {"url": URL, "error_type": "fetch_failed", "http_status_code": 403, "content": "blocked by robots"}
+        ]});
+        assert_eq!(
+            parse_page(SearchKind::Parallel, &failed, URL).unwrap_err(),
+            PageError::Unreadable("fetch_failed (HTTP 403): blocked by robots".into())
+        );
     }
-
     #[test]
     fn tavily_extract_becomes_a_page_or_names_the_failure() {
         let body =
@@ -611,15 +753,27 @@ mod tests {
             json!({"results": [], "failed_results": [{"url": URL, "error": "403 Forbidden"}]});
         assert_eq!(
             parse_page(SearchKind::Tavily, &failed, URL).unwrap_err(),
-            "403 Forbidden"
+            PageError::Unreadable("403 Forbidden".into())
+        );
+        assert_eq!(
+            parse_page(
+                SearchKind::Tavily,
+                &json!({"results": [{"url": URL, "raw_content": ""}]}),
+                URL
+            )
+            .unwrap_err(),
+            PageError::Unreadable("no page text was returned".into())
         );
     }
-
     #[test]
     fn providers_without_a_reader_say_so() {
         for kind in [SearchKind::Brave, SearchKind::Perplexity] {
-            let err = parse_page(kind, &json!({}), URL).unwrap_err();
-            assert!(err.contains("cannot read pages"), "{kind:?}: {err}");
+            match parse_page(kind, &json!({}), URL).unwrap_err() {
+                PageError::Shape(detail) => {
+                    assert!(detail.contains("cannot read pages"), "{kind:?}")
+                }
+                other => panic!("{kind:?}: {other:?}"),
+            }
         }
     }
 }

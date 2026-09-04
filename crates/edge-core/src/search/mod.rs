@@ -100,6 +100,11 @@ pub enum SearchError {
     },
     #[error("{provider} cannot read pages; work from the passages in its search results")]
     Unsupported { provider: &'static str },
+    #[error("{provider} could not read the page: {detail}")]
+    Page {
+        provider: &'static str,
+        detail: String,
+    },
 }
 
 #[async_trait]
@@ -181,8 +186,10 @@ impl SearchProvider for HttpSearch {
         let request = adapters::read_request(self.kind, &self.client, &self.key, url)
             .ok_or(SearchError::Unsupported { provider })?;
         let json = self.call(request).await?;
-        adapters::parse_page(self.kind, &json, url)
-            .map_err(|detail| SearchError::Shape { provider, detail })
+        adapters::parse_page(self.kind, &json, url).map_err(|e| match e {
+            adapters::PageError::Unreadable(detail) => SearchError::Page { provider, detail },
+            adapters::PageError::Shape(detail) => SearchError::Shape { provider, detail },
+        })
     }
 }
 
@@ -289,6 +296,14 @@ mod tests {
         assert_eq!(
             SearchError::Unsupported { provider: "Brave" }.to_string(),
             "Brave cannot read pages; work from the passages in its search results"
+        );
+        assert_eq!(
+            SearchError::Page {
+                provider: "Exa",
+                detail: "CRAWL_NOT_FOUND (HTTP 404)".into()
+            }
+            .to_string(),
+            "Exa could not read the page: CRAWL_NOT_FOUND (HTTP 404)"
         );
     }
 }

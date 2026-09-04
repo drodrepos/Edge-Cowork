@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -192,12 +193,62 @@ pub fn fetchable_url(raw: &str) -> Result<Url, ToolError> {
             )));
         }
     }
-    if url.host_str().is_none() {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ToolError::InvalidArgs(format!("'url' names no host: {url}")))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ToolError::InvalidArgs(
+            "'url' must not carry a username or password; web_fetch reads public web pages only"
+                .into(),
+        ));
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let private = match bare.parse::<IpAddr>() {
+        Ok(ip) => !is_public_ip(ip),
+        Err(_) => is_local_name(bare),
+    };
+    if private {
         return Err(ToolError::InvalidArgs(format!(
-            "'url' names no host: {url}"
+            "'url' points at {bare}, a private or local address; web_fetch reads public web pages only"
         )));
     }
     Ok(url)
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local())
+        }
+    }
+}
+
+fn is_local_name(name: &str) -> bool {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    n == "localhost"
+        || !n.contains('.')
+        || n.ends_with(".localhost")
+        || n.ends_with(".local")
+        || n.ends_with(".internal")
+        || n.ends_with(".home.arpa")
 }
 
 fn clip_chars(s: &str, max: usize) -> (String, bool) {
@@ -471,6 +522,33 @@ mod tests {
         ] {
             let err = fetchable_url(bad).unwrap_err();
             assert!(matches!(err, ToolError::InvalidArgs(_)), "{bad}");
+        }
+        assert!(fetchable_url("http://8.8.8.8/x").is_ok());
+    }
+
+    #[test]
+    fn private_local_and_credentialed_addresses_never_reach_the_provider() {
+        for bad in [
+            "http://localhost:3000/api/health",
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+            "http://10.0.0.5/",
+            "http://192.168.1.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "https://wiki.internal/hr",
+            "https://printer.local/",
+            "https://nas.home.arpa/",
+            "http://router/",
+            "https://user:secret@example.com/",
+            "https://token@example.com/",
+        ] {
+            let err = fetchable_url(bad).unwrap_err();
+            assert!(matches!(err, ToolError::InvalidArgs(_)), "{bad}");
+            assert!(
+                err.to_string().contains("public web pages only"),
+                "{bad}: {err}"
+            );
         }
     }
 
