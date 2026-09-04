@@ -1482,7 +1482,12 @@ impl SessionRuntime {
             summary,
             args: card.call.arguments.clone(),
             destructive: tier == RiskTier::Delete,
-            can_remember: can_remember(tier, card.paused_after, card.backup_error.is_some()),
+            can_remember: can_remember(
+                &card.call.name,
+                tier,
+                card.paused_after,
+                card.backup_error.is_some(),
+            ),
             paused_after: card.paused_after,
             backup_error: card.backup_error.clone(),
             backup_rearm: card.backup_rearm,

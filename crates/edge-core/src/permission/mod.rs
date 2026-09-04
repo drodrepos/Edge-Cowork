@@ -61,8 +61,20 @@ pub enum GateDecision {
 /// a rule already allowed the call — remembering there is a visible no-op
 /// that cannot stop the cards. (`taskStore.ts` re-derives this for cards
 /// restored from old logs; keep the two in step.)
-pub fn can_remember(tier: RiskTier, paused_after: Option<u32>, backup_error: bool) -> bool {
-    !matches!(tier, RiskTier::Delete | RiskTier::Shell) && paused_after.is_none() && !backup_error
+pub fn can_remember(
+    tool: &str,
+    tier: RiskTier,
+    paused_after: Option<u32>,
+    backup_error: bool,
+) -> bool {
+    !never_remembered(tool)
+        && !matches!(tier, RiskTier::Delete | RiskTier::Shell)
+        && paused_after.is_none()
+        && !backup_error
+}
+
+fn never_remembered(tool: &str) -> bool {
+    tool == crate::tools::web::WEB_FETCH
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -123,6 +135,9 @@ impl PermissionGate {
         scope: Option<PathBuf>,
     ) -> Result<(), PermissionError> {
         match tier {
+            _ if never_remembered(tool) => {
+                Err(PermissionError::RememberNotAllowed(tool.to_string()))
+            }
             RiskTier::Delete | RiskTier::Shell => {
                 Err(PermissionError::RememberNotAllowed(tool.to_string()))
             }
@@ -303,6 +318,31 @@ mod tests {
         assert_eq!(
             gate.check("list_dir", RiskTier::Read, &[PathBuf::from("/g")]),
             RequireApproval
+        );
+    }
+
+    #[test]
+    fn a_page_read_is_never_remembered_but_a_search_is() {
+        let mut gate = PermissionGate::new(AskEveryTime);
+        assert_eq!(
+            gate.remember("web_fetch", RiskTier::Network, None),
+            Err(PermissionError::RememberNotAllowed("web_fetch".into()))
+        );
+        assert_eq!(
+            gate.check("web_fetch", RiskTier::Network, &[]),
+            GateDecision::RequireApproval
+        );
+        assert!(!can_remember("web_fetch", RiskTier::Network, None, false));
+        assert!(can_remember("web_search", RiskTier::Network, None, false));
+        gate.remember("web_search", RiskTier::Network, None)
+            .unwrap();
+        assert_eq!(
+            gate.check("web_search", RiskTier::Network, &[]),
+            GateDecision::Allow
+        );
+        assert_eq!(
+            gate.check("web_fetch", RiskTier::Network, &[]),
+            GateDecision::RequireApproval
         );
     }
 

@@ -1014,6 +1014,41 @@ describe("open", () => {
     expect(s.status).toBe("awaiting_approval");
   });
 
+  it("a restored page-read card never offers Always allow", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            {
+              id: "c1",
+              name: "web_fetch",
+              arguments: { url: "https://example.com/a" },
+            },
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        {
+          t: "approval_request",
+          ts: 3,
+          id: "r1",
+          call_id: "c1",
+          tool: "web_fetch",
+          summary: "Read https://example.com/a",
+          risk: "network",
+        },
+      ]),
+    );
+    await useTaskStore.getState().open("A");
+    const card = useTaskStore.getState().pendingApproval;
+    expect(card?.tool).toBe("web_fetch");
+    expect(card?.canRemember).toBe(false);
+  });
+
   it("a run parked on a question does not resurrect a stale live approval card", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");

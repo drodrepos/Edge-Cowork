@@ -1030,6 +1030,7 @@ function WebSearchPane() {
 
       {editor ? (
         <SearchProviderEditor
+          key={editor.mode === "replace" ? editor.provider.id : "add"}
           kinds={available}
           provider={editor.mode === "replace" ? editor.provider : null}
           onCancel={() => setEditor(null)}

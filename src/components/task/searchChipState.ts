@@ -12,6 +12,7 @@ export type SearchChipState =
       mode: "menu";
       label: string;
       selectedId: string | null;
+      storedId: string | null;
       providers: { id: string; name: string }[];
     };
 
@@ -36,6 +37,7 @@ export function searchChipState(input: {
     mode: "menu",
     label: selected ? selected.name : SEARCH_OFF,
     selectedId: selected ? selected.id : null,
+    storedId: input.selectedId,
     providers,
   };
 }

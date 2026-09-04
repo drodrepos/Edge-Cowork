@@ -48,6 +48,7 @@ describe("searchChipState", () => {
       mode: "menu",
       label: "Brave",
       selectedId: "sp-brave",
+      storedId: "sp-brave",
       providers: [
         { id: "sp-exa", name: "Exa" },
         { id: "sp-brave", name: "Brave" },
@@ -64,7 +65,23 @@ describe("searchChipState", () => {
       const state = searchChipState(input);
       expect(state.mode).toBe("menu");
       expect(state.label).toBe(SEARCH_OFF);
-      if (state.mode === "menu") expect(state.selectedId).toBeNull();
+      if (state.mode === "menu") {
+        expect(state.selectedId).toBeNull();
+        expect(state.storedId).toBe(input.selectedId);
+      }
+    }
+  });
+
+  it("keeps the stored id apart from the resolved one so a stale id can still be cleared", () => {
+    const state = searchChipState({
+      model: model(false),
+      providers,
+      selectedId: "sp-gone",
+    });
+    expect(state.mode).toBe("menu");
+    if (state.mode === "menu") {
+      expect(state.selectedId).toBeNull();
+      expect(state.storedId).toBe("sp-gone");
     }
   });
 
@@ -78,6 +95,7 @@ describe("searchChipState", () => {
       mode: "menu",
       label: SEARCH_OFF,
       selectedId: null,
+      storedId: null,
       providers: [],
     });
   });

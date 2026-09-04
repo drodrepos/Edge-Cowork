@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use super::{SearchHit, SearchKind, SearchQuery};
 
 pub const SNIPPET_CHARS: usize = 500;
+pub const TITLE_CHARS: usize = 300;
 
 pub fn request(kind: SearchKind, client: &Client, key: &str, q: &SearchQuery) -> RequestBuilder {
     let n = q.max_results;
@@ -51,7 +52,10 @@ pub fn parse(kind: SearchKind, body: &Value) -> Result<Vec<SearchHit>, String> {
     }
     let results = match kind {
         SearchKind::Brave => body.pointer("/web/results"),
-        SearchKind::Firecrawl => body.pointer("/data/web").or_else(|| body.get("data")),
+        SearchKind::Firecrawl => match body.get("data") {
+            Some(Value::Object(data)) => data.get("web"),
+            other => other,
+        },
         _ => body.get("results"),
     };
     let items = match results {
@@ -83,9 +87,9 @@ fn hit(kind: SearchKind, item: &Value) -> Option<SearchHit> {
         SearchKind::Tavily => (text(item, "content"), text(item, "published_date")),
     };
     Some(SearchHit {
-        title,
+        title: clip(&title, TITLE_CHARS),
         url,
-        snippet: clip(&snippet.unwrap_or_default()),
+        snippet: clip(&snippet.unwrap_or_default(), SNIPPET_CHARS),
         published,
     })
 }
@@ -111,8 +115,8 @@ fn joined(item: &Value, key: &str) -> Option<String> {
     Some(joined.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
-fn clip(s: &str) -> String {
-    match s.char_indices().nth(SNIPPET_CHARS) {
+pub fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
         Some((cut, _)) => format!("{}…", s[..cut].trim_end()),
         None => s.to_string(),
     }
@@ -320,6 +324,32 @@ mod tests {
             {"title": "T2", "url": "https://t2/", "description": "D2"}
         ]});
         assert_eq!(parse(SearchKind::Firecrawl, &flat).unwrap()[0].title, "T2");
+    }
+
+    #[test]
+    fn firecrawl_data_without_web_results_is_empty_not_unreadable() {
+        for body in [
+            json!({"success": true, "data": {}}),
+            json!({"success": true, "data": {"news": [{"title": "n", "url": "https://n/"}], "images": []}}),
+            json!({"success": true, "data": {"web": null}}),
+        ] {
+            assert_eq!(
+                parse(SearchKind::Firecrawl, &body).unwrap(),
+                vec![],
+                "{body}"
+            );
+        }
+        assert!(parse(SearchKind::Firecrawl, &json!({"data": "nope"})).is_err());
+        assert!(parse(SearchKind::Firecrawl, &json!({"data": {"web": 3}})).is_err());
+    }
+
+    #[test]
+    fn titles_are_clipped_like_snippets() {
+        let long = "t".repeat(TITLE_CHARS + 50);
+        let body = json!({"results": [{"title": long, "url": "https://x/", "snippet": "s"}]});
+        let hits = parse(SearchKind::Perplexity, &body).unwrap();
+        assert_eq!(hits[0].title.chars().count(), TITLE_CHARS + 1);
+        assert!(hits[0].title.ends_with('…'));
     }
 
     #[test]

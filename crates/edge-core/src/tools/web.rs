@@ -1,14 +1,17 @@
+use std::net::{IpAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use regex::Regex;
+use reqwest::Url;
 use serde_json::{Value, json};
 
 use super::{ExecOpts, Tool, ToolCtx, ToolError, ToolRegistry, opt_str, opt_u64, req_str};
 use crate::agent::prompt::WebAccess;
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
+use crate::search::adapters::{TITLE_CHARS, clip};
 use crate::search::{SearchError, SearchProvider, SearchQuery};
 use crate::tools::fs::schema;
 
@@ -20,6 +23,7 @@ const FETCH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FETCH_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 const FETCH_BODY_CAP: usize = 2 * 1024 * 1024;
 pub const FETCH_TEXT_CHARS: usize = 16_000;
+const MAX_REDIRECTS: usize = 5;
 const FETCH_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15";
 
 pub fn access(registry: &ToolRegistry, model_searches_web: bool) -> WebAccess {
@@ -114,6 +118,7 @@ impl Tool for WebSearch {
 
 pub struct WebFetch {
     client: reqwest::Client,
+    allow_private: bool,
 }
 
 impl Default for WebFetch {
@@ -125,7 +130,61 @@ impl Default for WebFetch {
 impl WebFetch {
     pub fn new() -> Self {
         Self {
-            client: crate::http::client(FETCH_CONNECT_TIMEOUT, FETCH_TOTAL_TIMEOUT),
+            client: crate::http::client_without_redirects(
+                FETCH_CONNECT_TIMEOUT,
+                FETCH_TOTAL_TIMEOUT,
+            ),
+            allow_private: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn allowing_private() -> Self {
+        Self {
+            allow_private: true,
+            ..Self::new()
+        }
+    }
+
+    async fn get(&self, url: &Url) -> Result<reqwest::Response, ToolError> {
+        self.client
+            .get(url.clone())
+            .header(reqwest::header::USER_AGENT, FETCH_USER_AGENT)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .header(
+                "Accept",
+                "text/html, text/plain;q=0.9, application/json;q=0.8, */*;q=0.1",
+            )
+            .send()
+            .await
+            .map_err(|e| ToolError::Failed(format!("{url} could not be reached: {e}")))
+    }
+
+    async fn follow(&self, first: Url) -> Result<reqwest::Response, ToolError> {
+        let mut url = first.clone();
+        let mut hops = 0;
+        loop {
+            if !self.allow_private {
+                public_host(&url).await?;
+            }
+            let response = self.get(&url).await?;
+            if !response.status().is_redirection() {
+                return Ok(response);
+            }
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    ToolError::Failed(format!("{url} redirected without saying where"))
+                })?;
+            hops += 1;
+            if hops > MAX_REDIRECTS {
+                return Err(ToolError::Failed(format!(
+                    "{first} redirected too many times"
+                )));
+            }
+            url = next_hop(&url, location)?;
         }
     }
 }
@@ -141,7 +200,7 @@ impl Tool for WebFetch {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: WEB_FETCH.into(),
-            description: "Read a web page as plain text. Returns the page's title and text; long pages are truncated.".into(),
+            description: "Read a public web page as plain text. Returns the page's title and text; long pages are truncated.".into(),
             parameters: schema(
                 json!({
                     "url": {"type": "string", "description": "The http or https address to read"}
@@ -166,23 +225,12 @@ impl Tool for WebFetch {
         _opts: &ExecOpts,
     ) -> Result<Value, ToolError> {
         let url = fetchable_url(req_str(&args, "url")?)?;
-        let response = self
-            .client
-            .get(url.clone())
-            .header(reqwest::header::USER_AGENT, FETCH_USER_AGENT)
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header(
-                "Accept",
-                "text/html, text/plain;q=0.9, application/json;q=0.8, */*;q=0.1",
-            )
-            .send()
-            .await
-            .map_err(|e| ToolError::Failed(format!("{url} could not be reached: {e}")))?;
+        let response = self.follow(url.clone()).await?;
         let status = response.status();
-        if !status.is_success() {
-            return Err(ToolError::Failed(format!("{url} returned {status}")));
-        }
         let final_url = response.url().to_string();
+        if !status.is_success() {
+            return Err(ToolError::Failed(format!("{final_url} returned {status}")));
+        }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -191,7 +239,7 @@ impl Tool for WebFetch {
             .to_ascii_lowercase();
         let kind = PageKind::from_content_type(&content_type).ok_or_else(|| {
             ToolError::Failed(format!(
-                "{url} is not a text page (content type {})",
+                "{final_url} is not a text page (content type {})",
                 if content_type.is_empty() {
                     "unknown"
                 } else {
@@ -201,7 +249,7 @@ impl Tool for WebFetch {
         })?;
         let body = crate::http::read_capped(response, FETCH_BODY_CAP)
             .await
-            .map_err(|e| ToolError::Failed(format!("{url} could not be read: {e}")))?;
+            .map_err(|e| ToolError::Failed(format!("{final_url} could not be read: {e}")))?;
         let raw = String::from_utf8_lossy(&body.bytes);
         let (title, text) = match kind {
             PageKind::Html => html_to_text(&raw),
@@ -240,8 +288,8 @@ impl PageKind {
     }
 }
 
-pub fn fetchable_url(raw: &str) -> Result<reqwest::Url, ToolError> {
-    let url = reqwest::Url::parse(raw.trim())
+pub fn fetchable_url(raw: &str) -> Result<Url, ToolError> {
+    let url = Url::parse(raw.trim())
         .map_err(|e| ToolError::InvalidArgs(format!("'url' is not a valid address: {e}")))?;
     match url.scheme() {
         "http" | "https" => Ok(url),
@@ -251,15 +299,109 @@ pub fn fetchable_url(raw: &str) -> Result<reqwest::Url, ToolError> {
     }
 }
 
+pub fn next_hop(from: &Url, location: &str) -> Result<Url, ToolError> {
+    let target = from.join(location.trim()).map_err(|e| {
+        ToolError::Failed(format!(
+            "{from} redirected to an address this app cannot read: {e}"
+        ))
+    })?;
+    fetchable_url(target.as_str())
+}
+
+pub async fn public_host(url: &Url) -> Result<(), ToolError> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| ToolError::InvalidArgs(format!("'url' names no host: {url}")))?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let refused = |what: String| {
+        ToolError::Failed(format!(
+            "{url} was not read: {what} is not a public address, and web_fetch reads public web pages only"
+        ))
+    };
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return if is_public(ip) {
+            Ok(())
+        } else {
+            Err(refused(ip.to_string()))
+        };
+    }
+    if is_local_name(bare) {
+        return Err(refused(bare.to_string()));
+    }
+    let port = url.port_or_known_default().unwrap_or(80);
+    let name = bare.to_string();
+    let addrs: Vec<IpAddr> = tokio::task::spawn_blocking(move || {
+        (name.as_str(), port)
+            .to_socket_addrs()
+            .map(|it| it.map(|a| a.ip()).collect::<Vec<_>>())
+    })
+    .await
+    .map_err(|e| ToolError::Failed(e.to_string()))?
+    .map_err(|e| ToolError::Failed(format!("{url} could not be resolved: {e}")))?;
+    if addrs.is_empty() {
+        return Err(ToolError::Failed(format!("{url} resolved to no address")));
+    }
+    match addrs.into_iter().find(|ip| !is_public(*ip)) {
+        Some(ip) => Err(refused(format!("{bare} ({ip})"))),
+        None => Ok(()),
+    }
+}
+
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped().or_else(|| v6.to_ipv4()) {
+                return is_public(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || (s[0] == 0x2001 && s[1] == 0x0db8))
+        }
+    }
+}
+
+pub fn is_local_name(name: &str) -> bool {
+    let n = name.trim_end_matches('.').to_ascii_lowercase();
+    n == "localhost"
+        || !n.contains('.')
+        || n.ends_with(".localhost")
+        || n.ends_with(".local")
+        || n.ends_with(".internal")
+        || n.ends_with(".home.arpa")
+        || n.ends_with(".in-addr.arpa")
+        || n.ends_with(".ip6.arpa")
+}
+
 pub fn html_to_text(html: &str) -> (Option<String>, String) {
     let title = Regex::new(r"(?is)<title[^>]*>(.*?)</title\s*>")
         .unwrap()
         .captures(html)
         .map(|c| tidy_inline(&decode_entities(&strip_tags(&c[1]))))
-        .filter(|t| !t.is_empty());
+        .filter(|t| !t.is_empty())
+        .map(|t| clip(&t, TITLE_CHARS));
     let mut text = html.to_string();
     for tag in ["script", "style", "noscript", "template", "svg", "head"] {
-        let pattern = Regex::new(&format!(r"(?is)<{tag}\b[^>]*>.*?</{tag}\s*>")).unwrap();
+        let pattern = Regex::new(&format!(r"(?is)<{tag}\b(?:[^>]*[^/>])?>.*?</{tag}\s*>")).unwrap();
         text = pattern.replace_all(&text, " ").into_owned();
     }
     text = Regex::new(r"(?s)<!--.*?-->")
@@ -277,14 +419,14 @@ pub fn html_to_text(html: &str) -> (Option<String>, String) {
 }
 
 fn strip_tags(s: &str) -> String {
-    Regex::new(r"(?s)<[^>]*>")
+    Regex::new(r"(?s)<[a-zA-Z/!?][^>]*>")
         .unwrap()
         .replace_all(s, "")
         .into_owned()
 }
 
 fn decode_entities(s: &str) -> String {
-    Regex::new(r"&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);")
+    Regex::new(r"&(#[xX][0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);")
         .unwrap()
         .replace_all(s, |caps: &regex::Captures| {
             let entity = &caps[1];
@@ -345,6 +487,7 @@ fn clip_chars(s: &str, max: usize) -> (String, bool) {
 mod tests {
     use super::*;
     use crate::search::{SearchHit, SearchKind};
+    use std::io::{Read, Write};
     use std::sync::Mutex;
 
     struct RejectingProvider;
@@ -564,13 +707,138 @@ mod tests {
     }
 
     #[test]
+    fn private_loopback_link_local_and_mapped_addresses_are_not_public() {
+        for ip in [
+            "127.0.0.1",
+            "127.8.8.8",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.18.0.1",
+            "203.0.113.5",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.0.1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip} should be refused");
+        }
+        for ip in [
+            "8.8.8.8",
+            "93.184.216.34",
+            "172.32.0.1",
+            "2001:4860:4860::8888",
+            "2606:4700::1111",
+        ] {
+            assert!(is_public(ip.parse().unwrap()), "{ip} should be public");
+        }
+    }
+
+    #[test]
+    fn local_names_are_refused_by_name() {
+        for name in [
+            "localhost",
+            "LOCALHOST.",
+            "api.localhost",
+            "printer.local",
+            "vault.internal",
+            "nas.home.arpa",
+            "router",
+            "1.0.168.192.in-addr.arpa",
+        ] {
+            assert!(is_local_name(name), "{name}");
+        }
+        for name in [
+            "example.com",
+            "docs.rs",
+            "internal.example.org",
+            "local.example.com",
+        ] {
+            assert!(!is_local_name(name), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn literal_hosts_are_judged_without_a_lookup() {
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://[::1]/",
+            "http://10.1.2.3/x",
+            "http://localhost:3000/",
+            "http://printer.local/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let err = public_host(&Url::parse(url).unwrap()).await.unwrap_err();
+            assert!(
+                err.to_string().contains("not a public address"),
+                "{url}: {err}"
+            );
+        }
+        public_host(&Url::parse("http://8.8.8.8/").unwrap())
+            .await
+            .unwrap();
+        public_host(&Url::parse("http://[2001:4860:4860::8888]/").unwrap())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_default_fetch_refuses_a_loopback_address_before_connecting() {
+        let tool = WebFetch::new();
+        let (_tmp, ctx) = ctx();
+        let err = tool
+            .execute(
+                json!({"url": "http://127.0.0.1:1/x"}),
+                &ctx,
+                &ExecOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not a public address"), "{err}");
+        assert!(!err.to_string().contains("could not be reached"), "{err}");
+    }
+
+    #[test]
+    fn redirect_targets_resolve_relative_to_the_page_and_keep_the_scheme_rule() {
+        let from = Url::parse("https://example.com/a/b?x=1").unwrap();
+        assert_eq!(
+            next_hop(&from, "/next").unwrap().as_str(),
+            "https://example.com/next"
+        );
+        assert_eq!(
+            next_hop(&from, "c").unwrap().as_str(),
+            "https://example.com/a/c"
+        );
+        assert_eq!(
+            next_hop(&from, "http://other.example/z").unwrap().as_str(),
+            "http://other.example/z"
+        );
+        assert!(next_hop(&from, "file:///etc/passwd").is_err());
+        assert!(next_hop(&from, "javascript:alert(1)").is_err());
+    }
+
+    #[test]
     fn html_becomes_readable_text_with_a_title() {
         let html = r#"<!DOCTYPE html><html><head><title> Cocoa &amp; Prices </title>
 <style>p{color:red}</style><script>var x = "<p>not text</p>";</script></head>
 <body><!-- hidden --><nav><a href="/">Home</a></nav>
 <h1>Prices   rise</h1><p>Cocoa rose <b>10%</b> this&nbsp;week.<br>Second line.</p>
 <ul><li>One</li><li>Two &lt;3&gt;</li></ul><noscript>enable js</noscript>
-<p>&#169; 2026 &#x2014; done</p></body></html>"#;
+<p>&#169; 2026 &#x2014; done &#X201C;quoted&#X201D;</p></body></html>"#;
         let (title, text) = html_to_text(html);
         assert_eq!(title.as_deref(), Some("Cocoa & Prices"));
         assert!(!text.contains("not text"), "{text}");
@@ -584,7 +852,48 @@ mod tests {
         assert_eq!(lines[3], "Second line.");
         assert_eq!(lines[4], "One");
         assert_eq!(lines[5], "Two <3>");
-        assert_eq!(lines[6], "© 2026 — done");
+        assert_eq!(lines[6], "© 2026 — done “quoted”");
+    }
+
+    #[test]
+    fn a_bare_less_than_in_prose_is_text_not_a_tag() {
+        let (_, text) = html_to_text(
+            r#"<html><body><p>Use the loop when i < 10 and the counter still fits.</p><p>See <a href="/docs">the docs</a> for details.</p></body></html>"#,
+        );
+        assert_eq!(
+            text,
+            "Use the loop when i < 10 and the counter still fits.\nSee the docs for details."
+        );
+        let (_, text) = html_to_text(
+            "<h1>Guide</h1><p>if (a < b) { run(); }</p><ul><li>First <b>bold</b></li><li>Second</li></ul>",
+        );
+        assert_eq!(text, "Guide\nif (a < b) { run(); }\nFirst bold\nSecond");
+    }
+
+    #[test]
+    fn a_self_closed_svg_or_script_does_not_swallow_what_follows() {
+        let (_, text) = html_to_text(
+            r#"<html><body><svg class="icon"/><p>One.</p><svg viewBox="0 0 1 1"><path d="M0 0"/></svg><p>Two.</p></body></html>"#,
+        );
+        assert_eq!(text, "One.\nTwo.");
+        let (title, text) = html_to_text(
+            r#"<html><head><title>T</title><script src="a.js"/></head><body><p>First</p><p>Second</p><p>Third paragraph.</p><script>var x=1;</script></body></html>"#,
+        );
+        assert_eq!(title.as_deref(), Some("T"));
+        assert_eq!(text, "First\nSecond\nThird paragraph.");
+    }
+
+    #[test]
+    fn a_page_title_is_capped_like_everything_else() {
+        let html = format!(
+            "<html><head><title>{}</title></head><body><p>x</p></body></html>",
+            "t".repeat(200_000)
+        );
+        let (title, text) = html_to_text(&html);
+        let title = title.unwrap();
+        assert_eq!(title.chars().count(), TITLE_CHARS + 1);
+        assert!(title.ends_with('…'));
+        assert_eq!(text, "x");
     }
 
     #[test]
@@ -624,33 +933,40 @@ mod tests {
         assert!(PageKind::from_content_type("image/png").is_none());
     }
 
-    #[tokio::test]
-    async fn web_fetch_reads_a_page_from_a_local_listener() {
-        use std::io::{Read, Write};
+    fn serve(responses: Vec<String>) -> (u16, std::sync::mpsc::Receiver<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
-            let pages: Vec<(&str, &str)> = vec![
-                (
-                    "text/html",
-                    "<html><head><title>Hi</title></head><body><p>Hello</p></body></html>",
-                ),
-                ("application/pdf", "%PDF-1.4"),
-            ];
-            for (content_type, body) in pages {
+            for response in responses {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
                 stream.write_all(response.as_bytes()).unwrap();
             }
         });
-        let tool = WebFetch::new();
+        (port, rx)
+    }
+
+    fn page(content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn web_fetch_follows_a_redirect_and_reads_the_page_from_a_local_listener() {
+        let (port, rx) = serve(vec![
+            "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            page(
+                "text/html",
+                "<html><head><title>Hi</title></head><body><p>Hello</p></body></html>",
+            ),
+            page("application/pdf", "%PDF-1.4"),
+        ]);
+        let tool = WebFetch::allowing_private();
         let (_tmp, ctx) = ctx();
         let url = format!("http://127.0.0.1:{port}/page");
         let out = tool
@@ -660,10 +976,12 @@ mod tests {
         assert_eq!(out["title"], "Hi");
         assert_eq!(out["content"], "Hello");
         assert_eq!(out["truncated"], false);
-        assert_eq!(out["url"], url);
-        let request = rx.recv().unwrap().to_ascii_lowercase();
-        assert!(request.contains("user-agent: mozilla/5.0"), "{request}");
-        assert!(request.contains("accept-language: en-us"), "{request}");
+        assert_eq!(out["url"], format!("http://127.0.0.1:{port}/next"));
+        let first = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(first.contains("user-agent: mozilla/5.0"), "{first}");
+        assert!(first.contains("accept-language: en-us"), "{first}");
+        let second = rx.recv().unwrap();
+        assert!(second.starts_with("GET /next "), "{second}");
 
         let err = tool
             .execute(json!({"url": url}), &ctx, &ExecOpts::default())

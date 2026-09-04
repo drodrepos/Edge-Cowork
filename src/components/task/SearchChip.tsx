@@ -25,7 +25,7 @@ export function SearchChip({
   });
 
   const select = (providerId: string | null) => {
-    if (state.mode === "menu" && providerId === state.selectedId) return;
+    if (state.mode === "menu" && providerId === state.storedId) return;
     setSearchProvider(sessionId, providerId).catch((e) => setError(String(e)));
   };
 

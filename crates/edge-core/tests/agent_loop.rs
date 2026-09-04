@@ -627,6 +627,57 @@ async fn a_web_search_parks_on_a_card_when_everything_asks() {
 }
 
 #[tokio::test]
+async fn a_page_read_card_offers_no_always_allow_and_a_second_read_parks_again() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("f1", "web_fetch", &json!({"url": "http://127.0.0.1:1/a"})),
+            MockTurn::tool_call("f2", "web_fetch", &json!({"url": "http://127.0.0.1:1/b"})),
+            MockTurn::text("Done."),
+        ],
+        PermissionMode::AskEveryTime,
+    )
+    .await;
+    h.reload_full(PermissionMode::AskEveryTime, "", web_registry(), false);
+
+    h.rt.send_message("read those").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let card = h.drain_events().into_iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            tool,
+            can_remember,
+            summary,
+            ..
+        } => Some((tool, can_remember, summary)),
+        _ => None,
+    });
+    let (tool, can_remember, summary) = card.expect("a card parked");
+    assert_eq!(tool, "web_fetch");
+    assert!(!can_remember, "a page read is judged one URL at a time");
+    assert_eq!(summary, "Read http://127.0.0.1:1/a");
+
+    h.reload_full(PermissionMode::AskEveryTime, "", web_registry(), false);
+    let status = h.rt.resolve_approval(None, true, None, true).await.unwrap();
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "the second read parks even though the first answer asked to remember"
+    );
+    let second = h.drain_events().into_iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest { summary, .. } => Some(summary),
+        _ => None,
+    });
+    assert_eq!(second.as_deref(), Some("Read http://127.0.0.1:1/b"));
+    assert!(
+        h.tool_result("f1").contains("not a public address"),
+        "the approved read ran and was refused by the host policy"
+    );
+    h.assert_no_rejections().await;
+}
+
+#[tokio::test]
 async fn write_parks_for_approval_then_executes_in_decision_order() {
     let target_rel = "out/report.md";
     let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {

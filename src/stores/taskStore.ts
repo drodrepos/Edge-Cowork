@@ -1198,6 +1198,7 @@ function pendingFromLog(entries: SessionEntry[]): {
         // Re-derives permission::can_remember (Rust) — the log carries no
         // can_remember field, so restored cards recompute it. Keep in step.
         canRemember:
+          entry.tool !== "web_fetch" &&
           entry.risk !== "delete" &&
           entry.risk !== "shell" &&
           entry.paused_after == null &&

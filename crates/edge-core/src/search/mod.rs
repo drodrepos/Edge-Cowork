@@ -132,15 +132,8 @@ impl SearchProvider for HttpSearch {
                 detail: e.to_string(),
             })?;
         let text = String::from_utf8_lossy(&body.bytes);
-        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-            return Err(SearchError::Unauthorized { provider });
-        }
-        if !status.is_success() {
-            return Err(SearchError::Api {
-                provider,
-                status: status.as_u16(),
-                body: excerpt(&text),
-            });
+        if let Some(error) = status_error(provider, status, &text) {
+            return Err(error);
         }
         let json: serde_json::Value =
             serde_json::from_str(&text).map_err(|e| SearchError::Shape {
@@ -151,6 +144,24 @@ impl SearchProvider for HttpSearch {
             .map_err(|detail| SearchError::Shape { provider, detail })?;
         hits.truncate(query.max_results);
         Ok(hits)
+    }
+}
+
+fn status_error(
+    provider: &'static str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Option<SearchError> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        Some(SearchError::Unauthorized { provider })
+    } else if !status.is_success() {
+        Some(SearchError::Api {
+            provider,
+            status: status.as_u16(),
+            body: excerpt(body),
+        })
+    } else {
+        None
     }
 }
 
@@ -185,6 +196,31 @@ mod tests {
         assert!(e.ends_with('…'));
         assert!(e.chars().count() <= ERROR_BODY_CHARS + 1);
         assert_eq!(excerpt("short"), "short");
+    }
+
+    #[test]
+    fn only_401_means_the_key_was_rejected() {
+        use reqwest::StatusCode;
+        assert!(matches!(
+            status_error("Brave", StatusCode::UNAUTHORIZED, "{}"),
+            Some(SearchError::Unauthorized { provider: "Brave" })
+        ));
+        match status_error(
+            "Brave",
+            StatusCode::FORBIDDEN,
+            "{\"error\":\"plan does not include this endpoint\"}",
+        ) {
+            Some(SearchError::Api { status, body, .. }) => {
+                assert_eq!(status, 403);
+                assert!(body.contains("plan does not include"));
+            }
+            other => panic!("403 must report the provider's own words: {other:?}"),
+        }
+        assert!(matches!(
+            status_error("Brave", StatusCode::TOO_MANY_REQUESTS, ""),
+            Some(SearchError::Api { status: 429, .. })
+        ));
+        assert!(status_error("Brave", StatusCode::OK, "").is_none());
     }
 
     #[test]
