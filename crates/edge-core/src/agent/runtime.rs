@@ -354,11 +354,11 @@ impl SessionRuntime {
                 SessionStatus::AwaitingAnswer,
             ),
             None => {
-                // A meta stuck at Running means we crashed mid-stream.
-                let status = if meta.status == SessionStatus::Running {
-                    SessionStatus::Interrupted
-                } else {
-                    SessionStatus::Idle
+                let status = match meta.status {
+                    SessionStatus::Running | SessionStatus::Interrupted => {
+                        SessionStatus::Interrupted
+                    }
+                    _ => SessionStatus::Idle,
                 };
                 (None, status)
             }

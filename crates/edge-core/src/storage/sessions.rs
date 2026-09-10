@@ -789,8 +789,10 @@ impl SessionStore {
 
     /// At launch, when no run can be live: every task still marked
     /// `running` was cut off, and reads as interrupted from now on. A
-    /// bookkeeping write like `move_tasks`: neither the format stamp nor
-    /// `updated_at` changes. Returns how many were marked.
+    /// bookkeeping write like `move_tasks`, with its rule: neither the
+    /// format stamp nor `updated_at` changes, and a task that cannot be
+    /// written is logged and skipped, never a stop. Returns how many
+    /// were marked.
     pub fn interrupt_cut_off_runs(&self) -> Result<usize, StorageError> {
         let lock = std::sync::Arc::clone(&self.meta_lock);
         let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -799,10 +801,16 @@ impl SessionStore {
             if meta.status != SessionStatus::Running {
                 continue;
             }
-            let mut raw = self.load_meta_raw(&meta.id)?;
-            raw.status = SessionStatus::Interrupted;
-            crate::storage::write_json_atomic(&self.meta_path(&raw.id), &raw)?;
-            marked += 1;
+            let written = self.load_meta_raw(&meta.id).and_then(|mut raw| {
+                raw.status = SessionStatus::Interrupted;
+                crate::storage::write_json_atomic(&self.meta_path(&raw.id), &raw)
+            });
+            match written {
+                Ok(()) => marked += 1,
+                Err(e) => {
+                    tracing::warn!(session = %meta.id, error = %e, "a cut-off run could not be marked interrupted");
+                }
+            }
         }
         Ok(marked)
     }
@@ -3721,6 +3729,52 @@ mod cut_off_runs {
             store.interrupt_cut_off_runs().unwrap(),
             0,
             "nothing left to mark"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_task_that_cannot_be_written_is_skipped_and_the_rest_are_marked() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(DataRoot::at(tmp.path().into()));
+        let make = |title: &str| {
+            let meta = store
+                .create(
+                    title,
+                    "p",
+                    PermissionMode::AskEveryTime,
+                    "m",
+                    None,
+                    Vec::new(),
+                )
+                .unwrap();
+            store
+                .update_meta(&meta.id, |m| {
+                    m.status = SessionStatus::Running;
+                    true
+                })
+                .unwrap();
+            meta
+        };
+        let (stuck, other) = (make("stuck"), make("other"));
+        let stuck_dir = tmp.path().join("sessions").join(&stuck.id);
+        std::fs::set_permissions(&stuck_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let marked = store.interrupt_cut_off_runs().unwrap();
+
+        std::fs::set_permissions(&stuck_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            marked, 1,
+            "the writable one is marked, the pass does not stop"
+        );
+        assert_eq!(
+            store.load_meta(&other.id).unwrap().status,
+            SessionStatus::Interrupted
+        );
+        assert_eq!(
+            store.load_meta(&stuck.id).unwrap().status,
+            SessionStatus::Running
         );
     }
 }

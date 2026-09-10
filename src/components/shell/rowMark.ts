@@ -14,17 +14,16 @@ export function rowMark(
   activeSessionId: string | null,
 ): RowMark | null {
   if (session.id === activeSessionId) return null;
-  if (isParkedStatus(session.status)) return "needs-input";
-  switch (session.status) {
+  const { status } = session;
+  if (isParkedStatus(status)) return "needs-input";
+  switch (status) {
     case "running":
       return "working";
     case "idle":
     case "interrupted":
-    case "awaiting_approval":
-    case "awaiting_answer":
       return null;
     default: {
-      const unhandled: never = session.status;
+      const unhandled: never = status;
       void unhandled;
       return null;
     }

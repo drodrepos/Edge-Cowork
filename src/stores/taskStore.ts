@@ -1288,7 +1288,9 @@ export function knownStatus(status: SessionStatus): boolean {
   }
 }
 
-export function isParkedStatus(status: SessionStatus): boolean {
+export function isParkedStatus(
+  status: SessionStatus,
+): status is "awaiting_approval" | "awaiting_answer" {
   switch (status) {
     case "awaiting_approval":
     case "awaiting_answer":

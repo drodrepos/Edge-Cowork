@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use block2::{DynBlock, RcBlock};
 use edge_core::agent::events::AgentEvent;
 use edge_core::permission::RiskTier;
-use edge_core::storage::sessions::SessionStatus;
+use edge_core::storage::sessions::{SessionStatus, StorageError};
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
@@ -39,14 +39,23 @@ pub struct Seen {
 }
 
 impl Seen {
-    /// Every error the engine announces ends the run.
+    /// Every error the engine announces ends a run; a turn starting after
+    /// one is a new run, driven for a queued message.
     pub fn note(&mut self, event: &AgentEvent) {
         match event {
+            AgentEvent::TurnStarted { .. } => *self = Self::default(),
             AgentEvent::PermissionRequest { tier, .. } => self.tier = Some(*tier),
             AgentEvent::Error { .. } => self.failed = true,
             _ => {}
         }
     }
+}
+
+fn parked(status: SessionStatus) -> bool {
+    matches!(
+        status,
+        SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,21 +68,25 @@ pub enum Ending {
 }
 
 impl Ending {
-    pub fn of(outcome: &AppResult<SessionStatus>, seen: Seen, stopped: bool) -> Self {
-        match outcome {
-            Ok(SessionStatus::AwaitingApproval) => Self::NeedsApproval(seen.tier),
-            Ok(SessionStatus::AwaitingAnswer) => Self::NeedsAnswer,
-            Ok(SessionStatus::Idle) if stopped => Self::Stopped,
-            Ok(SessionStatus::Idle) if seen.failed => Self::Failed,
-            Ok(SessionStatus::Idle) => Self::Finished,
-            Ok(SessionStatus::Running | SessionStatus::Interrupted) => Self::Stopped,
-            Err(_) => Self::Failed,
+    /// What the task's file says is the truth; the drive's outcome only
+    /// tells an error apart from a finish. A drive that failed while the
+    /// file still holds a card announces nothing: the card stands.
+    pub fn of(
+        outcome: &AppResult<SessionStatus>,
+        on_disk: SessionStatus,
+        seen: Seen,
+        stopped: bool,
+    ) -> Self {
+        match (outcome, on_disk) {
+            (Err(_), status) if parked(status) => Self::Stopped,
+            (Err(_), _) => Self::Failed,
+            (Ok(_), SessionStatus::AwaitingApproval) => Self::NeedsApproval(seen.tier),
+            (Ok(_), SessionStatus::AwaitingAnswer) => Self::NeedsAnswer,
+            (Ok(_), SessionStatus::Idle) if stopped => Self::Stopped,
+            (Ok(_), SessionStatus::Idle) if seen.failed => Self::Failed,
+            (Ok(_), SessionStatus::Idle) => Self::Finished,
+            (Ok(_), SessionStatus::Running | SessionStatus::Interrupted) => Self::Stopped,
         }
-    }
-
-    /// The task is stopped on a card or a question: it counts on the badge.
-    pub fn waiting(self) -> bool {
-        matches!(self, Self::NeedsApproval(_) | Self::NeedsAnswer)
     }
 
     /// The notification's second line; `None` when nothing is sent.
@@ -320,18 +333,38 @@ pub fn run_started(app: &AppHandle, state: &AppState, session_id: &str) {
     set_badge(app, state.mark_waiting(session_id, false));
 }
 
-/// Every run's end: the badge, the list event, and the notification when
-/// the user cannot see the app. A task whose run ended in view, was
-/// stopped, or is gone loses any notification still showing for it.
-pub fn after_run(app: &AppHandle, state: &AppState, session_id: &str, ending: Ending) {
-    set_badge(app, state.mark_waiting(session_id, ending.waiting()));
+/// Every run's end, read from the task's file first: gone means nothing
+/// counted and nothing said; a card on disk counts whatever the drive
+/// returned. Then the list event, and the notification when the user
+/// cannot see the app. A task whose run ended in view, was stopped, or
+/// is gone loses any notification still showing for it.
+pub fn after_run(
+    app: &AppHandle,
+    state: &AppState,
+    session_id: &str,
+    outcome: &AppResult<SessionStatus>,
+    seen: Seen,
+    stopped: bool,
+) {
+    let meta = match state.sessions.load_meta(session_id) {
+        Ok(meta) => Some(meta),
+        Err(StorageError::NotFound(_)) => None,
+        Err(e) => {
+            tracing::warn!(task = %session_id, error = %e, "task file unreadable at the run's end; nothing announced");
+            None
+        }
+    };
+    let waiting = meta.as_ref().is_some_and(|m| parked(m.status));
+    set_badge(app, state.mark_waiting(session_id, waiting));
     let _ = app.emit("task://ended", ());
     if !bundled() {
         return;
     }
     let enabled = state.settings().map(|s| s.notifications).unwrap_or(true);
-    let body = ending.body().filter(|_| enabled);
-    let meta = state.sessions.load_meta(session_id).ok();
+    let body = meta
+        .as_ref()
+        .and_then(|m| Ending::of(outcome, m.status, seen, stopped).body())
+        .filter(|_| enabled);
     let (Some(body), Some(meta)) = (body, meta) else {
         remove_delivered(session_id);
         return;
@@ -365,48 +398,64 @@ mod tests {
     }
 
     #[test]
-    fn the_ending_follows_the_status_the_run_settled_on() {
-        let idle: AppResult<SessionStatus> = Ok(SessionStatus::Idle);
+    fn the_ending_follows_the_status_on_disk() {
+        use SessionStatus::*;
+        let ok: AppResult<SessionStatus> = Ok(Idle);
         assert_eq!(
-            Ending::of(&idle, seen(None, false), false),
+            Ending::of(&ok, Idle, seen(None, false), false),
             Ending::Finished
         );
-        assert_eq!(Ending::of(&idle, seen(None, true), false), Ending::Failed);
         assert_eq!(
-            Ending::of(&idle, seen(None, false), true),
+            Ending::of(&ok, Idle, seen(None, true), false),
+            Ending::Failed
+        );
+        assert_eq!(
+            Ending::of(&ok, Idle, seen(None, false), true),
             Ending::Stopped,
             "a run the user stopped announces nothing"
         );
         assert_eq!(
             Ending::of(
-                &Ok(SessionStatus::AwaitingApproval),
+                &ok,
+                AwaitingApproval,
                 seen(Some(RiskTier::Shell), false),
                 false
             ),
             Ending::NeedsApproval(Some(RiskTier::Shell))
         );
         assert_eq!(
-            Ending::of(&Ok(SessionStatus::AwaitingAnswer), seen(None, false), false),
+            Ending::of(&ok, AwaitingAnswer, seen(None, false), false),
             Ending::NeedsAnswer
         );
         assert_eq!(
-            Ending::of(&Ok(SessionStatus::Interrupted), seen(None, false), false),
+            Ending::of(&ok, Interrupted, seen(None, false), false),
             Ending::Stopped
-        );
-        let refused: AppResult<SessionStatus> = Err(AppError::Message("no".into()));
-        assert_eq!(
-            Ending::of(&refused, seen(None, false), false),
-            Ending::Failed
         );
     }
 
+    /// A drive that returned an error: the file decides. A card still on
+    /// disk (a stale click) stands and announces nothing; anything else
+    /// is a failed run.
     #[test]
-    fn only_a_parked_ending_counts_on_the_badge() {
-        assert!(Ending::NeedsApproval(None).waiting());
-        assert!(Ending::NeedsAnswer.waiting());
-        assert!(!Ending::Finished.waiting());
-        assert!(!Ending::Failed.waiting());
-        assert!(!Ending::Stopped.waiting());
+    fn a_failed_drive_defers_to_the_card_still_on_disk() {
+        use SessionStatus::*;
+        let refused: AppResult<SessionStatus> = Err(AppError::Message("no".into()));
+        assert_eq!(
+            Ending::of(&refused, AwaitingApproval, seen(None, false), false),
+            Ending::Stopped
+        );
+        assert_eq!(
+            Ending::of(&refused, AwaitingAnswer, seen(None, false), false),
+            Ending::Stopped
+        );
+        assert_eq!(
+            Ending::of(&refused, Interrupted, seen(None, false), false),
+            Ending::Failed
+        );
+        assert_eq!(
+            Ending::of(&refused, Idle, seen(None, false), false),
+            Ending::Failed
+        );
     }
 
     #[test]
@@ -438,7 +487,8 @@ mod tests {
     }
 
     /// The engine marks every error it announces as recoverable, and every
-    /// one of them ends the run: an error event is how the run failed.
+    /// one of them ends the run: an error event is how the run failed. A
+    /// turn that starts afterwards is a new run.
     #[test]
     fn what_the_run_showed_is_noted_from_its_events() {
         let mut seen = Seen::default();
@@ -466,5 +516,13 @@ mod tests {
             recoverable: true,
         });
         assert!(seen.failed);
+        seen.note(&AgentEvent::TurnStarted {
+            turn_id: "t2".into(),
+            answers_through: None,
+        });
+        assert!(
+            !seen.failed && seen.tier.is_none(),
+            "a turn after the error is a new run, driven for a queued message"
+        );
     }
 }

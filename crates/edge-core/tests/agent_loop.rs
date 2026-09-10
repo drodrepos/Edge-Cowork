@@ -2623,7 +2623,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
 /// carrying `backup_error` when a test needs the bare-backup shape on it.
 /// One seeding site on purpose: a diverged hand-copy would let a test
 /// exercise a log shape the engine never writes (ninth round).
-fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
+fn seed_covered_writes(h: &Harness) {
     let calls: Vec<ToolCall> = (0..22)
         .map(|i| ToolCall {
             id: format!("c{i}"),
@@ -2683,6 +2683,10 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
             result: json!({}),
         });
     }
+}
+
+fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
+    seed_covered_writes(h);
     // …and the twenty-second call parked on the pause card.
     h.append(&SessionEntry::ApprovalRequest {
         id: "rp".into(),
@@ -2700,6 +2704,35 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         target_digest: None,
         trash_detail: None,
     });
+}
+
+/// A run cut off with no card open (a force quit mid-stream) restores its
+/// budget the same way, whether its file still says `running` or the
+/// launch pass has already written `interrupted` over it.
+#[tokio::test]
+async fn blast_radius_state_survives_a_cut_off_run() {
+    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+    seed_covered_writes(&h);
+    h.store
+        .update_meta(&h.session_id, |m| {
+            m.status = SessionStatus::Running;
+            true
+        })
+        .unwrap();
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(h.rt.gate().rule_mutations(), 20);
+
+    assert_eq!(h.store.interrupt_cut_off_runs().unwrap(), 1);
+    assert_eq!(
+        h.store.load_meta(&h.session_id).unwrap().status,
+        SessionStatus::Interrupted
+    );
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.gate().rule_mutations(),
+        20,
+        "the launch write must not refill the budget"
+    );
 }
 
 /// Reviewer reproductions (2026-08-09): every drive command rebuilds the

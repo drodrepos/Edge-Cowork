@@ -107,6 +107,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
     let sessions = state.sessions.list()?;
     notify::set_badge(&app, state.seed_waiting(&sessions));
     state.mark_booted();
+    let open_task = state.take_open();
     Ok(Bootstrap {
         settings: state.settings()?,
         profiles: state.profiles()?,
@@ -116,7 +117,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
         grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        open_task: state.take_open(),
+        open_task,
     })
 }
 
@@ -533,6 +534,15 @@ async fn drive(
             }),
             Err(e) => {
                 let _ = state.end_run(&claim, || Ok(Some(SessionStatus::Idle)));
+                // A `running` this run leaves behind is a cut-off run.
+                let _ = state.sessions.update_meta(session_id, |m| {
+                    if m.status == SessionStatus::Running {
+                        m.status = SessionStatus::Interrupted;
+                        true
+                    } else {
+                        false
+                    }
+                });
                 break Err(AppError::from(e));
             }
         };
@@ -547,12 +557,7 @@ async fn drive(
     let stopped = runtime.cancel_token().is_cancelled();
     drop(runtime); // closes the sender so the forwarder can finish
     let seen = forwarder.await.unwrap_or_default();
-    notify::after_run(
-        app,
-        state,
-        session_id,
-        notify::Ending::of(&outcome, seen, stopped),
-    );
+    notify::after_run(app, state, session_id, &outcome, seen, stopped);
 
     outcome
 }
