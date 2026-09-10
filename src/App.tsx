@@ -40,8 +40,27 @@ export default function App() {
     clearSearch.current = clear;
   }, []);
 
+  // The host's two window-wide events, listened for before the boot
+  // call so nothing fired around it is missed.
+  const revealRef = useRef<(id: string) => Promise<void>>(async () => {});
   useEffect(() => {
-    bootstrap().catch((e) => setBootError(String(e)));
+    const subscriptions = [
+      api.onTaskEnded(() => refreshSessionsSoon()),
+      api.onOpenTask(({ sessionId }) => void revealRef.current(sessionId)),
+    ];
+    return () => {
+      for (const subscription of subscriptions) {
+        subscription.then((unlisten) => unlisten()).catch(() => {});
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    bootstrap()
+      .then((openTask) => {
+        if (openTask) void revealRef.current(openTask);
+      })
+      .catch((e) => setBootError(String(e)));
   }, [bootstrap]);
 
   // ⌘, opens Settings, as on every Mac.
@@ -130,19 +149,7 @@ export default function App() {
     await openTask(id);
   };
 
-  const revealRef = useRef(revealTask);
   revealRef.current = revealTask;
-  useEffect(() => {
-    const subscriptions = [
-      api.onTaskEnded(() => refreshSessionsSoon()),
-      api.onOpenTask(({ sessionId }) => void revealRef.current(sessionId)),
-    ];
-    return () => {
-      for (const subscription of subscriptions) {
-        subscription.then((unlisten) => unlisten()).catch(() => {});
-      }
-    };
-  }, []);
 
   /** Fills the main area with a project's window. */
   const openProjectView = (id: string) => {

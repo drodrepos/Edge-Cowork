@@ -85,6 +85,9 @@ pub struct Bootstrap {
     pub grants: Vec<GrantRecord>,
     pub active_profile_id: String,
     pub app_version: String,
+    /// The task a notification click asked for while the app was still
+    /// launching; opened once the view is up.
+    pub open_task: Option<String>,
 }
 
 /// What New task hands back: the fresh task, and the ids of any other
@@ -101,8 +104,9 @@ pub struct NewTask {
 #[tauri::command]
 pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootstrap> {
     let listing = projects::scan(&state.root)?;
-    let sessions = state.list_sessions()?;
-    notify::set_badge(&app, notify::badge_count(&sessions));
+    let sessions = state.sessions.list()?;
+    notify::set_badge(&app, state.seed_waiting(&sessions));
+    state.mark_booted();
     Ok(Bootstrap {
         settings: state.settings()?,
         profiles: state.profiles()?,
@@ -112,6 +116,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
         grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        open_task: state.take_open(),
     })
 }
 
@@ -160,10 +165,9 @@ pub fn open_notification_settings() -> AppResult<()> {
 #[tauri::command]
 pub async fn list_sessions(state: State<'_, AppState>) -> AppResult<Vec<SessionMeta>> {
     let sessions = state.sessions.clone();
-    let list = tokio::task::spawn_blocking(move || Ok::<_, AppError>(sessions.list()?))
+    tokio::task::spawn_blocking(move || Ok(sessions.list()?))
         .await
-        .map_err(join_err)??;
-    Ok(state.settle_statuses(list))
+        .map_err(join_err)?
 }
 
 #[tauri::command]
@@ -454,6 +458,7 @@ async fn drive(
     // Claim the session before doing any work; a refusal here means another
     // run is already live and this one must not touch the log.
     let claim = state.register_run(session_id, runtime.cancel_token())?;
+    notify::run_started(app, state, session_id);
 
     // Forward engine events as they arrive rather than batching at the end —
     // the transcript streams. What the run showed on its way (the last card's

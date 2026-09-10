@@ -52,7 +52,9 @@ interface AppStore {
       so the same text twice still reads as a new notice. */
   notice: { id: number; text: string } | null;
 
-  bootstrap: () => Promise<void>;
+  /** Resolves with the task a notification click asked for during
+      launch, if any. */
+  bootstrap: () => Promise<string | null>;
   setAppearance: (appearance: Appearance) => Promise<void>;
   setNotifications: (enabled: boolean) => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -135,6 +137,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       grants: data.grants,
       activeProfileId: data.activeProfileId,
     });
+    return data.openTask;
   },
 
   setAppearance: async (appearance) => {

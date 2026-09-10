@@ -787,6 +787,26 @@ impl SessionStore {
         Ok(())
     }
 
+    /// At launch, when no run can be live: every task still marked
+    /// `running` was cut off, and reads as interrupted from now on. A
+    /// bookkeeping write like `move_tasks`: neither the format stamp nor
+    /// `updated_at` changes. Returns how many were marked.
+    pub fn interrupt_cut_off_runs(&self) -> Result<usize, StorageError> {
+        let lock = std::sync::Arc::clone(&self.meta_lock);
+        let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+        let mut marked = 0;
+        for meta in self.list()? {
+            if meta.status != SessionStatus::Running {
+                continue;
+            }
+            let mut raw = self.load_meta_raw(&meta.id)?;
+            raw.status = SessionStatus::Interrupted;
+            crate::storage::write_json_atomic(&self.meta_path(&raw.id), &raw)?;
+            marked += 1;
+        }
+        Ok(marked)
+    }
+
     /// Move every task `select` picks to profile `to`. Each task keeps its
     /// place in Recents: removing a profile (or adopting tasks whose
     /// profile vanished) is bookkeeping, not activity, so `updated_at`
@@ -3638,5 +3658,69 @@ mod tests {
             "expected a full-length title, got {chars} chars: {title}"
         );
         assert!(title.chars().count() <= 49);
+    }
+}
+
+#[cfg(test)]
+mod cut_off_runs {
+    use super::*;
+    use crate::permission::PermissionMode;
+    use crate::storage::paths::DataRoot;
+    use tempfile::TempDir;
+
+    #[test]
+    fn a_running_task_reads_as_interrupted_after_launch_without_moving_in_the_list() {
+        let tmp = TempDir::new().unwrap();
+        let store = SessionStore::new(DataRoot::at(tmp.path().into()));
+        let make = |title: &str| {
+            store
+                .create(
+                    title,
+                    "p",
+                    PermissionMode::AskEveryTime,
+                    "m",
+                    None,
+                    Vec::new(),
+                )
+                .unwrap()
+        };
+        let cut = make("cut off");
+        let parked = make("parked");
+        let idle = make("idle");
+        for (id, status) in [
+            (&cut.id, SessionStatus::Running),
+            (&parked.id, SessionStatus::AwaitingApproval),
+        ] {
+            store
+                .update_meta(id, |m| {
+                    m.status = status;
+                    true
+                })
+                .unwrap();
+        }
+        let stamp = store.load_meta(&cut.id).unwrap().updated_at;
+
+        assert_eq!(store.interrupt_cut_off_runs().unwrap(), 1);
+
+        let after = store.load_meta(&cut.id).unwrap();
+        assert_eq!(after.status, SessionStatus::Interrupted);
+        assert_eq!(
+            after.updated_at, stamp,
+            "bookkeeping keeps the row where it was"
+        );
+        assert_eq!(
+            store.load_meta(&parked.id).unwrap().status,
+            SessionStatus::AwaitingApproval,
+            "a task waiting on the user is still waiting"
+        );
+        assert_eq!(
+            store.load_meta(&idle.id).unwrap().status,
+            SessionStatus::Idle
+        );
+        assert_eq!(
+            store.interrupt_cut_off_runs().unwrap(),
+            0,
+            "nothing left to mark"
+        );
     }
 }

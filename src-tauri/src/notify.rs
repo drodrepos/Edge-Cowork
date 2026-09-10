@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use block2::{DynBlock, RcBlock};
 use edge_core::agent::events::AgentEvent;
 use edge_core::permission::RiskTier;
-use edge_core::storage::sessions::{SessionMeta, SessionStatus, SessionStore};
+use edge_core::storage::sessions::SessionStatus;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
@@ -39,12 +39,11 @@ pub struct Seen {
 }
 
 impl Seen {
+    /// Every error the engine announces ends the run.
     pub fn note(&mut self, event: &AgentEvent) {
         match event {
             AgentEvent::PermissionRequest { tier, .. } => self.tier = Some(*tier),
-            AgentEvent::Error {
-                recoverable: false, ..
-            } => self.failed = true,
+            AgentEvent::Error { .. } => self.failed = true,
             _ => {}
         }
     }
@@ -70,6 +69,11 @@ impl Ending {
             Ok(SessionStatus::Running | SessionStatus::Interrupted) => Self::Stopped,
             Err(_) => Self::Failed,
         }
+    }
+
+    /// The task is stopped on a card or a question: it counts on the badge.
+    pub fn waiting(self) -> bool {
+        matches!(self, Self::NeedsApproval(_) | Self::NeedsAnswer)
     }
 
     /// The notification's second line; `None` when nothing is sent.
@@ -102,27 +106,8 @@ pub enum Permission {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TaskEnded {
-    session_id: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
 struct OpenTask {
     session_id: String,
-}
-
-/// The Dock badge: tasks stopped on a card or a question.
-pub fn badge_count(sessions: &[SessionMeta]) -> usize {
-    sessions
-        .iter()
-        .filter(|m| {
-            matches!(
-                m.status,
-                SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
-            )
-        })
-        .count()
 }
 
 pub fn set_badge(app: &AppHandle, count: usize) {
@@ -134,16 +119,6 @@ pub fn set_badge(app: &AppHandle, count: usize) {
         Ok(()) => tracing::info!(count, "dock badge set"),
         Err(e) => tracing::warn!(count, error = %e, "dock badge not set"),
     }
-}
-
-/// Recount from disk off the calling thread and set the badge.
-pub fn refresh_badge(app: &AppHandle, sessions: SessionStore) {
-    let app = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Ok(list) = sessions.list() {
-            set_badge(&app, badge_count(&list));
-        }
-    });
 }
 
 /// Running from an `.app` bundle. macOS delivers notifications only to
@@ -202,18 +177,26 @@ fn session_of(response: &UNNotificationResponse) -> Option<String> {
     Some(value.downcast::<NSString>().ok()?.to_string())
 }
 
+/// A click on a task's notification. Before the frontend has booted (the
+/// click launched the app) the task is handed over with the bootstrap
+/// reply instead of an event no page is listening for yet.
 fn open_task(app: &AppHandle, session_id: &str) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
-    let _ = app.emit(
-        "notification://open",
-        OpenTask {
-            session_id: session_id.to_string(),
-        },
-    );
+    match app.try_state::<AppState>() {
+        Some(state) if !state.booted() => state.stash_open(session_id),
+        _ => {
+            let _ = app.emit(
+                "notification://open",
+                OpenTask {
+                    session_id: session_id.to_string(),
+                },
+            );
+        }
+    }
 }
 
 /// Main thread, at setup: the click handler, and the permission prompt
@@ -299,8 +282,17 @@ fn deliver(session_id: &str, title: &str, body: &str) {
         &content,
         None,
     );
+    let task = session_id.to_string();
+    let done = RcBlock::new(move |error: *mut NSError| match unsafe { error.as_ref() } {
+        Some(e) => tracing::warn!(
+            task = %task,
+            error = %e.localizedDescription(),
+            "notification not delivered"
+        ),
+        None => tracing::info!(task = %task, "notification delivered"),
+    });
     UNUserNotificationCenter::currentNotificationCenter()
-        .addNotificationRequest_withCompletionHandler(&request, None);
+        .addNotificationRequest_withCompletionHandler(&request, Some(&done));
 }
 
 fn remove_delivered(session_id: &str) {
@@ -323,44 +315,41 @@ fn in_view(app: &AppHandle) -> bool {
     active && shown
 }
 
+/// A run began: whatever the task was waiting on has been answered.
+pub fn run_started(app: &AppHandle, state: &AppState, session_id: &str) {
+    set_badge(app, state.mark_waiting(session_id, false));
+}
+
 /// Every run's end: the badge, the list event, and the notification when
-/// the user cannot see the app. A task whose run ended in view, or was
-/// stopped, loses any notification still showing for it.
+/// the user cannot see the app. A task whose run ended in view, was
+/// stopped, or is gone loses any notification still showing for it.
 pub fn after_run(app: &AppHandle, state: &AppState, session_id: &str, ending: Ending) {
-    refresh_badge(app, state.sessions.clone());
-    let _ = app.emit(
-        "task://ended",
-        TaskEnded {
-            session_id: session_id.to_string(),
-        },
-    );
+    set_badge(app, state.mark_waiting(session_id, ending.waiting()));
+    let _ = app.emit("task://ended", ());
     if !bundled() {
         return;
     }
     let enabled = state.settings().map(|s| s.notifications).unwrap_or(true);
-    let Some(body) = ending.body().filter(|_| enabled) else {
+    let body = ending.body().filter(|_| enabled);
+    let meta = state.sessions.load_meta(session_id).ok();
+    let (Some(body), Some(meta)) = (body, meta) else {
         remove_delivered(session_id);
         return;
     };
-    let title = state
-        .sessions
-        .load_meta(session_id)
-        .map(|m| m.title)
-        .unwrap_or_else(|_| "Task".to_string());
     let handle = app.clone();
     let session_id = session_id.to_string();
     let _ = app.run_on_main_thread(move || {
         if in_view(&handle) {
             remove_delivered(&session_id);
         } else {
-            deliver(&session_id, &title, body);
+            deliver(&session_id, &meta.title, body);
         }
     });
 }
 
-/// A deleted task: its notification goes with it, and the badge recounts.
+/// A deleted task: its notification goes with it, and it stops counting.
 pub fn forget(app: &AppHandle, state: &AppState, session_id: &str) {
-    refresh_badge(app, state.sessions.clone());
+    set_badge(app, state.mark_waiting(session_id, false));
     if bundled() {
         remove_delivered(session_id);
     }
@@ -370,7 +359,6 @@ pub fn forget(app: &AppHandle, state: &AppState, session_id: &str) {
 mod tests {
     use super::*;
     use crate::state::AppError;
-    use edge_core::permission::PermissionMode;
 
     fn seen(tier: Option<RiskTier>, failed: bool) -> Seen {
         Seen { tier, failed }
@@ -413,6 +401,15 @@ mod tests {
     }
 
     #[test]
+    fn only_a_parked_ending_counts_on_the_badge() {
+        assert!(Ending::NeedsApproval(None).waiting());
+        assert!(Ending::NeedsAnswer.waiting());
+        assert!(!Ending::Finished.waiting());
+        assert!(!Ending::Failed.waiting());
+        assert!(!Ending::Stopped.waiting());
+    }
+
+    #[test]
     fn the_body_names_what_is_needed_in_plain_words() {
         let cases = [
             (
@@ -440,11 +437,14 @@ mod tests {
         assert_eq!(Ending::Stopped.body(), None);
     }
 
+    /// The engine marks every error it announces as recoverable, and every
+    /// one of them ends the run: an error event is how the run failed.
     #[test]
     fn what_the_run_showed_is_noted_from_its_events() {
         let mut seen = Seen::default();
         seen.note(&AgentEvent::TextDelta { delta: "hi".into() });
         assert_eq!(seen.tier, None);
+        assert!(!seen.failed);
         seen.note(&AgentEvent::PermissionRequest {
             request_id: "r".into(),
             call_id: "c".into(),
@@ -462,43 +462,9 @@ mod tests {
         });
         assert_eq!(seen.tier, Some(RiskTier::Shell));
         seen.note(&AgentEvent::Error {
-            message: "retrying".into(),
+            message: "model stream ended unexpectedly".into(),
             recoverable: true,
         });
-        assert!(!seen.failed, "a recoverable error is not how the run ended");
-        seen.note(&AgentEvent::Error {
-            message: "gone".into(),
-            recoverable: false,
-        });
         assert!(seen.failed);
-    }
-
-    #[test]
-    fn the_badge_counts_tasks_waiting_on_the_user() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let store = SessionStore::new(edge_core::storage::paths::DataRoot::at(tmp.path().into()));
-        let meta = |status: SessionStatus| {
-            let mut meta = store
-                .create(
-                    "t",
-                    "p",
-                    PermissionMode::AskEveryTime,
-                    "m",
-                    None,
-                    Vec::new(),
-                )
-                .unwrap();
-            meta.status = status;
-            meta
-        };
-        let list = [
-            meta(SessionStatus::AwaitingApproval),
-            meta(SessionStatus::AwaitingAnswer),
-            meta(SessionStatus::Running),
-            meta(SessionStatus::Idle),
-            meta(SessionStatus::Interrupted),
-        ];
-        assert_eq!(badge_count(&list), 2);
-        assert_eq!(badge_count(&[]), 0);
     }
 }

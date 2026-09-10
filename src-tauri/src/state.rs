@@ -6,7 +6,7 @@
 //! source of truth and re-reading it is what makes restart-resume correct.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use edge_core::keychain::{KeychainStore, SecretStore};
@@ -158,6 +158,13 @@ pub struct AppState {
     /// delete, never inferred from the disk.
     deleted_mid_run: Mutex<HashSet<String>>,
     next_run_id: AtomicU64,
+    /// Tasks stopped on a card or a question: the Dock badge. Seeded from
+    /// disk at boot, then kept by the hooks at every run start, run end,
+    /// and delete.
+    waiting: Mutex<HashSet<String>>,
+    /// A task a notification click asked for before the frontend booted.
+    pending_open: Mutex<Option<String>>,
+    booted: AtomicBool,
 }
 
 impl AppState {
@@ -165,6 +172,13 @@ impl AppState {
         let root = DataRoot::resolve()?;
         std::fs::create_dir_all(root.sessions_dir())?;
         std::fs::create_dir_all(root.tmp_dir())?;
+        let sessions = SessionStore::new(root.clone());
+        // Nothing is running yet: a `running` left on disk was cut off.
+        match sessions.interrupt_cut_off_runs() {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(count = n, "cut-off runs marked interrupted"),
+            Err(e) => tracing::warn!(error = %e, "could not settle cut-off runs"),
+        }
 
         let settings = settings::load(&root)?;
         let profiles = profiles::load_or_init(&root)?;
@@ -187,7 +201,7 @@ impl AppState {
         }
 
         Ok(Self {
-            sessions: SessionStore::new(root.clone()),
+            sessions,
             secrets: Arc::new(KeychainStore),
             settings: Mutex::new(settings),
             profiles: Mutex::new(profiles),
@@ -196,6 +210,9 @@ impl AppState {
             locks: Arc::new(Mutex::new(HashMap::new())),
             deleted_mid_run: Mutex::new(HashSet::new()),
             next_run_id: AtomicU64::new(1),
+            waiting: Mutex::new(HashSet::new()),
+            pending_open: Mutex::new(None),
+            booted: AtomicBool::new(false),
             root,
         })
     }
@@ -364,26 +381,53 @@ impl AppState {
         })
     }
 
-    pub fn is_running(&self, session_id: &str) -> bool {
-        self.running
-            .lock()
-            .map(|table| table.contains_key(session_id))
-            .unwrap_or(false)
+    /// Replace the waiting set with what disk says; returns the count.
+    pub fn seed_waiting(&self, list: &[SessionMeta]) -> usize {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        waiting.clear();
+        waiting.extend(
+            list.iter()
+                .filter(|m| {
+                    matches!(
+                        m.status,
+                        SessionStatus::AwaitingApproval | SessionStatus::AwaitingAnswer
+                    )
+                })
+                .map(|m| m.id.clone()),
+        );
+        waiting.len()
     }
 
-    /// `running` with no live run is a cut-off run: listed as interrupted,
-    /// the status the engine gives it on open. Nothing is written.
-    pub fn settle_statuses(&self, mut list: Vec<SessionMeta>) -> Vec<SessionMeta> {
-        for meta in &mut list {
-            if meta.status == SessionStatus::Running && !self.is_running(&meta.id) {
-                meta.status = SessionStatus::Interrupted;
-            }
+    /// Record whether a task is stopped on the user; returns the count.
+    pub fn mark_waiting(&self, session_id: &str, waiting: bool) -> usize {
+        let mut set = self.waiting.lock().unwrap_or_else(|p| p.into_inner());
+        if waiting {
+            set.insert(session_id.to_string());
+        } else {
+            set.remove(session_id);
         }
-        list
+        set.len()
     }
 
-    pub fn list_sessions(&self) -> AppResult<Vec<SessionMeta>> {
-        Ok(self.settle_statuses(self.sessions.list()?))
+    pub fn booted(&self) -> bool {
+        self.booted.load(Ordering::Acquire)
+    }
+
+    pub fn mark_booted(&self) {
+        self.booted.store(true, Ordering::Release);
+    }
+
+    pub fn stash_open(&self, session_id: &str) {
+        if let Ok(mut slot) = self.pending_open.lock() {
+            *slot = Some(session_id.to_string());
+        }
+    }
+
+    pub fn take_open(&self) -> Option<String> {
+        self.pending_open
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     pub fn appender(&self) -> Appender {
@@ -513,6 +557,9 @@ mod tests {
             locks: Arc::new(Mutex::new(HashMap::new())),
             deleted_mid_run: Mutex::new(HashSet::new()),
             next_run_id: AtomicU64::new(1),
+            waiting: Mutex::new(HashSet::new()),
+            pending_open: Mutex::new(None),
+            booted: AtomicBool::new(false),
             root,
         }
     }
@@ -662,29 +709,43 @@ mod tests {
     }
 
     #[test]
-    fn a_running_status_with_no_live_run_lists_as_interrupted() {
+    fn the_badge_count_follows_the_tasks_stopped_on_the_user() {
         let tmp = TempDir::new().unwrap();
         let state = state_at(&tmp);
-        let id = task(&state);
-        state
-            .sessions
-            .update_meta(&id, |m| {
-                m.status = SessionStatus::Running;
-                true
-            })
-            .unwrap();
+        let (a, b, c) = (task(&state), task(&state), task(&state));
+        let mut list = state.sessions.list().unwrap();
+        for meta in &mut list {
+            meta.status = match meta.id.as_str() {
+                id if id == a => SessionStatus::AwaitingApproval,
+                id if id == b => SessionStatus::AwaitingAnswer,
+                _ => SessionStatus::Running,
+            };
+        }
+        assert_eq!(state.seed_waiting(&list), 2, "seeded from disk at boot");
 
-        let listed = state.list_sessions().unwrap();
-        assert_eq!(listed[0].status, SessionStatus::Interrupted);
+        assert_eq!(state.mark_waiting(&a, false), 1, "a's card was answered");
+        assert_eq!(state.mark_waiting(&c, true), 2, "c parked");
+        assert_eq!(state.mark_waiting(&c, true), 2, "parking twice counts once");
+        assert_eq!(state.mark_waiting(&b, false), 1, "b deleted");
+        assert_eq!(state.mark_waiting(&a, false), 1, "already gone: unchanged");
+        assert_eq!(state.seed_waiting(&[]), 0, "a new seed replaces the set");
+    }
+
+    #[test]
+    fn a_click_before_boot_is_handed_over_once() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        assert!(!state.booted());
+        state.stash_open("t1");
+        state.stash_open("t2");
+        state.mark_booted();
+        assert!(state.booted());
         assert_eq!(
-            state.sessions.load_meta(&id).unwrap().status,
-            SessionStatus::Running,
-            "the list reports; it never writes"
+            state.take_open().as_deref(),
+            Some("t2"),
+            "the latest click wins"
         );
-
-        let _claim = state.register_run(&id, CancellationToken::new()).unwrap();
-        let listed = state.list_sessions().unwrap();
-        assert_eq!(listed[0].status, SessionStatus::Running);
+        assert_eq!(state.take_open(), None, "taken once");
     }
 
     /// A message behind a live run is queued; the run's end sees it (the

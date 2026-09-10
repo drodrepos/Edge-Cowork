@@ -1,4 +1,5 @@
 import type { SessionStatus } from "@/ipc/types";
+import { isParkedStatus } from "@/stores/taskStore";
 
 export type RowMark = "needs-input" | "working";
 
@@ -13,13 +14,19 @@ export function rowMark(
   activeSessionId: string | null,
 ): RowMark | null {
   if (session.id === activeSessionId) return null;
+  if (isParkedStatus(session.status)) return "needs-input";
   switch (session.status) {
-    case "awaiting_approval":
-    case "awaiting_answer":
-      return "needs-input";
     case "running":
       return "working";
-    default:
+    case "idle":
+    case "interrupted":
+    case "awaiting_approval":
+    case "awaiting_answer":
       return null;
+    default: {
+      const unhandled: never = session.status;
+      void unhandled;
+      return null;
+    }
   }
 }
