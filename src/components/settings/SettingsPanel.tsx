@@ -17,6 +17,7 @@ import type {
   BackupStats,
   DiscoveredEndpoint,
   ModelConfig,
+  NotificationPermission,
   Profile,
   SearchKind,
   SearchProviderConfig,
@@ -41,7 +42,13 @@ import { UNKNOWN_PROFILE } from "@/lib/profilePill";
 import { SEARCH_KINDS, searchKindName } from "@/lib/searchKinds";
 import { moveTasksBody, orphanRowText } from "@/lib/moveTasksBody";
 
-export type Pane = "models" | "search" | "folders" | "profiles" | "appearance";
+export type Pane =
+  | "models"
+  | "search"
+  | "folders"
+  | "profiles"
+  | "notifications"
+  | "appearance";
 
 /**
  * Claim Escape while an editor is open, so it closes just that editor and
@@ -108,6 +115,7 @@ export function SettingsPanel({
               ["search", "Web Search"],
               ["folders", "Folder Access"],
               ["profiles", "Profiles"],
+              ["notifications", "Notifications"],
               ["appearance", "Appearance"],
             ] as [Pane, string][]
           ).map(([value, label]) => (
@@ -130,6 +138,7 @@ export function SettingsPanel({
           {pane === "search" ? <WebSearchPane /> : null}
           {pane === "folders" ? <FoldersPane /> : null}
           {pane === "profiles" ? <ProfilesPane /> : null}
+          {pane === "notifications" ? <NotificationsPane /> : null}
           {pane === "appearance" ? <AppearancePane /> : null}
         </div>
       </div>
@@ -1150,6 +1159,88 @@ function SearchProviderEditor({
         </Button>
       </div>
     </div>
+  );
+}
+
+function NotificationsPane() {
+  const settings = useAppStore((s) => s.settings);
+  const setNotifications = useAppStore((s) => s.setNotifications);
+  const [permission, setPermission] = useState<NotificationPermission | null>(
+    null,
+  );
+  const [error, setError] = useState<string | null>(null);
+  const enabled = settings?.notifications ?? true;
+
+  useEffect(() => {
+    let live = true;
+    const read = () => {
+      api
+        .notificationPermission()
+        .then((p) => {
+          if (live) setPermission(p);
+        })
+        .catch(() => {
+          if (live) setPermission(null);
+        });
+    };
+    read();
+    window.addEventListener("focus", read);
+    return () => {
+      live = false;
+      window.removeEventListener("focus", read);
+    };
+  }, []);
+
+  const toggle = async (next: boolean) => {
+    setError(null);
+    try {
+      await setNotifications(next);
+      setPermission(await api.notificationPermission());
+    } catch (e) {
+      setError(`Could not change that setting: ${e}`);
+    }
+  };
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">Notifications</h2>
+      <label className="ec-check">
+        <input
+          type="checkbox"
+          checked={enabled}
+          onChange={(e) => void toggle(e.target.checked)}
+        />
+        <span className="ec-check__text">
+          <span>Notify when a task finishes or needs your input</span>
+          <span className="ec-field__hint">
+            Shown only while Edge Cowork is out of view. Banner style, sounds,
+            the Dock badge, and previews are set in System Settings ›
+            Notifications.
+          </span>
+        </span>
+      </label>
+      {enabled && permission === "denied" ? (
+        <>
+          <p className="ec-settings__note">
+            macOS is blocking notifications from Edge Cowork. Allow them under
+            Notifications in System Settings.
+          </p>
+          <Button
+            variant="outline"
+            onClick={() => void api.openNotificationSettings()}
+          >
+            Open System Settings
+          </Button>
+        </>
+      ) : null}
+      {enabled && permission === "unavailable" ? (
+        <p className="ec-settings__note">
+          This run is outside an app bundle, so macOS shows no notifications
+          for it. The sidebar marks and the Dock badge still work.
+        </p>
+      ) : null}
+      {error ? <p className="ec-settings__error">{error}</p> : null}
+    </>
   );
 }
 

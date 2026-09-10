@@ -20,6 +20,7 @@ import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
 import { ProjectsSection } from "@/components/projects/ProjectsSection";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { profilePill } from "@/lib/profilePill";
+import { ROW_MARK_LABELS, rowMark } from "./rowMark";
 import "./Sidebar.css";
 
 export function Sidebar({
@@ -213,6 +214,7 @@ export function Sidebar({
             const parentId = session.parent_session_id ?? null;
             const parentExists = parentId != null && sessionIds.has(parentId);
             const pill = profilePill(session.profile_id, pillView);
+            const mark = rowMark(session, activeSessionId);
             return (
               <div
                 key={session.id}
@@ -248,6 +250,14 @@ export function Sidebar({
                     title={session.title}
                     onClick={() => onOpenSession(session.id)}
                   >
+                    {mark ? (
+                      <span
+                        className={`ec-session__mark ec-session__mark--${mark}`}
+                        role="img"
+                        aria-label={ROW_MARK_LABELS[mark]}
+                        title={ROW_MARK_LABELS[mark]}
+                      />
+                    ) : null}
                     {/* Mark the exception, not the norm: only a task from
                       a profile other than the active one wears its
                       profile's name, and only when the list mixes them. */}

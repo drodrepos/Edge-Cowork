@@ -734,6 +734,7 @@ describe("setPermissionMode", () => {
         custom_endpoints: [],
         search_providers: [],
         last_search_provider_id: null,
+        notifications: true,
         onboarded: true,
       },
     });

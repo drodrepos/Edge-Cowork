@@ -4,6 +4,7 @@
  */
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AgentEvent,
   AppSettings,
@@ -16,6 +17,8 @@ import type {
   GrantRecord,
   ModelConfig,
   NewTask,
+  NotificationPermission,
+  OpenTask,
   PermissionMode,
   Profile,
   ProfileChange,
@@ -25,6 +28,7 @@ import type {
   SentMessage,
   SessionMeta,
   SessionStatus,
+  TaskEnded,
   Transcript,
 } from "./types";
 
@@ -32,6 +36,27 @@ export const getBootstrap = () => invoke<Bootstrap>("get_bootstrap");
 
 export const setAppearance = (appearance: Appearance) =>
   invoke<void>("set_appearance", { appearance });
+
+// -- notifications
+
+export const setNotifications = (enabled: boolean) =>
+  invoke<void>("set_notifications", { enabled });
+
+export const notificationPermission = () =>
+  invoke<NotificationPermission>("notification_permission");
+
+export const openNotificationSettings = () =>
+  invoke<void>("open_notification_settings");
+
+/** Fires when any task's run ends, parks, or fails in the backend. */
+export const onTaskEnded = (handler: (ended: TaskEnded) => void) =>
+  listen<TaskEnded>("task://ended", (event) => handler(event.payload));
+
+/** Fires when the user clicks a task's notification. */
+export const onOpenTask = (handler: (open: OpenTask) => void) =>
+  listen<OpenTask>("notification://open", (event) => handler(event.payload));
+
+export type { UnlistenFn };
 
 // -- sessions
 

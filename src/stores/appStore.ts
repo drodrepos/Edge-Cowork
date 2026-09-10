@@ -54,6 +54,7 @@ interface AppStore {
 
   bootstrap: () => Promise<void>;
   setAppearance: (appearance: Appearance) => Promise<void>;
+  setNotifications: (enabled: boolean) => Promise<void>;
   refreshSessions: () => Promise<void>;
   /** New task, in a project when one is given (its folders seed the task). */
   createSession: (projectId?: string) => Promise<SessionMeta>;
@@ -140,6 +141,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     await api.setAppearance(appearance);
     const settings = get().settings;
     if (settings) set({ settings: { ...settings, appearance } });
+  },
+
+  setNotifications: async (enabled) => {
+    await api.setNotifications(enabled);
+    const settings = get().settings;
+    if (settings) set({ settings: { ...settings, notifications: enabled } });
   },
 
   /**
@@ -425,6 +432,12 @@ export function listHeld() {
 function scheduleRefresh() {
   trailing = true;
   drainRefresh();
+}
+
+/** A run of a task the view is not showing ended in the backend: its row
+    changes (status, order, title), so the list is re-read. */
+export function refreshSessionsSoon() {
+  scheduleRefresh();
 }
 
 function drainRefresh() {

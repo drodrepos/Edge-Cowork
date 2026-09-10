@@ -126,6 +126,25 @@ export interface BackupStats {
   retentionDays: number;
 }
 
+/** Where macOS stands on notifications from this app. `unavailable` is a
+    run outside an app bundle (the dev binary), where macOS delivers none. */
+export type NotificationPermission =
+  | "granted"
+  | "denied"
+  | "undetermined"
+  | "unavailable";
+
+/** A run ended, parked, or failed in the backend — for a task the view
+    may not be showing. The list is re-read on it. */
+export interface TaskEnded {
+  sessionId: string;
+}
+
+/** The user clicked a notification: open this task. */
+export interface OpenTask {
+  sessionId: string;
+}
+
 /** A gated tool call waiting on the user's decision. */
 export interface PendingApproval {
   requestId: string;

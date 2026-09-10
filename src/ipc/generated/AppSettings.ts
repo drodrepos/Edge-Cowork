@@ -21,7 +21,7 @@ custom_endpoints: Array<string>, search_providers: Array<SearchProviderConfig>,
 /**
  * The provider new tasks start on; None is "Search off".
  */
-last_search_provider_id: string | null, 
+last_search_provider_id: string | null, notifications: boolean, 
 /**
  * True once first-run setup has been completed.
  */

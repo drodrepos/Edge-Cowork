@@ -5,7 +5,8 @@ import { TaskView } from "@/components/task/TaskView";
 import { ProjectView } from "@/components/projects/ProjectView";
 import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
 import { ConfirmDialog } from "@/components/ui/primitives";
-import { useAppStore } from "@/stores/appStore";
+import * as api from "@/ipc/commands";
+import { refreshSessionsSoon, useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { dismissTopLayer } from "@/lib/escapeStack";
 import { hasDirtyEditor } from "@/lib/editGuard";
@@ -128,6 +129,20 @@ export default function App() {
     }
     await openTask(id);
   };
+
+  const revealRef = useRef(revealTask);
+  revealRef.current = revealTask;
+  useEffect(() => {
+    const subscriptions = [
+      api.onTaskEnded(() => refreshSessionsSoon()),
+      api.onOpenTask(({ sessionId }) => void revealRef.current(sessionId)),
+    ];
+    return () => {
+      for (const subscription of subscriptions) {
+        subscription.then((unlisten) => unlisten()).catch(() => {});
+      }
+    };
+  }, []);
 
   /** Fills the main area with a project's window. */
   const openProjectView = (id: string) => {

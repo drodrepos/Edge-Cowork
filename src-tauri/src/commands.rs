@@ -25,8 +25,8 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, State};
 
-use crate::appearance;
 use crate::state::{AppError, AppResult, AppState, SentMessage};
+use crate::{appearance, notify};
 
 /// A blocking task failing to join means the closure panicked; surface it
 /// rather than pretending the work happened.
@@ -99,14 +99,16 @@ pub struct NewTask {
 }
 
 #[tauri::command]
-pub fn get_bootstrap(state: State<'_, AppState>) -> AppResult<Bootstrap> {
+pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bootstrap> {
     let listing = projects::scan(&state.root)?;
+    let sessions = state.list_sessions()?;
+    notify::set_badge(&app, notify::badge_count(&sessions));
     Ok(Bootstrap {
         settings: state.settings()?,
         profiles: state.profiles()?,
         projects: listing.projects,
         damaged_projects: listing.damaged,
-        sessions: state.sessions.list()?,
+        sessions,
         grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -126,6 +128,30 @@ pub fn set_appearance(
     Ok(())
 }
 
+// ---------------------------------------------------------- notifications
+
+/// Turning the toggle on asks macOS for permission if it has not been
+/// asked yet; the answer is read back with [`notification_permission`].
+#[tauri::command]
+pub fn set_notifications(state: State<'_, AppState>, enabled: bool) -> AppResult<()> {
+    state.update_settings(|s| s.notifications = enabled)?;
+    if enabled {
+        notify::request_permission();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn notification_permission() -> AppResult<notify::Permission> {
+    Ok(notify::permission().await)
+}
+
+#[tauri::command]
+pub fn open_notification_settings() -> AppResult<()> {
+    tauri_plugin_opener::open_url(notify::SYSTEM_SETTINGS_URL, None::<&str>)
+        .map_err(|e| AppError::Message(format!("Could not open System Settings: {e}")))
+}
+
 // --------------------------------------------------------------- sessions
 
 /// List sessions for the sidebar. On a blocking thread: this reads and parses
@@ -134,9 +160,10 @@ pub fn set_appearance(
 #[tauri::command]
 pub async fn list_sessions(state: State<'_, AppState>) -> AppResult<Vec<SessionMeta>> {
     let sessions = state.sessions.clone();
-    tokio::task::spawn_blocking(move || Ok(sessions.list()?))
+    let list = tokio::task::spawn_blocking(move || Ok::<_, AppError>(sessions.list()?))
         .await
-        .map_err(join_err)?
+        .map_err(join_err)??;
+    Ok(state.settle_statuses(list))
 }
 
 #[tauri::command]
@@ -215,10 +242,15 @@ pub fn rename_session(
 }
 
 #[tauri::command]
-pub fn delete_session(state: State<'_, AppState>, session_id: String) -> AppResult<()> {
+pub fn delete_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+) -> AppResult<()> {
     state.cancel_run(&session_id);
     state.sessions.delete(&session_id)?;
     state.forget_session(&session_id);
+    notify::forget(&app, &state, &session_id);
     Ok(())
 }
 
@@ -310,16 +342,19 @@ pub async fn send_message(
 /// streaming engine events to the caller's channel as they happen.
 #[tauri::command]
 pub async fn run_turn(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     on_event: Channel<AgentEvent>,
 ) -> AppResult<SessionStatus> {
-    drive(&state, &session_id, on_event, Drive::Continue).await
+    drive(&app, &state, &session_id, on_event, Drive::Continue).await
 }
 
 /// Answer a parked approval card and carry the run on from there.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn resolve_approval(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     request_id: String,
@@ -329,6 +364,7 @@ pub async fn resolve_approval(
     on_event: Channel<AgentEvent>,
 ) -> AppResult<SessionStatus> {
     drive(
+        &app,
         &state,
         &session_id,
         on_event,
@@ -350,6 +386,7 @@ pub async fn resolve_approval(
 /// free text; `None` means the user skipped.
 #[tauri::command]
 pub async fn answer_question(
+    app: AppHandle,
     state: State<'_, AppState>,
     session_id: String,
     call_id: String,
@@ -358,6 +395,7 @@ pub async fn answer_question(
     on_event: Channel<AgentEvent>,
 ) -> AppResult<SessionStatus> {
     drive(
+        &app,
         &state,
         &session_id,
         on_event,
@@ -404,6 +442,7 @@ enum Drive {
 /// takes that lock to decide "queued", so no message can be queued behind
 /// a run that will not come back for it.
 async fn drive(
+    app: &AppHandle,
     state: &State<'_, AppState>,
     session_id: &str,
     on_event: Channel<AgentEvent>,
@@ -417,11 +456,15 @@ async fn drive(
     let claim = state.register_run(session_id, runtime.cancel_token())?;
 
     // Forward engine events as they arrive rather than batching at the end —
-    // the transcript streams.
+    // the transcript streams. What the run showed on its way (the last card's
+    // tier, an error) comes back with the forwarder for the notification.
     let forwarder = tokio::spawn(async move {
+        let mut seen = notify::Seen::default();
         while let Some(event) = rx.recv().await {
+            seen.note(&event);
             let _ = on_event.send(event);
         }
+        seen
     });
 
     let mut how = Some(how);
@@ -496,8 +539,15 @@ async fn drive(
     };
 
     drop(claim); // already released under the lock; the guard's drop is a no-op
+    let stopped = runtime.cancel_token().is_cancelled();
     drop(runtime); // closes the sender so the forwarder can finish
-    let _ = forwarder.await;
+    let seen = forwarder.await.unwrap_or_default();
+    notify::after_run(
+        app,
+        state,
+        session_id,
+        notify::Ending::of(&outcome, seen, stopped),
+    );
 
     outcome
 }

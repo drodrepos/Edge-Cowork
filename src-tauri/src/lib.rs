@@ -4,6 +4,7 @@
 
 mod appearance;
 mod commands;
+mod notify;
 mod state;
 
 use state::AppState;
@@ -24,12 +25,16 @@ pub fn run() {
         .setup(|app| {
             let state = AppState::bootstrap(app.handle())?;
             appearance::apply(app.handle(), state.appearance()?);
+            notify::install(app.handle(), state.settings()?.notifications);
             app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
             commands::set_appearance,
+            commands::set_notifications,
+            commands::notification_permission,
+            commands::open_notification_settings,
             commands::list_sessions,
             commands::create_session,
             commands::rename_session,

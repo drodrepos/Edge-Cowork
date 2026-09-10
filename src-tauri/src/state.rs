@@ -13,7 +13,7 @@ use edge_core::keychain::{KeychainStore, SecretStore};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::profiles::{self, Profile};
-use edge_core::storage::sessions::{SessionEntry, SessionStatus, SessionStore};
+use edge_core::storage::sessions::{SessionEntry, SessionMeta, SessionStatus, SessionStore};
 use edge_core::storage::settings::{self, AppSettings, Appearance};
 use tauri::{AppHandle, Runtime};
 use tokio_util::sync::CancellationToken;
@@ -364,6 +364,28 @@ impl AppState {
         })
     }
 
+    pub fn is_running(&self, session_id: &str) -> bool {
+        self.running
+            .lock()
+            .map(|table| table.contains_key(session_id))
+            .unwrap_or(false)
+    }
+
+    /// `running` with no live run is a cut-off run: listed as interrupted,
+    /// the status the engine gives it on open. Nothing is written.
+    pub fn settle_statuses(&self, mut list: Vec<SessionMeta>) -> Vec<SessionMeta> {
+        for meta in &mut list {
+            if meta.status == SessionStatus::Running && !self.is_running(&meta.id) {
+                meta.status = SessionStatus::Interrupted;
+            }
+        }
+        list
+    }
+
+    pub fn list_sessions(&self) -> AppResult<Vec<SessionMeta>> {
+        Ok(self.settle_statuses(self.sessions.list()?))
+    }
+
     pub fn appender(&self) -> Appender {
         Appender {
             running: Arc::clone(&self.running),
@@ -637,6 +659,32 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_running_status_with_no_live_run_lists_as_interrupted() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        state
+            .sessions
+            .update_meta(&id, |m| {
+                m.status = SessionStatus::Running;
+                true
+            })
+            .unwrap();
+
+        let listed = state.list_sessions().unwrap();
+        assert_eq!(listed[0].status, SessionStatus::Interrupted);
+        assert_eq!(
+            state.sessions.load_meta(&id).unwrap().status,
+            SessionStatus::Running,
+            "the list reports; it never writes"
+        );
+
+        let _claim = state.register_run(&id, CancellationToken::new()).unwrap();
+        let listed = state.list_sessions().unwrap();
+        assert_eq!(listed[0].status, SessionStatus::Running);
     }
 
     /// A message behind a live run is queued; the run's end sees it (the

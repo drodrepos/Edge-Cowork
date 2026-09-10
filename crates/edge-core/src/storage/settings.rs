@@ -119,6 +119,8 @@ pub struct AppSettings {
     /// The provider new tasks start on; None is "Search off".
     #[serde(default)]
     pub last_search_provider_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub notifications: bool,
     /// True once first-run setup has been completed.
     #[serde(default)]
     pub onboarded: bool,
@@ -126,6 +128,10 @@ pub struct AppSettings {
 
 fn default_permission_mode() -> PermissionMode {
     PermissionMode::AskToMakeChanges
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -139,6 +145,7 @@ impl Default for AppSettings {
             custom_endpoints: Vec::new(),
             search_providers: Vec::new(),
             last_search_provider_id: None,
+            notifications: true,
             onboarded: false,
         }
     }
@@ -366,6 +373,7 @@ mod tests {
         assert!(!s.model_configs[0].searches_web);
         assert!(s.search_providers.is_empty());
         assert_eq!(s.last_search_provider_id, None);
+        assert!(s.notifications, "the toggle is on until turned off");
         assert!(s.onboarded);
     }
 

@@ -213,6 +213,21 @@
   color: var(--text-tertiary);
 }
 
+.ec-session__mark {
+  flex-shrink: 0;
+  align-self: center;
+  box-sizing: border-box;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+.ec-session__mark--needs-input {
+  background: var(--accent);
+}
+.ec-session__mark--working {
+  border: 1.5px solid var(--text-tertiary);
+}
+
 .ec-session__rename {
   flex: 1;
   min-width: 0;
