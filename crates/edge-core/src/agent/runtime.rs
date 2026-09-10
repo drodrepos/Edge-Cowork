@@ -358,7 +358,9 @@ impl SessionRuntime {
                     SessionStatus::Running | SessionStatus::Interrupted => {
                         SessionStatus::Interrupted
                     }
-                    _ => SessionStatus::Idle,
+                    SessionStatus::Idle
+                    | SessionStatus::AwaitingApproval
+                    | SessionStatus::AwaitingAnswer => SessionStatus::Idle,
                 };
                 (None, status)
             }

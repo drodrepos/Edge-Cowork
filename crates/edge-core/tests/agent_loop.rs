@@ -2617,12 +2617,10 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
     )));
 }
 
-/// Seed the log with the shared pause-card shape: a remembered rule armed
-/// on c0's card covers twenty-one writes unattended, and the
-/// twenty-second call (c21) parks on the blast-radius pause card —
-/// carrying `backup_error` when a test needs the bare-backup shape on it.
-/// One seeding site on purpose: a diverged hand-copy would let a test
-/// exercise a log shape the engine never writes (ninth round).
+/// Seed the log with a run in flight under a remembered rule: c0 approved
+/// by hand with the rule remembered, c1 through c20 written under it, no
+/// card open. One seeding site on purpose: a diverged hand-copy would let
+/// a test exercise a log shape the engine never writes (ninth round).
 fn seed_covered_writes(h: &Harness) {
     let calls: Vec<ToolCall> = (0..22)
         .map(|i| ToolCall {
@@ -2685,6 +2683,9 @@ fn seed_covered_writes(h: &Harness) {
     }
 }
 
+/// The shared pause-card shape: the covered writes, then the twenty-second
+/// call (c21) parked on the blast-radius pause card — carrying
+/// `backup_error` when a test needs the bare-backup shape on it.
 fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
     seed_covered_writes(h);
     // …and the twenty-second call parked on the pause card.
@@ -2732,6 +2733,43 @@ async fn blast_radius_state_survives_a_cut_off_run() {
         h.rt.gate().rule_mutations(),
         20,
         "the launch write must not refill the budget"
+    );
+}
+
+/// The same for "keep approving": a pause card approved, one more write
+/// under it, then the cut. The flag holds under both spellings.
+#[tokio::test]
+async fn keep_approving_survives_a_cut_off_run() {
+    let mut h = Harness::start(vec![], PermissionMode::AskToMakeChanges).await;
+    seed_covered_pause(&h, None);
+    h.append(&SessionEntry::ApprovalDecision {
+        request_id: "rp".into(),
+        ts: 7,
+        decision: ApprovalOutcome::Approved,
+        message: None,
+        remember: false,
+    });
+    h.append(&SessionEntry::Tool {
+        call_id: "c21".into(),
+        ts: 8,
+        name: "write_file".into(),
+        status: ToolResultStatus::Ok,
+        result: json!({}),
+    });
+    h.store
+        .update_meta(&h.session_id, |m| {
+            m.status = SessionStatus::Running;
+            true
+        })
+        .unwrap();
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert!(h.rt.gate().is_bulk_resumed());
+
+    assert_eq!(h.store.interrupt_cut_off_runs().unwrap(), 1);
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert!(
+        h.rt.gate().is_bulk_resumed(),
+        "the launch write must not forget keep approving"
     );
 }
 

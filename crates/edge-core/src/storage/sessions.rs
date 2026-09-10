@@ -2427,7 +2427,7 @@ mod tests {
     /// depended on them would then fail for its environment, not the code
     /// (fix-round review). Returns false when the probe write still
     /// succeeded — the caller returns early, inconclusive rather than red.
-    fn make_unwritable(dir: &std::path::Path) -> bool {
+    pub(super) fn make_unwritable(dir: &std::path::Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         let probe = dir.join(".probe");
@@ -2439,7 +2439,7 @@ mod tests {
         true
     }
 
-    fn restore_writable(dir: &std::path::Path) {
+    pub(super) fn restore_writable(dir: &std::path::Path) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -3671,6 +3671,7 @@ mod tests {
 
 #[cfg(test)]
 mod cut_off_runs {
+    use super::tests::{make_unwritable, restore_writable};
     use super::*;
     use crate::permission::PermissionMode;
     use crate::storage::paths::DataRoot;
@@ -3735,7 +3736,6 @@ mod cut_off_runs {
     #[cfg(unix)]
     #[test]
     fn a_task_that_cannot_be_written_is_skipped_and_the_rest_are_marked() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new().unwrap();
         let store = SessionStore::new(DataRoot::at(tmp.path().into()));
         let make = |title: &str| {
@@ -3759,11 +3759,13 @@ mod cut_off_runs {
         };
         let (stuck, other) = (make("stuck"), make("other"));
         let stuck_dir = tmp.path().join("sessions").join(&stuck.id);
-        std::fs::set_permissions(&stuck_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if !make_unwritable(&stuck_dir) {
+            return;
+        }
 
         let marked = store.interrupt_cut_off_runs().unwrap();
 
-        std::fs::set_permissions(&stuck_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        restore_writable(&stuck_dir);
         assert_eq!(
             marked, 1,
             "the writable one is marked, the pass does not stop"

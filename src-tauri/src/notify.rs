@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use block2::{DynBlock, RcBlock};
 use edge_core::agent::events::AgentEvent;
 use edge_core::permission::RiskTier;
-use edge_core::storage::sessions::{SessionStatus, StorageError};
+use edge_core::storage::sessions::SessionStatus;
 use objc2::rc::Retained;
 use objc2::runtime::{Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
@@ -23,7 +23,7 @@ use objc2_user_notifications::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::state::{AppResult, AppState};
+use crate::state::AppState;
 
 pub const SYSTEM_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.Notifications-Settings.extension";
@@ -68,24 +68,20 @@ pub enum Ending {
 }
 
 impl Ending {
-    /// What the task's file says is the truth; the drive's outcome only
-    /// tells an error apart from a finish. A drive that failed while the
-    /// file still holds a card announces nothing: the card stands.
-    pub fn of(
-        outcome: &AppResult<SessionStatus>,
-        on_disk: SessionStatus,
-        seen: Seen,
-        stopped: bool,
-    ) -> Self {
-        match (outcome, on_disk) {
-            (Err(_), status) if parked(status) => Self::Stopped,
-            (Err(_), _) => Self::Failed,
-            (Ok(_), SessionStatus::AwaitingApproval) => Self::NeedsApproval(seen.tier),
-            (Ok(_), SessionStatus::AwaitingAnswer) => Self::NeedsAnswer,
-            (Ok(_), SessionStatus::Idle) if stopped => Self::Stopped,
-            (Ok(_), SessionStatus::Idle) if seen.failed => Self::Failed,
-            (Ok(_), SessionStatus::Idle) => Self::Finished,
-            (Ok(_), SessionStatus::Running | SessionStatus::Interrupted) => Self::Stopped,
+    /// What the task's file says is the truth; `failed` only tells a
+    /// drive that returned an error apart from one that finished. A drive
+    /// that failed while the file still holds a card announces nothing:
+    /// the card stands.
+    pub fn of(failed: bool, on_disk: SessionStatus, seen: Seen, stopped: bool) -> Self {
+        match (failed, on_disk) {
+            (true, status) if parked(status) => Self::Stopped,
+            (true, _) => Self::Failed,
+            (false, SessionStatus::AwaitingApproval) => Self::NeedsApproval(seen.tier),
+            (false, SessionStatus::AwaitingAnswer) => Self::NeedsAnswer,
+            (false, SessionStatus::Idle) if stopped => Self::Stopped,
+            (false, SessionStatus::Idle) if seen.failed => Self::Failed,
+            (false, SessionStatus::Idle) => Self::Finished,
+            (false, SessionStatus::Running | SessionStatus::Interrupted) => Self::Stopped,
         }
     }
 
@@ -342,13 +338,13 @@ pub fn after_run(
     app: &AppHandle,
     state: &AppState,
     session_id: &str,
-    outcome: &AppResult<SessionStatus>,
+    failed: bool,
     seen: Seen,
     stopped: bool,
 ) {
     let meta = match state.sessions.load_meta(session_id) {
         Ok(meta) => Some(meta),
-        Err(StorageError::NotFound(_)) => None,
+        Err(_) if !state.root.session_dir(session_id).exists() => None,
         Err(e) => {
             tracing::warn!(task = %session_id, error = %e, "task file unreadable at the run's end; nothing announced");
             None
@@ -363,7 +359,7 @@ pub fn after_run(
     let enabled = state.settings().map(|s| s.notifications).unwrap_or(true);
     let body = meta
         .as_ref()
-        .and_then(|m| Ending::of(outcome, m.status, seen, stopped).body())
+        .and_then(|m| Ending::of(failed, m.status, seen, stopped).body())
         .filter(|_| enabled);
     let (Some(body), Some(meta)) = (body, meta) else {
         remove_delivered(session_id);
@@ -391,7 +387,6 @@ pub fn forget(app: &AppHandle, state: &AppState, session_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::AppError;
 
     fn seen(tier: Option<RiskTier>, failed: bool) -> Seen {
         Seen { tier, failed }
@@ -400,23 +395,22 @@ mod tests {
     #[test]
     fn the_ending_follows_the_status_on_disk() {
         use SessionStatus::*;
-        let ok: AppResult<SessionStatus> = Ok(Idle);
         assert_eq!(
-            Ending::of(&ok, Idle, seen(None, false), false),
+            Ending::of(false, Idle, seen(None, false), false),
             Ending::Finished
         );
         assert_eq!(
-            Ending::of(&ok, Idle, seen(None, true), false),
+            Ending::of(false, Idle, seen(None, true), false),
             Ending::Failed
         );
         assert_eq!(
-            Ending::of(&ok, Idle, seen(None, false), true),
+            Ending::of(false, Idle, seen(None, false), true),
             Ending::Stopped,
             "a run the user stopped announces nothing"
         );
         assert_eq!(
             Ending::of(
-                &ok,
+                false,
                 AwaitingApproval,
                 seen(Some(RiskTier::Shell), false),
                 false
@@ -424,11 +418,11 @@ mod tests {
             Ending::NeedsApproval(Some(RiskTier::Shell))
         );
         assert_eq!(
-            Ending::of(&ok, AwaitingAnswer, seen(None, false), false),
+            Ending::of(false, AwaitingAnswer, seen(None, false), false),
             Ending::NeedsAnswer
         );
         assert_eq!(
-            Ending::of(&ok, Interrupted, seen(None, false), false),
+            Ending::of(false, Interrupted, seen(None, false), false),
             Ending::Stopped
         );
     }
@@ -439,21 +433,20 @@ mod tests {
     #[test]
     fn a_failed_drive_defers_to_the_card_still_on_disk() {
         use SessionStatus::*;
-        let refused: AppResult<SessionStatus> = Err(AppError::Message("no".into()));
         assert_eq!(
-            Ending::of(&refused, AwaitingApproval, seen(None, false), false),
+            Ending::of(true, AwaitingApproval, seen(None, false), false),
             Ending::Stopped
         );
         assert_eq!(
-            Ending::of(&refused, AwaitingAnswer, seen(None, false), false),
+            Ending::of(true, AwaitingAnswer, seen(None, false), false),
             Ending::Stopped
         );
         assert_eq!(
-            Ending::of(&refused, Interrupted, seen(None, false), false),
+            Ending::of(true, Interrupted, seen(None, false), false),
             Ending::Failed
         );
         assert_eq!(
-            Ending::of(&refused, Idle, seen(None, false), false),
+            Ending::of(true, Idle, seen(None, false), false),
             Ending::Failed
         );
     }

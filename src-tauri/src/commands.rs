@@ -535,7 +535,7 @@ async fn drive(
             Err(e) => {
                 let _ = state.end_run(&claim, || Ok(Some(SessionStatus::Idle)));
                 // A `running` this run leaves behind is a cut-off run.
-                let _ = state.sessions.update_meta(session_id, |m| {
+                let settled = state.sessions.update_meta(session_id, |m| {
                     if m.status == SessionStatus::Running {
                         m.status = SessionStatus::Interrupted;
                         true
@@ -543,6 +543,9 @@ async fn drive(
                         false
                     }
                 });
+                if let Err(write) = settled {
+                    tracing::warn!(task = %session_id, error = %write, "a cut-off run could not be marked interrupted");
+                }
                 break Err(AppError::from(e));
             }
         };
@@ -557,7 +560,7 @@ async fn drive(
     let stopped = runtime.cancel_token().is_cancelled();
     drop(runtime); // closes the sender so the forwarder can finish
     let seen = forwarder.await.unwrap_or_default();
-    notify::after_run(app, state, session_id, &outcome, seen, stopped);
+    notify::after_run(app, state, session_id, outcome.is_err(), seen, stopped);
 
     outcome
 }
