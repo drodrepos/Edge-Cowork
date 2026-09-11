@@ -149,9 +149,6 @@ export interface TranscriptItem {
     note?: string;
   }[];
   interrupted?: boolean;
-  /** How many tool calls the step made, plan calls included: an action
-      turn even when it draws no row. */
-  calls?: number;
   /** The model's reasoning behind this step, kept behind a disclosure. */
   thinking?: string;
   thinkingMs?: number;
@@ -1684,7 +1681,6 @@ export function toItems(
             kind: "assistant",
             text,
             actions: actions.length ? actions : undefined,
-            ...(calls.length ? { calls: calls.length } : {}),
             interrupted: entry.interrupted,
             ...(thinking
               ? {

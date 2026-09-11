@@ -105,6 +105,8 @@ export interface FolderListing {
   entries: FolderEntry[];
   moreDirs: number;
   moreFiles: number;
+  /** Entries that could not be read at all. */
+  unreadable: number;
 }
 
 /** A link is listed as what it points to when that is inside the task's

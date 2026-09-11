@@ -4003,7 +4003,7 @@ describe("the details rail", () => {
     ]);
   });
 
-  it("a reply whose only call was a plan update is an action turn, not a branch point", () => {
+  it("a reply whose only call was an accepted plan update is a completed reply, and a refused one is an action turn", () => {
     const items = toItems(
       [
         { t: "user", id: "u1", ts: 1, content: "go", queued: false },
@@ -4022,14 +4022,26 @@ describe("the details rail", () => {
       ],
       {},
     );
-    expect(items[1]).toMatchObject({
-      key: "a1",
-      text: "Here is my plan.",
-      calls: 1,
-    });
+    expect(items[1]).toMatchObject({ key: "a1", text: "Here is my plan." });
     expect(items[1].actions).toBeUndefined();
-    expect(isBranchPoint(items[1])).toBe(false);
+    expect(isBranchPoint(items[1])).toBe(true);
     expect(isBranchPoint(items[3])).toBe(true);
+
+    const refused = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+        planStep("a1", "p1", "Planning."),
+        toolResult("p1", "update_plan", "error", {
+          error: {
+            type: "invalid_arguments",
+            message: "update_plan requires 2-10 steps",
+          },
+        }),
+      ],
+      {},
+    );
+    expect(refused[1].actions).toHaveLength(1);
+    expect(isBranchPoint(refused[1])).toBe(false);
   });
 
   it("shows the plan live, keeps it over a read that predates its result, and reads it back on reopen", async () => {

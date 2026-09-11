@@ -216,7 +216,10 @@ function FolderNode({
         <p className="ec-rail__empty ec-rail__empty--nested">{failure}</p>
       ) : null}
       {open && listing ? (
-        <ul className="ec-rail__tree">
+        <ul
+          className={`ec-rail__tree${failure ? " is-stale" : ""}`}
+          inert={failure !== null}
+        >
           {listing.entries.map((entry) =>
             entry.kind === "dir" ? (
               <FolderNode
@@ -249,6 +252,13 @@ function FolderNode({
           {listing.moreFiles > 0 ? (
             <li className="ec-rail__empty ec-rail__empty--nested">
               and {listing.moreFiles} more files
+            </li>
+          ) : null}
+          {listing.unreadable > 0 ? (
+            <li className="ec-rail__empty ec-rail__empty--nested">
+              {listing.unreadable === 1
+                ? "and 1 entry that could not be read"
+                : `and ${listing.unreadable} entries that could not be read`}
             </li>
           ) : null}
         </ul>

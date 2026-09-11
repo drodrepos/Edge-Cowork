@@ -95,7 +95,12 @@ fn task_guard(state: &State<'_, AppState>, meta: &SessionMeta) -> AppResult<Path
 fn overlaps_data_root(state: &State<'_, AppState>, canonical: &std::path::Path) -> AppResult<bool> {
     let data_root =
         std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
-    Ok(canonical.starts_with(&data_root) || data_root.starts_with(canonical))
+    Ok(overlaps(canonical, &data_root))
+}
+
+/// The rule behind [`overlaps_data_root`], on paths already resolved.
+fn overlaps(canonical: &std::path::Path, data_root: &std::path::Path) -> bool {
+    canonical.starts_with(data_root) || data_root.starts_with(canonical)
 }
 
 /// Everything the frontend needs on first paint, in one round trip.
@@ -1151,6 +1156,9 @@ pub struct FolderListing {
     /// How many folders and files the caps left out, each kind on its own.
     pub more_dirs: usize,
     pub more_files: usize,
+    /// Entries that could not be read at all, so the list is short by
+    /// this many.
+    pub unreadable: usize,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -1163,7 +1171,8 @@ pub struct FolderEntry {
 }
 
 /// A link is shown as what it points to when that is inside the task's
-/// folders; `Symlink` is left for a link that leads out of them or nowhere.
+/// folders; `Symlink` is left for a link that leads out of them, nowhere,
+/// or back into the folder being listed.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
@@ -1176,79 +1185,107 @@ pub enum EntryKind {
 /// entries of a kind it says how many more there are.
 pub const LISTING_CAP: usize = 200;
 
-/// The task folder `raw` sits in, by canonical prefix: the folder itself or
-/// anything beneath it, never a folder whose name merely starts the same.
-fn grant_for<'a>(grants: &'a [String], raw: &str) -> Option<&'a str> {
-    grants.iter().map(String::as_str).find(|grant| {
-        raw == *grant
-            || raw
-                .strip_prefix(grant)
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
-/// The guard for one of a task's folders — the one `raw` is in. A run needs
-/// every folder in place ([`task_guard`]); a glance at one folder needs
-/// only that folder, so a second folder that has vanished does not take
-/// this one's listing or Reveal with it. The checks on the folder itself
-/// are the run's: it must exist and must not contain the app's own data.
-fn folder_guard(
-    state: &State<'_, AppState>,
-    meta: &SessionMeta,
-    raw: &str,
-) -> AppResult<PathGuard> {
-    let folder = grant_for(&meta.session_grants, raw)
-        .ok_or_else(|| AppError::Message(format!("“{raw}” isn't in this task's folders.")))?;
+/// Why one of the task's stored folders cannot be shown, when `raw` names
+/// one that cannot: it has vanished, or it contains the app's own data. The
+/// messages are the run's ([`task_guard`]). None for anything else — a path
+/// inside a folder is judged by the guard.
+fn folder_problem(grants: &[String], data_root: &std::path::Path, raw: &str) -> Option<String> {
+    let folder = grants.iter().find(|g| g.as_str() == raw)?;
     if !std::path::Path::new(folder).is_dir() {
-        return Err(AppError::Message(format!(
+        return Some(format!(
             "A working folder for this task no longer exists: {folder}. \
              Restore it, or remove it from the task's folders."
-        )));
+        ));
     }
-    let canonical = std::fs::canonicalize(folder)
-        .map_err(|e| AppError::Message(format!("“{folder}” can't be used: {e}")))?;
-    if overlaps_data_root(state, &canonical)? {
-        return Err(AppError::Message(format!(
+    match std::fs::canonicalize(folder) {
+        Err(e) => Some(format!("“{folder}” can't be used: {e}")),
+        Ok(canonical) if overlaps(&canonical, data_root) => Some(format!(
             "A working folder for this task contains Edge Cowork's own data: {folder}. \
              Remove it from the task's folders — and from its project, if it came from one."
-        )));
+        )),
+        Ok(_) => None,
     }
-    PathGuard::new([std::path::PathBuf::from(folder)]).map_err(|e| AppError::Message(e.to_string()))
 }
 
-/// List one level inside one of the task's folders. Dotfiles are left out;
-/// folders come first, then files, each kind in case-insensitive order and
-/// each capped on its own, so a folder full of subfolders still shows its
-/// files. A link is classified by its target when the guard can follow it
-/// there — a link out of the task's folders, or to nothing, is listed as a
-/// link and nothing more. Sizes are read only for the files kept, and an
-/// entry that cannot be read is skipped rather than failing the listing.
+/// The folders the rail may read through: every attached folder that is in
+/// place and clear of the app's data, canonicalized. A run needs all of
+/// them ([`task_guard`]); a glance needs whichever are there, so a folder
+/// that has vanished takes nothing else with it, a link from one folder
+/// into another still resolves, and a folder whose path has since come to
+/// run through a link is still known by where it really is.
+fn usable_roots(grants: &[String], data_root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    grants
+        .iter()
+        .filter_map(|g| std::fs::canonicalize(g).ok())
+        .filter(|c| c.is_dir() && !overlaps(c, data_root))
+        .collect()
+}
+
+fn rail_guard(state: &State<'_, AppState>, meta: &SessionMeta, raw: &str) -> AppResult<PathGuard> {
+    let data_root =
+        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
+    if let Some(problem) = folder_problem(&meta.session_grants, &data_root, raw) {
+        return Err(AppError::Message(problem));
+    }
+    PathGuard::new(usable_roots(&meta.session_grants, &data_root))
+        .map_err(|e| AppError::Message(e.to_string()))
+}
+
+/// What a link stands for in the tree: the folder or file it leads to when
+/// the guard can follow it there, or a dead end when it leads out of the
+/// task's folders, to nothing, or back to the folder being listed or one
+/// above it — a link into itself would otherwise open without end.
+fn link_kind(guard: &PathGuard, listed: &std::path::Path, link: &std::path::Path) -> EntryKind {
+    let Some(raw) = link.to_str() else {
+        return EntryKind::Symlink;
+    };
+    let Ok(target) = guard.resolve(raw) else {
+        return EntryKind::Symlink;
+    };
+    match std::fs::metadata(&target) {
+        Ok(md) if md.is_dir() => {
+            if listed.starts_with(&target) {
+                EntryKind::Symlink
+            } else {
+                EntryKind::Dir
+            }
+        }
+        Ok(_) => EntryKind::File,
+        Err(_) => EntryKind::Symlink,
+    }
+}
+
+/// List one level inside the task's folders. Dotfiles are left out; folders
+/// come first, then files, each kind in case-insensitive order and each
+/// capped on its own, so a folder full of subfolders still shows its files.
+/// Links are classified by [`link_kind`]. Sizes are read only for the files
+/// kept, from the entry's own path, so a name that is not valid UTF-8 still
+/// gets its size. An entry that cannot be read is counted rather than
+/// failing the listing or vanishing from it.
 fn list_within(guard: &PathGuard, raw: &str) -> AppResult<FolderListing> {
     let path = guard
         .resolve(raw)
         .map_err(|e| AppError::Message(e.to_string()))?;
     let read = std::fs::read_dir(&path).map_err(|e| AppError::Message(format!("{raw}: {e}")))?;
     let mut dirs: Vec<String> = Vec::new();
-    let mut files: Vec<(String, EntryKind)> = Vec::new();
-    for entry in read.flatten() {
+    let mut files: Vec<(String, EntryKind, std::path::PathBuf)> = Vec::new();
+    let mut unreadable = 0;
+    for entry in read {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
         let Ok(file_type) = entry.file_type() else {
+            unreadable += 1;
             continue;
         };
+        let real = entry.path();
         let kind = if file_type.is_symlink() {
-            let target = path.join(&name);
-            match guard
-                .resolve(&target.to_string_lossy())
-                .ok()
-                .and_then(|t| std::fs::metadata(t).ok())
-            {
-                Some(md) if md.is_dir() => EntryKind::Dir,
-                Some(_) => EntryKind::File,
-                None => EntryKind::Symlink,
-            }
+            link_kind(guard, &path, &real)
         } else if file_type.is_dir() {
             EntryKind::Dir
         } else {
@@ -1256,7 +1293,7 @@ fn list_within(guard: &PathGuard, raw: &str) -> AppResult<FolderListing> {
         };
         match kind {
             EntryKind::Dir => dirs.push(name),
-            other => files.push((name, other)),
+            other => files.push((name, other, real)),
         }
     }
     let by_name = |a: &str, b: &str| {
@@ -1278,9 +1315,9 @@ fn list_within(guard: &PathGuard, raw: &str) -> AppResult<FolderListing> {
             size: None,
         })
         .collect();
-    for (name, kind) in files {
+    for (name, kind, real) in files {
         let size = match kind {
-            EntryKind::File => std::fs::metadata(path.join(&name)).ok().map(|m| m.len()),
+            EntryKind::File => std::fs::metadata(&real).ok().map(|m| m.len()),
             _ => None,
         };
         entries.push(FolderEntry { name, kind, size });
@@ -1290,6 +1327,7 @@ fn list_within(guard: &PathGuard, raw: &str) -> AppResult<FolderListing> {
         entries,
         more_dirs,
         more_files,
+        unreadable,
     })
 }
 
@@ -1300,7 +1338,7 @@ pub async fn list_folder(
     path: String,
 ) -> AppResult<FolderListing> {
     let meta = state.sessions.load_meta(&session_id)?;
-    let guard = folder_guard(&state, &meta, &path)?;
+    let guard = rail_guard(&state, &meta, &path)?;
     tokio::task::spawn_blocking(move || list_within(&guard, &path))
         .await
         .map_err(join_err)?
@@ -1323,7 +1361,7 @@ fn reveal_target(guard: &PathGuard, raw: &str) -> AppResult<std::path::PathBuf> 
 #[tauri::command]
 pub fn reveal_path(state: State<'_, AppState>, session_id: String, path: String) -> AppResult<()> {
     let meta = state.sessions.load_meta(&session_id)?;
-    let guard = folder_guard(&state, &meta, &path)?;
+    let guard = rail_guard(&state, &meta, &path)?;
     let target = reveal_target(&guard, &path)?;
     tauri_plugin_opener::reveal_item_in_dir(&target).map_err(|e| AppError::Message(e.to_string()))
 }
@@ -1563,8 +1601,8 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn guard_for(root: &std::path::Path) -> PathGuard {
-        PathGuard::new([root.to_path_buf()]).unwrap()
+    fn guard_for(roots: &[&std::path::Path]) -> PathGuard {
+        PathGuard::new(roots.iter().map(|r| r.to_path_buf())).unwrap()
     }
 
     fn names(listing: &FolderListing) -> Vec<(&str, EntryKind, Option<u64>)> {
@@ -1586,7 +1624,7 @@ mod tests {
         std::fs::create_dir(root.join("alpha")).unwrap();
         std::fs::create_dir(root.join(".git")).unwrap();
 
-        let listing = list_within(&guard_for(root), root.to_str().unwrap()).unwrap();
+        let listing = list_within(&guard_for(&[root]), root.to_str().unwrap()).unwrap();
 
         assert_eq!(
             names(&listing),
@@ -1597,7 +1635,10 @@ mod tests {
                 ("b.txt", EntryKind::File, Some(1)),
             ]
         );
-        assert_eq!((listing.more_dirs, listing.more_files), (0, 0));
+        assert_eq!(
+            (listing.more_dirs, listing.more_files, listing.unreadable),
+            (0, 0, 0)
+        );
         assert_eq!(
             listing.path,
             std::fs::canonicalize(root).unwrap().to_string_lossy()
@@ -1614,7 +1655,7 @@ mod tests {
         }
         std::fs::write(tmp.path().join("README.md"), "r").unwrap();
         std::fs::write(tmp.path().join("summary.csv"), "s").unwrap();
-        let listing = list_within(&guard_for(tmp.path()), tmp.path().to_str().unwrap()).unwrap();
+        let listing = list_within(&guard_for(&[tmp.path()]), tmp.path().to_str().unwrap()).unwrap();
         assert_eq!(listing.entries.len(), LISTING_CAP + 2);
         assert_eq!(listing.more_dirs, 50);
         assert_eq!(listing.more_files, 0);
@@ -1630,21 +1671,24 @@ mod tests {
         for i in 0..(LISTING_CAP + 3) {
             std::fs::write(tmp.path().join(format!("f{i:04}.txt")), "").unwrap();
         }
-        let listing = list_within(&guard_for(tmp.path()), tmp.path().to_str().unwrap()).unwrap();
+        let listing = list_within(&guard_for(&[tmp.path()]), tmp.path().to_str().unwrap()).unwrap();
         assert_eq!(listing.entries.len(), LISTING_CAP);
         assert_eq!((listing.more_dirs, listing.more_files), (0, 3));
     }
 
-    /// Reviewer's cases: a link to a folder inside the task's folders is a
-    /// folder (its subtree reachable); a link to a file inside is a file
-    /// with the file's size; a link out of the folders is a link and
-    /// nothing more, and Reveal refuses it rather than following it.
+    /// Reviewers' cases across two rounds: a link to a folder inside the
+    /// task's folders is a folder and a link to a file is a file with the
+    /// file's size; a link out of the folders is a link and nothing more,
+    /// and Reveal refuses it rather than following it; a link back to the
+    /// listed folder or one above it is a dead end, never a folder that
+    /// opens into itself.
     #[test]
-    fn a_link_is_what_it_points_to_inside_the_folders_and_a_dead_end_outside() {
+    fn a_link_is_what_it_points_to_inside_the_folders_and_a_dead_end_otherwise() {
         let tmp = TempDir::new().unwrap();
         let inside = tmp.path().join("inside");
         let outside = tmp.path().join("outside");
         std::fs::create_dir_all(inside.join("2026-q3")).unwrap();
+        std::fs::create_dir_all(inside.join("sub")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(inside.join("2026-q3").join("notes.md"), "hello").unwrap();
         std::os::unix::fs::symlink(inside.join("2026-q3"), inside.join("current")).unwrap();
@@ -1652,7 +1696,9 @@ mod tests {
             .unwrap();
         std::os::unix::fs::symlink(&outside, inside.join("archive")).unwrap();
         std::os::unix::fs::symlink(inside.join("gone"), inside.join("dangling")).unwrap();
-        let guard = guard_for(&inside);
+        std::os::unix::fs::symlink(".", inside.join("loop")).unwrap();
+        std::os::unix::fs::symlink("..", inside.join("sub").join("up")).unwrap();
+        let guard = guard_for(&[&inside]);
 
         let listing = list_within(&guard, inside.to_str().unwrap()).unwrap();
         assert_eq!(
@@ -1660,9 +1706,11 @@ mod tests {
             vec![
                 ("2026-q3", EntryKind::Dir, None),
                 ("current", EntryKind::Dir, None),
+                ("sub", EntryKind::Dir, None),
                 ("archive", EntryKind::Symlink, None),
                 ("dangling", EntryKind::Symlink, None),
                 ("latest.md", EntryKind::File, Some(5)),
+                ("loop", EntryKind::Symlink, None),
             ]
         );
         let through = list_within(&guard, inside.join("current").to_str().unwrap()).unwrap();
@@ -1670,6 +1718,8 @@ mod tests {
             names(&through),
             vec![("notes.md", EntryKind::File, Some(5))]
         );
+        let sub = list_within(&guard, inside.join("sub").to_str().unwrap()).unwrap();
+        assert_eq!(names(&sub), vec![("up", EntryKind::Symlink, None)]);
 
         assert!(list_within(&guard, outside.to_str().unwrap()).is_err());
         assert!(list_within(&guard, inside.join("archive").to_str().unwrap()).is_err());
@@ -1686,22 +1736,74 @@ mod tests {
         assert!(reveal_target(&guard, inside.join("nothing-here").to_str().unwrap()).is_err());
     }
 
-    /// Reviewer's case: a path belongs to the folder it sits in, by
-    /// canonical prefix — never to a folder whose name merely starts the
-    /// same — so one folder's listing is judged by that folder alone.
+    /// Reviewer's cases: a link from one attached folder into another
+    /// opens, since the guard holds every usable folder; and a folder whose
+    /// stored path runs through a link is known by where it really is, so
+    /// the canonical paths the listing hands back stay inside it.
     #[test]
-    fn a_path_is_matched_to_its_own_folder_by_prefix() {
-        let grants = vec!["/Users/me/Reports".to_string(), "/Users/me/Rep".to_string()];
+    fn the_guard_spans_every_usable_folder_and_knows_each_by_its_real_path() {
+        let tmp = TempDir::new().unwrap();
+        let projects = tmp.path().join("projects");
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir_all(shared.join("data")).unwrap();
+        std::fs::create_dir_all(projects.join("src")).unwrap();
+        std::fs::write(shared.join("data").join("a.csv"), "1,2").unwrap();
+        std::os::unix::fs::symlink(shared.join("data"), projects.join("data")).unwrap();
+        std::os::unix::fs::symlink(&projects, tmp.path().join("alias")).unwrap();
+
+        let guard = guard_for(&[&tmp.path().join("alias"), &shared]);
+        let listing = list_within(&guard, tmp.path().join("alias").to_str().unwrap()).unwrap();
+        let canonical = std::fs::canonicalize(&projects).unwrap();
+        assert_eq!(listing.path, canonical.to_string_lossy());
         assert_eq!(
-            grant_for(&grants, "/Users/me/Reports"),
-            Some("/Users/me/Reports")
+            names(&listing),
+            vec![
+                ("data", EntryKind::Dir, None),
+                ("src", EntryKind::Dir, None)
+            ]
         );
+        let under = list_within(&guard, canonical.join("src").to_str().unwrap()).unwrap();
+        assert!(
+            under.entries.is_empty(),
+            "the real path is inside the guard"
+        );
+        let across = list_within(&guard, canonical.join("data").to_str().unwrap()).unwrap();
+        assert_eq!(names(&across), vec![("a.csv", EntryKind::File, Some(3))]);
+    }
+
+    /// Reviewer's case: the rail's guard is built from the folders that are
+    /// there and clear of the app's data; a stored folder that is not names
+    /// its own problem only when it is the one asked for.
+    #[test]
+    fn the_rail_reads_through_the_usable_folders_and_names_a_bad_one_only_when_asked_for() {
+        let tmp = TempDir::new().unwrap();
+        let data_root = tmp.path().join("data");
+        let ok = tmp.path().join("ok");
+        let gone = tmp.path().join("gone");
+        let inner = data_root.join("inner");
+        std::fs::create_dir_all(&ok).unwrap();
+        std::fs::create_dir_all(&inner).unwrap();
+        let data_root = std::fs::canonicalize(&data_root).unwrap();
+        let grants: Vec<String> = [&ok, &gone, &inner]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+
         assert_eq!(
-            grant_for(&grants, "/Users/me/Reports/2026/q3.md"),
-            Some("/Users/me/Reports")
+            usable_roots(&grants, &data_root),
+            vec![std::fs::canonicalize(&ok).unwrap()]
         );
-        assert_eq!(grant_for(&grants, "/Users/me/Rep/x"), Some("/Users/me/Rep"));
-        assert_eq!(grant_for(&grants, "/Users/me/Reportsx/y"), None);
-        assert_eq!(grant_for(&grants, "/Users/me"), None);
+        assert!(folder_problem(&grants, &data_root, &grants[0]).is_none());
+        assert!(
+            folder_problem(&grants, &data_root, &grants[1])
+                .unwrap()
+                .contains("no longer exists")
+        );
+        assert!(
+            folder_problem(&grants, &data_root, &grants[2])
+                .unwrap()
+                .contains("own data")
+        );
+        assert!(folder_problem(&grants, &data_root, "/elsewhere").is_none());
     }
 }

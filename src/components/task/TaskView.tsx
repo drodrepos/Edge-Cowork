@@ -414,190 +414,200 @@ export function TaskView({
 
       <div className="ec-task__body">
         <div className="ec-task__main">
-          <div
-            className="ec-task__scroll"
-            ref={scrollRef}
-            onScroll={() => {
-              const el = scrollRef.current;
-              if (!el) return;
-              followRef.current =
-                el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-            }}
-          >
+          <div className="ec-task__scrollwrap">
             <div
-              className={`ec-task__column${
-                items.length === 0 && !streaming
-                  ? " ec-task__column--empty"
-                  : ""
-              }`}
+              className={`ec-task__scroll${railShown && narrow ? " is-peeking" : ""}`}
+              ref={scrollRef}
+              onScroll={() => {
+                const el = scrollRef.current;
+                if (!el) return;
+                followRef.current =
+                  el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+              }}
             >
-              {session?.parent_session_id ? (
-                parent ? (
-                  <button
-                    className="ec-task__branched"
-                    onClick={() => onRevealTask(parent.id)}
-                  >
-                    <Icon as={GitBranch} size={12} />
-                    Branched from {parent.title}
-                  </button>
-                ) : (
-                  <p className="ec-task__branched">
-                    <Icon as={GitBranch} size={12} />
-                    Branched from a task that was deleted
-                  </p>
-                )
-              ) : null}
-
-              {shownItems.length === 0 && !streaming ? (
-                <EmptyState title="What should we work on?">
-                  {model ? null : (
-                    <button className="ec-task__setup" onClick={onOpenSettings}>
-                      Add a model in Settings to get started
+              <div
+                className={`ec-task__column${
+                  items.length === 0 && !streaming
+                    ? " ec-task__column--empty"
+                    : ""
+                }`}
+              >
+                {session?.parent_session_id ? (
+                  parent ? (
+                    <button
+                      className="ec-task__branched"
+                      onClick={() => onRevealTask(parent.id)}
+                    >
+                      <Icon as={GitBranch} size={12} />
+                      Branched from {parent.title}
                     </button>
-                  )}
-                </EmptyState>
-              ) : null}
+                  ) : (
+                    <p className="ec-task__branched">
+                      <Icon as={GitBranch} size={12} />
+                      Branched from a task that was deleted
+                    </p>
+                  )
+                ) : null}
 
-              {settledItems.map((item) =>
-                item.kind === "user" ? (
-                  <UserMessage key={item.key} item={item} />
-                ) : (
-                  // Same group/tools structure as user messages on purpose: the
-                  // copy control's reveal CSS then has one branch, not two that
-                  // must be kept in sync.
-                  <div key={item.key} className="ec-msg-group">
-                    <div className="ec-msg ec-msg--assistant">
-                      {item.thinking ? (
-                        <ThinkingDisclosure
-                          text={item.thinking}
-                          ms={item.thinkingMs}
-                        />
-                      ) : null}
-                      {item.actions?.length ? (
-                        <ActionList actions={item.actions} />
-                      ) : null}
-                      {item.text ? (
-                        <div className="ec-prose selectable">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
-                            {item.text}
-                          </ReactMarkdown>
-                        </div>
-                      ) : null}
-                      {item.interrupted ? (
-                        <span className="ec-msg__note">Stopped</span>
-                      ) : null}
-                    </div>
-                    {/* Copy takes the reply as written — markdown, not the
+                {shownItems.length === 0 && !streaming ? (
+                  <EmptyState title="What should we work on?">
+                    {model ? null : (
+                      <button
+                        className="ec-task__setup"
+                        onClick={onOpenSettings}
+                      >
+                        Add a model in Settings to get started
+                      </button>
+                    )}
+                  </EmptyState>
+                ) : null}
+
+                {settledItems.map((item) =>
+                  item.kind === "user" ? (
+                    <UserMessage key={item.key} item={item} />
+                  ) : (
+                    // Same group/tools structure as user messages on purpose: the
+                    // copy control's reveal CSS then has one branch, not two that
+                    // must be kept in sync.
+                    <div key={item.key} className="ec-msg-group">
+                      <div className="ec-msg ec-msg--assistant">
+                        {item.thinking ? (
+                          <ThinkingDisclosure
+                            text={item.thinking}
+                            ms={item.thinkingMs}
+                          />
+                        ) : null}
+                        {item.actions?.length ? (
+                          <ActionList actions={item.actions} />
+                        ) : null}
+                        {item.text ? (
+                          <div className="ec-prose selectable">
+                            <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
+                              {item.text}
+                            </ReactMarkdown>
+                          </div>
+                        ) : null}
+                        {item.interrupted ? (
+                          <span className="ec-msg__note">Stopped</span>
+                        ) : null}
+                      </div>
+                      {/* Copy takes the reply as written — markdown, not the
                     render. Branch appears only on a COMPLETED reply
                     (isBranchPoint): an action turn is mid-exchange, and a
                     cut there leaves the child hanging on a dangling step
                     — same shape as the user-message cuts ruled out in the
                     same live run (2026-08-23). Action rows are the app's
                     own receipts: no copy, no branch, no tools row. */}
-                    {item.text ? (
-                      <div className="ec-msg__tools">
-                        <CopyButton text={item.text} label="Copy the reply" />
-                        {isBranchPoint(item) ? (
-                          <BranchButton
-                            onClick={() => openBranchDialog(item.key)}
-                          />
-                        ) : null}
-                      </div>
-                    ) : null}
+                      {item.text ? (
+                        <div className="ec-msg__tools">
+                          <CopyButton text={item.text} label="Copy the reply" />
+                          {isBranchPoint(item) ? (
+                            <BranchButton
+                              onClick={() => openBranchDialog(item.key)}
+                            />
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ),
+                )}
+
+                {freshLive.length ? <ActionList actions={freshLive} /> : null}
+
+                {pendingApproval ? (
+                  <ApprovalCard
+                    request={pendingApproval}
+                    folders={session?.session_grants ?? []}
+                    onRespond={(approved, options) =>
+                      // The id is bound at render time: a click that races a card
+                      // swap answers the card the user SAW, and the engine
+                      // rejects it as stale rather than acting on the new one.
+                      void respondToApproval(
+                        pendingApproval.requestId,
+                        approved,
+                        options,
+                      )
+                    }
+                  />
+                ) : null}
+
+                {pendingQuestions ? (
+                  <QuestionCard
+                    request={pendingQuestions.questions}
+                    onAnswer={(answers) =>
+                      // The WHOLE card is bound at render time — not just the
+                      // id, which models reuse: the submit attests exactly the
+                      // questions the user answered, and both the store and
+                      // the engine reject anything else as stale.
+                      void answer(pendingQuestions, answers)
+                    }
+                  />
+                ) : null}
+
+                {composer.continue ? (
+                  // The app was closed partway through an action the log still
+                  // holds open — an approved action, a denial whose result never
+                  // landed, a question this view cannot draw. The log cannot say
+                  // what happened, so no card is redrawn; continuing lets the
+                  // engine find out and ask again if it must. One sentence that
+                  // is true in every case.
+                  <Notice
+                    text="The task was interrupted before it could finish. Continue to pick up where it left off."
+                    action="Continue"
+                    onAction={() => void continueRun()}
+                  />
+                ) : null}
+
+                {needsCardReload(status, pendingApproval, pendingQuestions) ? (
+                  // Parked, but the card could not be loaded (a lost live event
+                  // plus a failed transcript read). The card is safe in the log;
+                  // never redraw a consumed one — offer the honest reload
+                  // instead of a silent empty view.
+                  <Notice
+                    text="The task is waiting for your input, but the card couldn't be loaded."
+                    action="Reload the card"
+                    onAction={() => void reloadCard()}
+                  />
+                ) : null}
+
+                {streaming ? (
+                  <div className="ec-msg ec-msg--assistant">
+                    <div className="ec-prose selectable">
+                      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
+                        {streaming}
+                      </ReactMarkdown>
+                    </div>
                   </div>
-                ),
-              )}
+                ) : null}
 
-              {freshLive.length ? <ActionList actions={freshLive} /> : null}
+                {activity ? (
+                  <p className="ec-task__working">{activity}</p>
+                ) : null}
 
-              {pendingApproval ? (
-                <ApprovalCard
-                  request={pendingApproval}
-                  folders={session?.session_grants ?? []}
-                  onRespond={(approved, options) =>
-                    // The id is bound at render time: a click that races a card
-                    // swap answers the card the user SAW, and the engine
-                    // rejects it as stale rather than acting on the new one.
-                    void respondToApproval(
-                      pendingApproval.requestId,
-                      approved,
-                      options,
-                    )
-                  }
-                />
-              ) : null}
+                {waitingItems.map((item) => (
+                  <UserMessage key={item.key} item={item} />
+                ))}
 
-              {pendingQuestions ? (
-                <QuestionCard
-                  request={pendingQuestions.questions}
-                  onAnswer={(answers) =>
-                    // The WHOLE card is bound at render time — not just the
-                    // id, which models reuse: the submit attests exactly the
-                    // questions the user answered, and both the store and
-                    // the engine reject anything else as stale.
-                    void answer(pendingQuestions, answers)
-                  }
-                />
-              ) : null}
+                {lastRun && !running ? (
+                  <p className="ec-task__receipt tabular">
+                    Worked for {formatDuration(lastRun.durationMs)}
+                    {lastRun.actionCount > 0
+                      ? ` · ${lastRun.actionCount} action${lastRun.actionCount === 1 ? "" : "s"}`
+                      : ""}
+                  </p>
+                ) : null}
 
-              {composer.continue ? (
-                // The app was closed partway through an action the log still
-                // holds open — an approved action, a denial whose result never
-                // landed, a question this view cannot draw. The log cannot say
-                // what happened, so no card is redrawn; continuing lets the
-                // engine find out and ask again if it must. One sentence that
-                // is true in every case.
-                <Notice
-                  text="The task was interrupted before it could finish. Continue to pick up where it left off."
-                  action="Continue"
-                  onAction={() => void continueRun()}
-                />
-              ) : null}
-
-              {needsCardReload(status, pendingApproval, pendingQuestions) ? (
-                // Parked, but the card could not be loaded (a lost live event
-                // plus a failed transcript read). The card is safe in the log;
-                // never redraw a consumed one — offer the honest reload
-                // instead of a silent empty view.
-                <Notice
-                  text="The task is waiting for your input, but the card couldn't be loaded."
-                  action="Reload the card"
-                  onAction={() => void reloadCard()}
-                />
-              ) : null}
-
-              {streaming ? (
-                <div className="ec-msg ec-msg--assistant">
-                  <div className="ec-prose selectable">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
-                      {streaming}
-                    </ReactMarkdown>
-                  </div>
-                </div>
-              ) : null}
-
-              {activity ? <p className="ec-task__working">{activity}</p> : null}
-
-              {waitingItems.map((item) => (
-                <UserMessage key={item.key} item={item} />
-              ))}
-
-              {lastRun && !running ? (
-                <p className="ec-task__receipt tabular">
-                  Worked for {formatDuration(lastRun.durationMs)}
-                  {lastRun.actionCount > 0
-                    ? ` · ${lastRun.actionCount} action${lastRun.actionCount === 1 ? "" : "s"}`
-                    : ""}
-                </p>
-              ) : null}
-
-              {error ? (
-                <p className="ec-task__error">
-                  <X size={14} strokeWidth={1.75} />
-                  {error}
-                </p>
-              ) : null}
+                {error ? (
+                  <p className="ec-task__error">
+                    <X size={14} strokeWidth={1.75} />
+                    {error}
+                  </p>
+                ) : null}
+              </div>
             </div>
+            {railShown && narrow ? (
+              <RightRail sessionId={sessionId} over />
+            ) : null}
           </div>
 
           <div className="ec-composer">
@@ -684,7 +694,9 @@ export function TaskView({
             </div>
           </div>
         </div>
-        {railShown ? <RightRail sessionId={sessionId} over={narrow} /> : null}
+        {railShown && !narrow ? (
+          <RightRail sessionId={sessionId} over={false} />
+        ) : null}
       </div>
 
       {branching ? (

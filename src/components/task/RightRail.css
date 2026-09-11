@@ -3,7 +3,7 @@
    apart from opening things elsewhere (Finder, the browser). Like the
    sidebar it grows with the window, within limits. */
 .ec-rail {
-  width: clamp(264px, 21vw, 440px);
+  width: var(--rail-width);
   flex-shrink: 0;
   overflow-y: auto;
   padding: var(--s3) var(--s4) var(--s5);
@@ -226,8 +226,9 @@
 }
 
 /* When the window is too narrow for the rail beside the conversation, it
-   opens over the conversation instead, on the toggle's word, and closes
-   the same way. */
+   opens over the conversation's scroll area instead, on the toggle's word,
+   and closes the same way. Only the scroll area: the conversation pads
+   itself to make room, and the composer is never under it. */
 .ec-rail--over {
   position: absolute;
   top: 0;
@@ -236,4 +237,9 @@
   z-index: 5;
   background: var(--bg-surface);
   box-shadow: var(--shadow-popover);
+}
+
+/* A listing whose re-read failed: still there to be seen, not to be used. */
+.ec-rail__tree.is-stale {
+  opacity: 0.45;
 }
