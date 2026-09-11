@@ -2288,6 +2288,50 @@ async fn crash_window_denied_completes_the_record() {
 }
 
 #[tokio::test]
+async fn a_page_the_model_read_is_named_as_a_source_after_its_row_settles() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("s1", "web_search", &json!({"query": "cocoa"})),
+            MockTurn::tool_call("f1", "web_fetch", &json!({"url": "https://example.com/a"})),
+            MockTurn::text("Done."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.reload_full(PermissionMode::AskToMakeChanges, "", web_registry(), false);
+
+    h.rt.send_message("read that").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    let events = h.drain_events();
+    let sources: Vec<(&str, &str)> = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Source { url, title } => Some((url.as_str(), title.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        vec![("https://example.com/a", "Cocoa report")],
+        "a search is not a source; the page read is, once"
+    );
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "f1"))
+        .unwrap();
+    let named = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::Source { .. }))
+        .unwrap();
+    assert!(
+        finished < named,
+        "the row settles before the source is named"
+    );
+    h.assert_no_rejections().await;
+}
+
+#[tokio::test]
 async fn update_plan_renders_progress_and_never_parks() {
     let plan = json!({
         "steps": [

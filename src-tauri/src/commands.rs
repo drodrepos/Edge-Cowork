@@ -59,6 +59,34 @@ fn validate_working_folder(state: &State<'_, AppState>, path: &str) -> AppResult
     Ok(canonical.to_string_lossy().into_owned())
 }
 
+/// The task's sandbox is exactly the folders the user attached to it —
+/// for its runs and for the rail's tree alike. A folder that has vanished
+/// since (moved, renamed, volume ejected) fails loudly by name: silently
+/// narrowing scope would leave the model believing it still has access
+/// the sandbox no longer gives it. Re-checked at every use, not only at
+/// grant time: the boundary this sandbox is made of must never be inside
+/// it.
+fn task_guard(state: &State<'_, AppState>, meta: &SessionMeta) -> AppResult<PathGuard> {
+    for folder in &meta.session_grants {
+        if !std::path::Path::new(folder).is_dir() {
+            return Err(AppError::Message(format!(
+                "A working folder for this task no longer exists: {folder}. \
+                 Restore it, or remove it from the task's folders."
+            )));
+        }
+        let canonical = std::fs::canonicalize(folder)
+            .map_err(|e| AppError::Message(format!("“{folder}” can't be used: {e}")))?;
+        if overlaps_data_root(state, &canonical)? {
+            return Err(AppError::Message(format!(
+                "A working folder for this task contains Edge Cowork's own data: {folder}. \
+                 Remove it from the task's folders — and from its project, if it came from one."
+            )));
+        }
+    }
+    PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
+        .map_err(|e| AppError::Message(e.to_string()))
+}
+
 /// Whether `canonical` contains, or is inside, the app's own data root.
 /// Checked when a folder is granted AND at every run (`build_runtime`):
 /// a grant that was fine when it was made can contain the data root
@@ -464,11 +492,16 @@ async fn drive(
     // Forward engine events as they arrive rather than batching at the end —
     // the transcript streams. What the run showed on its way (the last card's
     // tier, an error) comes back with the forwarder for the notification.
+    let rows = app.clone();
     let forwarder = tokio::spawn(async move {
         let mut seen = notify::Seen::default();
         while let Some(event) = rx.recv().await {
             seen.note(&event);
+            let status_written = matches!(event, AgentEvent::TaskState { .. });
             let _ = on_event.send(event);
+            if status_written {
+                notify::rows_changed(&rows);
+            }
         }
         seen
     });
@@ -591,30 +624,7 @@ fn build_runtime(
         None
     };
 
-    // The task's sandbox is exactly the folders the user attached to it. A
-    // folder that has vanished since (moved, renamed, volume ejected) fails
-    // loudly by name — silently narrowing scope would leave the model
-    // believing it still has access the sandbox no longer gives it.
-    for folder in &meta.session_grants {
-        if !std::path::Path::new(folder).is_dir() {
-            return Err(AppError::Message(format!(
-                "A working folder for this task no longer exists: {folder}. \
-                 Restore it, or remove it from the task's folders."
-            )));
-        }
-        // Re-checked at every run, not only at grant time: the boundary
-        // this sandbox is made of must never be inside it.
-        let canonical = std::fs::canonicalize(folder)
-            .map_err(|e| AppError::Message(format!("“{folder}” can't be used: {e}")))?;
-        if overlaps_data_root(state, &canonical)? {
-            return Err(AppError::Message(format!(
-                "A working folder for this task contains Edge Cowork's own data: {folder}. \
-                 Remove it from the task's folders — and from its project, if it came from one."
-            )));
-        }
-    }
-    let guard = PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
-        .map_err(|e| AppError::Message(e.to_string()))?;
+    let guard = task_guard(state, &meta)?;
     // Clone-before-first-mutation backups live and die with the session.
     let backup = Arc::new(BackupStore::new(
         state.root.session_dir(session_id),
@@ -1118,6 +1128,125 @@ pub fn detach_folder(
         .map_err(Into::into)
 }
 
+// -------------------------------------------------------------- rail
+
+#[tauri::command]
+pub fn set_rail_open(state: State<'_, AppState>, open: bool) -> AppResult<()> {
+    state.update_settings(|s| s.rail_open = open)
+}
+
+/// One level of a task's working folder, for the rail's tree.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderListing {
+    pub path: String,
+    pub entries: Vec<FolderEntry>,
+    /// How many entries the cap left out.
+    pub more: usize,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderEntry {
+    pub name: String,
+    pub kind: EntryKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum EntryKind {
+    Dir,
+    File,
+    Symlink,
+}
+
+/// The rail lists a folder to be glanced at, not searched: past this many
+/// entries it says how many more there are.
+pub const LISTING_CAP: usize = 200;
+
+/// List one level inside the task's folders. The guard is the run's
+/// own, so a symlink out of the folders is refused here as it would be
+/// for the model; dotfiles are left out; folders come first, then names
+/// in case-insensitive order.
+fn list_within(guard: &PathGuard, raw: &str) -> AppResult<FolderListing> {
+    let path = guard
+        .resolve(raw)
+        .map_err(|e| AppError::Message(e.to_string()))?;
+    let read = std::fs::read_dir(&path).map_err(|e| AppError::Message(format!("{raw}: {e}")))?;
+    let mut entries = Vec::new();
+    for entry in read {
+        let entry = entry.map_err(|e| AppError::Message(e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .map_err(|e| AppError::Message(e.to_string()))?;
+        let (kind, size) = if file_type.is_symlink() {
+            (EntryKind::Symlink, None)
+        } else if file_type.is_dir() {
+            (EntryKind::Dir, None)
+        } else {
+            (EntryKind::File, entry.metadata().ok().map(|m| m.len()))
+        };
+        entries.push(FolderEntry { name, kind, size });
+    }
+    entries.sort_by(|a, b| {
+        (a.kind != EntryKind::Dir)
+            .cmp(&(b.kind != EntryKind::Dir))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    let more = entries.len().saturating_sub(LISTING_CAP);
+    entries.truncate(LISTING_CAP);
+    Ok(FolderListing {
+        path: path.to_string_lossy().into_owned(),
+        entries,
+        more,
+    })
+}
+
+#[tauri::command]
+pub async fn list_folder(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> AppResult<FolderListing> {
+    let meta = state.sessions.load_meta(&session_id)?;
+    let guard = task_guard(&state, &meta)?;
+    tokio::task::spawn_blocking(move || list_within(&guard, &path))
+        .await
+        .map_err(join_err)?
+}
+
+/// Select an entry of the task's folders in Finder. Same guard as the
+/// listing: nothing outside the task's folders can be reached from here.
+#[tauri::command]
+pub fn reveal_path(state: State<'_, AppState>, session_id: String, path: String) -> AppResult<()> {
+    let meta = state.sessions.load_meta(&session_id)?;
+    let guard = task_guard(&state, &meta)?;
+    let entry = guard
+        .resolve_entry(&path)
+        .map_err(|e| AppError::Message(e.to_string()))?;
+    tauri_plugin_opener::reveal_item_in_dir(&entry).map_err(|e| AppError::Message(e.to_string()))
+}
+
+/// Open one of the task's sources in the browser. Only web addresses:
+/// the sources list is built from page reads, but the rule holds here
+/// regardless of what the caller passes.
+#[tauri::command]
+pub fn open_web_page(url: String) -> AppResult<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err(AppError::Message(
+            "Only web addresses can be opened from here.".into(),
+        ));
+    }
+    tauri_plugin_opener::open_url(&url, None::<&str>).map_err(|e| AppError::Message(e.to_string()))
+}
+
 #[tauri::command]
 pub fn save_model_config(
     state: State<'_, AppState>,
@@ -1333,4 +1462,80 @@ pub async fn add_custom_endpoint(
         }
         s.custom_endpoints.clone()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn guard_for(root: &std::path::Path) -> PathGuard {
+        PathGuard::new([root.to_path_buf()]).unwrap()
+    }
+
+    #[test]
+    fn a_listing_hides_dotfiles_and_puts_folders_first_in_case_insensitive_order() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("b.txt"), "b").unwrap();
+        std::fs::write(root.join("A.txt"), "aa").unwrap();
+        std::fs::write(root.join(".hidden"), "").unwrap();
+        std::fs::create_dir(root.join("zeta")).unwrap();
+        std::fs::create_dir(root.join("alpha")).unwrap();
+        std::fs::create_dir(root.join(".git")).unwrap();
+
+        let listing = list_within(&guard_for(root), root.to_str().unwrap()).unwrap();
+
+        let entries: Vec<(&str, EntryKind, Option<u64>)> = listing
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.size))
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                ("alpha", EntryKind::Dir, None),
+                ("zeta", EntryKind::Dir, None),
+                ("A.txt", EntryKind::File, Some(2)),
+                ("b.txt", EntryKind::File, Some(1)),
+            ]
+        );
+        assert_eq!(listing.more, 0);
+        assert_eq!(
+            listing.path,
+            std::fs::canonicalize(root).unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn a_listing_stops_at_the_cap_and_says_how_many_more() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..(LISTING_CAP + 3) {
+            std::fs::write(tmp.path().join(format!("f{i:04}.txt")), "").unwrap();
+        }
+        let listing = list_within(&guard_for(tmp.path()), tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(listing.entries.len(), LISTING_CAP);
+        assert_eq!(listing.more, 3);
+    }
+
+    #[test]
+    fn a_listing_refuses_paths_outside_the_task_folders_including_through_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let inside = tmp.path().join("inside");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+        let guard = guard_for(&inside);
+
+        assert!(list_within(&guard, outside.to_str().unwrap()).is_err());
+        assert!(list_within(&guard, inside.join("link").to_str().unwrap()).is_err());
+        assert!(list_within(&guard, "../inside").is_err());
+        let ok = list_within(&guard, inside.to_str().unwrap()).unwrap();
+        assert_eq!(
+            ok.entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            vec![EntryKind::Symlink],
+            "the link is listed as what it is, and never followed"
+        );
+    }
 }

@@ -97,6 +97,20 @@ export interface Transcript {
   waiting: boolean;
 }
 
+/** One level of a working folder, as the host lists it for the rail:
+    dotfiles left out, folders first, capped with a count of the rest. */
+export interface FolderListing {
+  path: string;
+  entries: FolderEntry[];
+  more: number;
+}
+
+export interface FolderEntry {
+  name: string;
+  kind: "dir" | "file" | "symlink";
+  size?: number;
+}
+
 /** What a send hands back: the entry's id, and whether the message is
     queued — behind a run live in the backend, or behind a parked card —
     rather than the start of a run. Only a fresh message is driven. */
@@ -133,10 +147,7 @@ export interface BackupStats {
 /** Where macOS stands on notifications from this app. `unavailable` is a
     run outside an app bundle (the dev binary), where macOS delivers none. */
 export type NotificationPermission =
-  | "granted"
-  | "denied"
-  | "undetermined"
-  | "unavailable";
+  "granted" | "denied" | "undetermined" | "unavailable";
 
 /** The user clicked a notification: open this task. */
 export interface OpenTask {

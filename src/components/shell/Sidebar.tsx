@@ -9,7 +9,6 @@ import {
   Settings,
   User,
 } from "lucide-react";
-import * as api from "@/ipc/commands";
 import type { SessionMeta } from "@/ipc/types";
 import {
   filterSessions,
@@ -326,20 +325,6 @@ export function Sidebar({
                         }}
                       >
                         Rename
-                      </Menu.Item>
-                      <Menu.Item
-                        className="ec-menu__item"
-                        onSelect={() => {
-                          selectedRef.current = true;
-                          // Restore is Finder-level by design: copy the file
-                          // back out of the folder this opens. A failure must
-                          // say so — a silent no-op reads as "backups gone".
-                          void api
-                            .revealBackups(session.id)
-                            .catch((e) => setError(String(e)));
-                        }}
-                      >
-                        Show file backups
                       </Menu.Item>
                       <Menu.Item
                         className="ec-menu__item is-danger"

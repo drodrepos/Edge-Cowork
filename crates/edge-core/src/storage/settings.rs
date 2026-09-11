@@ -154,6 +154,10 @@ pub struct AppSettings {
     pub last_search_provider_id: Option<String>,
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Whether the task view shows its details rail; the toggle in the
+    /// task header remembers its last state here.
+    #[serde(default = "default_true")]
+    pub rail_open: bool,
     /// True once first-run setup has been completed.
     #[serde(default)]
     pub onboarded: bool,
@@ -179,6 +183,7 @@ impl Default for AppSettings {
             search_providers: Vec::new(),
             last_search_provider_id: None,
             notifications: true,
+            rail_open: true,
             onboarded: false,
         }
     }
@@ -435,6 +440,7 @@ mod tests {
         assert!(s.search_providers.is_empty());
         assert_eq!(s.last_search_provider_id, None);
         assert!(s.notifications, "the toggle is on until turned off");
+        assert!(s.rail_open, "the details rail is open until closed");
         assert!(s.onboarded);
     }
 

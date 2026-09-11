@@ -63,6 +63,28 @@
   flex-shrink: 0;
   color: var(--text-tertiary);
 }
+.ec-task__railtoggle {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-tertiary);
+}
+.ec-task__railtoggle.is-on {
+  color: var(--text-secondary);
+}
+
+/* The conversation and the details rail side by side, under the one
+   drag strip. */
+.ec-task__body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+.ec-task__main {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
 
 .ec-task__scroll {
   display: flex;
@@ -443,6 +465,7 @@ button.ec-task__branched:hover {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   height: 26px;
   padding: 0 8px;
   border-radius: var(--r-chip);
@@ -455,6 +478,7 @@ button.ec-task__branched:hover {
 }
 /* Folder names come from the user's disk and can be arbitrarily long. */
 .ec-composer__chip-label {
+  min-width: 0;
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -468,6 +492,7 @@ button.ec-task__branched:hover {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 30px;
   height: 30px;
   border-radius: var(--r-pill);

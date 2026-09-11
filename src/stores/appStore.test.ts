@@ -735,6 +735,7 @@ describe("setPermissionMode", () => {
         search_providers: [],
         last_search_provider_id: null,
         notifications: true,
+        rail_open: true,
         onboarded: true,
       },
     });

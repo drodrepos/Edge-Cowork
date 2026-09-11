@@ -57,6 +57,12 @@ pub enum AgentEvent {
         status: ToolResultStatus,
         summary: String,
     },
+    /// A web page the model read in full, as the page reported itself:
+    /// the rail's sources list grows by these while the run works.
+    Source {
+        url: String,
+        title: String,
+    },
     PermissionRequest {
         request_id: String,
         call_id: String,
@@ -162,6 +168,13 @@ mod tests {
                     summary: "Read a.txt".into(),
                 },
                 r#"{"type":"toolFinished","callId":"c1","status":"ok","summary":"Read a.txt"}"#,
+            ),
+            (
+                AgentEvent::Source {
+                    url: "https://example.com/a".into(),
+                    title: "A page".into(),
+                },
+                r#"{"type":"source","url":"https://example.com/a","title":"A page"}"#,
             ),
             (
                 AgentEvent::TaskState {

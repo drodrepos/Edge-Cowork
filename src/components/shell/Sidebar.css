@@ -1,10 +1,12 @@
 /* The sidebar lives directly on the desk — no panel of its own, no border.
    Rows and buttons sit on the backdrop the way a native macOS sidebar sits
-   on its window tint. */
+   on its window tint. It grows with the window, within limits: the
+   conversation keeps its reading measure, so a wider window goes to the
+   panels and their truncated titles rather than to margin. */
 .ec-sidebar {
   display: flex;
   flex-direction: column;
-  width: 264px;
+  width: clamp(264px, 18vw, 380px);
   flex-shrink: 0;
   padding: 0 var(--s3) var(--s2) var(--s1);
   background: transparent;

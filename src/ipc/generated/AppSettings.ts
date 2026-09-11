@@ -23,6 +23,11 @@ custom_endpoints: Array<string>, search_providers: Array<SearchProviderConfig>,
  */
 last_search_provider_id: string | null, notifications: boolean, 
 /**
+ * Whether the task view shows its details rail; the toggle in the
+ * task header remembers its last state here.
+ */
+rail_open: boolean, 
+/**
  * True once first-run setup has been completed.
  */
 onboarded: boolean, };

@@ -57,6 +57,8 @@ interface AppStore {
   bootstrap: () => Promise<string | null>;
   setAppearance: (appearance: Appearance) => Promise<void>;
   setNotifications: (enabled: boolean) => Promise<void>;
+  /** The task view's details rail, remembered across launches. */
+  setRailOpen: (open: boolean) => Promise<void>;
   refreshSessions: () => Promise<void>;
   /** New task, in a project when one is given (its folders seed the task). */
   createSession: (projectId?: string) => Promise<SessionMeta>;
@@ -150,6 +152,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     await api.setNotifications(enabled);
     const settings = get().settings;
     if (settings) set({ settings: { ...settings, notifications: enabled } });
+  },
+
+  setRailOpen: async (open) => {
+    await api.setRailOpen(open);
+    const settings = get().settings;
+    if (settings) set({ settings: { ...settings, rail_open: open } });
   },
 
   /**
@@ -437,8 +445,8 @@ function scheduleRefresh() {
   drainRefresh();
 }
 
-/** A run of a task the view is not showing ended in the backend: its row
-    changes (status, order, title), so the list is re-read. */
+/** A task's row changed in the backend — a status the engine wrote, a
+    run's end — so the list is re-read, after the write. */
 export function refreshSessionsSoon() {
   scheduleRefresh();
 }

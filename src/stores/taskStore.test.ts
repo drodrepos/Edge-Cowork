@@ -340,7 +340,7 @@ describe("toItems", () => {
     ]);
 
     const actions = items[0].actions ?? [];
-    expect(actions[0].note).toBe("the request was malformed");
+    expect(actions[0].note).toBe("the model's request was malformed");
     // An unknown type still reads as a failure rather than as undefined.
     expect(actions[1].note).toBe("failed");
   });
@@ -3931,5 +3931,198 @@ describe("answeredThrough", () => {
   it("takes nothing for a marker it cannot find, and returns the same list", () => {
     expect(answeredThrough(items, "u9")).toBe(items);
     expect(answeredThrough(items, null)).toBe(items);
+  });
+});
+
+describe("the details rail", () => {
+  const plan = {
+    steps: [
+      { title: "Read the folder", status: "active" },
+      { title: "Write the summary", status: "pending" },
+    ],
+    note: "starting",
+  };
+  const planStep = (
+    id: string,
+    callId: string,
+    text: string | null = null,
+  ): SessionEntry => ({
+    t: "assistant",
+    id,
+    ts: 2,
+    content: text,
+    tool_calls: [{ id: callId, name: "update_plan", arguments: plan }],
+    model: "m",
+    interrupted: false,
+  });
+
+  it("keeps plan calls out of the action rows, and a step made of one alone off the transcript", () => {
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+        planStep("a1", "p1"),
+        toolResult("p1", "update_plan"),
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 3,
+          content: "Reading.",
+          tool_calls: [
+            { id: "c1", name: "read_file", arguments: { path: "/g/a.txt" } },
+            { id: "p2", name: "update_plan", arguments: plan },
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("c1", "read_file"),
+        toolResult("p2", "update_plan"),
+      ],
+      {},
+    );
+    expect(items.map((i) => i.key)).toEqual(["u1", "a2"]);
+    expect(items[1].actions?.map((a) => a.callId)).toEqual(["c1"]);
+  });
+
+  it("shows the plan live, keeps it over a read that predates its result, and reads it back on reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("plan it");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    expect(useTaskStore.getState().plan).toBeNull();
+
+    emit({ type: "progress", steps: plan.steps as never, note: "starting" });
+    expect(useTaskStore.getState().plan).toEqual(plan);
+
+    const user: SessionEntry = {
+      t: "user",
+      id: "u1",
+      ts: 1,
+      content: "plan it",
+      queued: false,
+    };
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([user, planStep("a1", "p1")]),
+    );
+    await useTaskStore.getState().reloadCard();
+    expect(useTaskStore.getState().plan).toEqual(plan);
+
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([user, planStep("a1", "p1"), toolResult("p1", "update_plan")]),
+    );
+    run.resolve("idle");
+    await sending;
+    expect(useTaskStore.getState().plan).toEqual(plan);
+
+    useTaskStore.getState().clear();
+    expect(useTaskStore.getState().plan).toBeNull();
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().plan).toEqual(plan);
+  });
+
+  it("lists a page read once as it happens, merges the log's reads at the end, and ticks for the folders", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("read");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    const tick = useTaskStore.getState().filesTick;
+
+    emit({
+      type: "toolStarted",
+      callId: "f1",
+      tool: "web_fetch",
+      summary: "Read a.test",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "f1",
+      status: "ok",
+      summary: "Read a.test",
+    });
+    emit({ type: "source", url: "https://a.test/1", title: "One" });
+    emit({ type: "source", url: "https://a.test/1", title: "One again" });
+    expect(useTaskStore.getState().sources).toEqual([
+      { url: "https://a.test/1", title: "One" },
+    ]);
+    expect(useTaskStore.getState().filesTick).toBe(tick + 1);
+
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "read", queued: false },
+        {
+          t: "assistant",
+          id: "a1",
+          ts: 2,
+          content: null,
+          tool_calls: [
+            { id: "f1", name: "web_fetch", arguments: {} },
+            { id: "f2", name: "web_fetch", arguments: {} },
+          ],
+          model: "m",
+          interrupted: false,
+        },
+        toolResult("f1", "web_fetch", "ok", {
+          url: "https://a.test/1",
+          title: "One",
+        }),
+        toolResult("f2", "web_fetch", "ok", {
+          url: "https://b.test/2",
+          title: "Two",
+        }),
+      ]),
+    );
+    run.resolve("idle");
+    await sending;
+    expect(useTaskStore.getState().sources).toEqual([
+      { url: "https://a.test/1", title: "One" },
+      { url: "https://b.test/2", title: "Two" },
+    ]);
+    expect(useTaskStore.getState().filesTick).toBe(tick + 2);
+  });
+
+  it("shows a working task's plan and sources from its record when reopened mid-run", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("go");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "progress", steps: plan.steps as never, note: "starting" });
+    emit({ type: "source", url: "https://a.test/1", title: "One" });
+
+    await useTaskStore.getState().open("B");
+    expect(useTaskStore.getState().plan).toBeNull();
+    expect(useTaskStore.getState().sources).toEqual([]);
+
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+      ]),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().plan).toEqual(plan);
+    expect(useTaskStore.getState().sources).toEqual([
+      { url: "https://a.test/1", title: "One" },
+    ]);
+    run.resolve("idle");
+    await sending;
   });
 });

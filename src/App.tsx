@@ -45,7 +45,7 @@ export default function App() {
   const revealRef = useRef<(id: string) => Promise<void>>(async () => {});
   useEffect(() => {
     const subscriptions = [
-      api.onTaskEnded(() => refreshSessionsSoon()),
+      api.onTaskChanged(() => refreshSessionsSoon()),
       api.onOpenTask(({ sessionId }) => void revealRef.current(sessionId)),
     ];
     return () => {

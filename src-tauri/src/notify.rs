@@ -324,6 +324,14 @@ fn in_view(app: &AppHandle) -> bool {
     active && shown
 }
 
+/// A task's row changed on disk — its status, and with it its order and
+/// mark. Fired after every status the engine writes, and at every
+/// run's end, so the sidebar re-reads the list only after the write it
+/// is meant to show.
+pub fn rows_changed(app: &AppHandle) {
+    let _ = app.emit("task://changed", ());
+}
+
 /// A run began: whatever the task was waiting on has been answered.
 pub fn run_started(app: &AppHandle, state: &AppState, session_id: &str) {
     set_badge(app, state.mark_waiting(session_id, false));
@@ -352,7 +360,7 @@ pub fn after_run(
     };
     let waiting = meta.as_ref().is_some_and(|m| parked(m.status));
     set_badge(app, state.mark_waiting(session_id, waiting));
-    let _ = app.emit("task://ended", ());
+    rows_changed(app);
     if !bundled() {
         return;
     }

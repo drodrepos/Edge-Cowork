@@ -10,6 +10,14 @@
 
 import { create } from "zustand";
 import * as api from "@/ipc/commands";
+import {
+  UPDATE_PLAN,
+  addSource,
+  planFromLog,
+  sourcesFromLog,
+  type Plan,
+  type Source,
+} from "@/lib/railState";
 import type {
   AgentEvent,
   AskUserArgs,
@@ -162,6 +170,14 @@ interface TaskStore {
       leaves it, having consumed nothing. */
   interrupted: boolean;
   error: string | null;
+  /** The model's plan for this task, as the last accepted plan call
+      left it — live from the engine, or read back from the log. */
+  plan: Plan | null;
+  /** The pages the model read this task, first read first. */
+  sources: Source[];
+  /** Bumped when an action finishes or a run ends: the rail re-reads
+      the folders it shows. */
+  filesTick: number;
 
   open: (sessionId: string) => Promise<void>;
   /** Clear the view — used when the open session is deleted. */
@@ -237,6 +253,10 @@ interface LiveRun {
       turn-start event: a queued message at or before it is with the
       model, whatever the log's markers say until the step lands. */
   answersThrough: string | null;
+  /** The plan the engine announced during this run, if any. */
+  plan: Plan | null;
+  /** The pages read during this run, in order. */
+  sources: Source[];
   /** The drive that made this record; only it removes it. */
   owner: object;
 }
@@ -490,6 +510,16 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         case "toolFinished":
           run.actions = stampFinished(run.actions, event.callId, event.status);
           break;
+        case "progress":
+          run.plan = { steps: event.steps, note: event.note ?? null };
+          if (current) set({ plan: run.plan });
+          break;
+        case "source": {
+          const source = { url: event.url, title: event.title };
+          run.sources = addSource(run.sources, source);
+          if (current) set((s) => ({ sources: addSource(s.sources, source) }));
+          break;
+        }
         case "taskState":
           run.status = isParkedStatus(event.state) ? event.state : "running";
           break;
@@ -532,6 +562,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           event.status,
         );
         if (stamped !== get().liveActions) set({ liveActions: stamped });
+        set((s) => ({ filesTick: s.filesTick + 1 }));
         break;
       }
       case "permissionRequest":
@@ -665,6 +696,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     set({
       items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
+      plan: planFromLog(entries),
+      sources: sourcesFromLog(entries),
+      filesTick: get().filesTick + 1,
       // The engine says the log is open; this read drew no card for it.
       interrupted: interruptedFrom(waiting, fromLog),
       ...(live &&
@@ -743,6 +777,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         steps: [],
         status: "running",
         answersThrough: null,
+        plan: null,
+        sources: [],
         owner,
       });
     }
@@ -801,6 +837,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       ...pending,
       interrupted: interruptedFrom(waiting, pending),
       error: null,
+      plan: planFromLog(entries),
+      sources: sourcesFromLog(entries),
     };
     // A run in flight is reconciled against this very snapshot — on
     // every read, so the card-reload path gets it too, and never by
@@ -820,6 +858,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // still shows as waiting (its step has not landed): the run's own
       // turn-start marker says so.
       patch.items = answeredThrough(patch.items ?? [], run.answersThrough);
+      patch.plan = run.plan ?? patch.plan;
+      patch.sources = run.sources.reduce(addSource, patch.sources ?? []);
     }
     set(patch);
     return true;
@@ -865,6 +905,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     pendingQuestions: null,
     interrupted: false,
     error: null,
+    plan: null,
+    sources: [],
+    filesTick: 0,
 
     open: async (sessionId) => {
       const token = ++openToken;
@@ -880,6 +923,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         pendingQuestions: null,
         interrupted: false,
         error: null,
+        plan: null,
+        sources: [],
         // A task with a run in flight is working from the first paint: an
         // idle composer here let a send race the transcript read
         // (fix-round review).
@@ -901,6 +946,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           thinking: live.thinking,
           liveActions: live.actions,
           status: isParkedStatus(s.status) ? s.status : live.status,
+          plan: live.plan,
+          sources: live.sources,
         }));
       }
       // How this task's last run ended, shown once — on an open that
@@ -929,6 +976,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         pendingQuestions: null,
         interrupted: false,
         error: null,
+        plan: null,
+        sources: [],
         status: "idle",
       });
     },
@@ -1372,7 +1421,7 @@ export function needsCardReload(
  */
 const ERROR_LABELS: Record<string, string> = {
   outside_working_folders: "outside allowed folders",
-  invalid_arguments: "the request was malformed",
+  invalid_arguments: "the model's request was malformed",
   io_error: "couldn't read or write the file",
   backup_bookkeeping_failed:
     "nothing was changed — the backup record couldn't be written",
@@ -1593,12 +1642,14 @@ export function toItems(
         for (const item of beforeStep.get(entry.id) ?? []) items.push(item);
         const calls = entry.tool_calls ?? [];
         const paired = collectTurn(index, calls);
-        const actions = calls.map((c, i) => ({
-          callId: c.id,
-          summary: paired[i].summary,
-          status: paired[i].outcome?.status,
-          note: paired[i].outcome?.note,
-        }));
+        const actions = calls
+          .map((c, i) => ({
+            callId: c.id,
+            summary: paired[i].summary,
+            status: paired[i].outcome?.status,
+            note: paired[i].outcome?.note,
+          }))
+          .filter((_, i) => calls[i].name !== UPDATE_PLAN);
         const text = entry.content ?? "";
         const thinking = entry.thinking ?? "";
         // A turn with neither text nor calls is an interruption artefact;
