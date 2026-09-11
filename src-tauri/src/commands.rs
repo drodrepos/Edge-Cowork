@@ -701,6 +701,8 @@ fn build_runtime(
                 .unwrap_or_default(),
             project_instructions,
             model_searches_web: model.searches_web,
+            thinking: model.thinking,
+            extra_body: model.extra_body.clone(),
         },
         events,
     )?)

@@ -334,6 +334,39 @@ button.ec-task__branched:hover {
   white-space: nowrap;
 }
 
+/* The step's reasoning, folded behind one receipt-style line. */
+.ec-thinking {
+  margin: 0 0 var(--s3);
+}
+.ec-thinking__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+.ec-thinking__toggle:hover {
+  color: var(--text-secondary);
+}
+.ec-thinking__chevron {
+  display: inline-flex;
+  transition: transform 120ms ease;
+}
+.ec-thinking__chevron.is-open {
+  transform: rotate(90deg);
+}
+.ec-thinking__body {
+  margin: var(--s2) 0 0;
+  padding: 0 0 0 10px;
+  border-left: 1px solid var(--border-hairline);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .ec-task__working,
 .ec-task__receipt {
   margin: 0 0 var(--s4);
@@ -426,6 +459,9 @@ button.ec-task__branched:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.ec-composer__chip-label--model {
+  max-width: 220px;
 }
 
 .ec-composer__send {

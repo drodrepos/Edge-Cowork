@@ -19,7 +19,7 @@ export type AgentEvent = { "type": "turnStarted", turnId: string,
  * message at or before it is with the model now; one after it is
  * still waiting.
  */
-answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type": "stepPersisted", entryId: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
+answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type": "thinkingStarted" } | { "type": "stepPersisted", entryId: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
 /**
  * Set when this is the blast-radius pause card: mutations a
  * remembered rule auto-approved this run before the gate stopped

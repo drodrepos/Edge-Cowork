@@ -22,6 +22,8 @@ fn request() -> ChatRequest {
         }],
         temperature: Some(0.7),
         context_window: None,
+        reasoning_effort: None,
+        extra_body: None,
     }
 }
 
@@ -46,6 +48,99 @@ fn joined_text(events: &[ProviderEvent]) -> String {
             _ => None,
         })
         .collect()
+}
+
+fn joined_thinking(events: &[ProviderEvent]) -> String {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::ThinkingDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A chunk carrying reasoning in a named delta field.
+fn reasoning_chunk(field: &str, text: &str) -> SseChunk {
+    SseChunk::Raw(
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {field: text}, "finish_reason": null}]
+        })
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn reasoning_fields_stream_as_thinking_not_text() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![
+            reasoning_chunk("reasoning_content", "one "),
+            reasoning_chunk("reasoning", "two"),
+            SseChunk::Text("prose".into()),
+            SseChunk::FinishReason("stop".into()),
+            SseChunk::Done,
+        ],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(joined_thinking(&events), "one two");
+    assert_eq!(joined_text(&events), "prose");
+    assert_eq!(
+        events.last(),
+        Some(&ProviderEvent::Done(StopReason::EndTurn))
+    );
+}
+
+#[tokio::test]
+async fn inline_think_tags_stream_as_thinking_and_held_text_is_released_before_done() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![
+            SseChunk::Text("<thi".into()),
+            SseChunk::Text("nk>plan</think>\n\nanswer <".into()),
+            SseChunk::FinishReason("stop".into()),
+            SseChunk::Done,
+        ],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(joined_thinking(&events), "plan");
+    assert_eq!(joined_text(&events), "answer <");
+    assert_eq!(
+        events.last(),
+        Some(&ProviderEvent::Done(StopReason::EndTurn))
+    );
+}
+
+#[tokio::test]
+async fn the_effort_word_is_sent_only_when_set_and_extra_fields_win() {
+    let server = MockServer::start(vec![MockTurn::text("ok"), MockTurn::text("ok")]).await;
+    let provider = OpenAiCompat::new(server.base_url.clone(), None);
+
+    let mut plain = provider.chat_stream(&request()).await.unwrap();
+    while plain.next().await.is_some() {}
+
+    let mut req = request();
+    req.reasoning_effort = Some("high".into());
+    req.extra_body = json!({"temperature": 0.1, "think": false})
+        .as_object()
+        .cloned();
+    let mut shaped = provider.chat_stream(&req).await.unwrap();
+    while shaped.next().await.is_some() {}
+
+    let requests = server.requests().await;
+    assert!(
+        requests[0].get("reasoning_effort").is_none(),
+        "nothing sent by default: {}",
+        requests[0]
+    );
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert_eq!(
+        requests[1]["temperature"], 0.1,
+        "an extra field replaces the setting's own"
+    );
+    assert_eq!(requests[1]["think"], false);
 }
 
 #[tokio::test]

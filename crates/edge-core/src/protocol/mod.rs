@@ -93,6 +93,10 @@ pub struct ChatRequest {
     pub temperature: Option<f64>,
     /// Advisory client-side context budget in tokens (not sent on the wire).
     pub context_window: Option<u32>,
+    /// Sent as `reasoning_effort` when set.
+    pub reasoning_effort: Option<String>,
+    /// Merged into the request body last, field by field, so it wins.
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
@@ -120,6 +124,8 @@ pub enum StopReason {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
     TextDelta(String),
+    /// Reasoning text: kept for the transcript's disclosure, never prose.
+    ThinkingDelta(String),
     /// A complete tool call whose arguments parsed as JSON.
     ToolCallReady(ToolCall),
     Usage(Usage),

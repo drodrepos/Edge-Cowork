@@ -402,6 +402,47 @@ describe("toItems", () => {
     );
   });
 
+  it("carries a step's reasoning with its span, and shows a stopped step that only thought", () => {
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: "Here.",
+        tool_calls: [],
+        model: "m",
+        interrupted: false,
+        thinking: "Let me see.",
+        thinking_ms: 1200,
+      },
+      {
+        t: "assistant",
+        id: "a2",
+        ts: 3,
+        content: null,
+        tool_calls: [],
+        model: "m",
+        interrupted: true,
+        thinking: "cut off mid",
+        thinking_ms: 300,
+      },
+    ]);
+    expect(items).toHaveLength(3);
+    expect(items[1]).toMatchObject({
+      kind: "assistant",
+      text: "Here.",
+      thinking: "Let me see.",
+      thinkingMs: 1200,
+    });
+    expect(items[2]).toMatchObject({
+      kind: "assistant",
+      text: "",
+      thinking: "cut off mid",
+      interrupted: true,
+    });
+  });
+
   it("omits an interrupted turn that produced nothing", () => {
     const items = toItems([
       { t: "user", id: "u1", ts: 1, content: "go", queued: false },
@@ -1627,6 +1668,72 @@ describe("running a turn", () => {
     emit({ type: "stepPersisted", entryId: "a2" });
     expect(useTaskStore.getState().streaming).toBe("");
     expect(useTaskStore.getState().liveActions).toEqual([]);
+    run.resolve("idle");
+    await sending;
+  });
+
+  it("a step's first thought marks the view thinking until its prose arrives, across a reopen", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "thinkingStarted" });
+    expect(useTaskStore.getState().thinking).toBe(true);
+
+    useTaskStore.getState().clear();
+    expect(useTaskStore.getState().thinking).toBe(false);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().thinking).toBe(true);
+
+    emit({ type: "textDelta", delta: "Here." });
+    expect(useTaskStore.getState().thinking).toBe(false);
+    expect(useTaskStore.getState().streaming).toBe("Here.");
+    run.resolve("idle");
+    await sending;
+    expect(useTaskStore.getState().thinking).toBe(false);
+  });
+
+  it("a later step's first thought shows under the run's action rows", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "turnStarted", turnId: "t1" });
+    emit({ type: "thinkingStarted" });
+    emit({ type: "stepPersisted", entryId: "a1" });
+    expect(useTaskStore.getState().thinking).toBe(false);
+    emit({
+      type: "toolStarted",
+      callId: "c1",
+      tool: "list_dir",
+      summary: "List the folder",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "c1",
+      status: "ok",
+      summary: "List the folder",
+    });
+    emit({ type: "turnStarted", turnId: "t2" });
+    emit({ type: "thinkingStarted" });
+    const s = useTaskStore.getState();
+    expect(s.thinking).toBe(true);
+    expect(s.liveActions).toHaveLength(1);
+    expect(s.status).toBe("running");
     run.resolve("idle");
     await sending;
   });

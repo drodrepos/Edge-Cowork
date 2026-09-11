@@ -27,6 +27,7 @@ use crate::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionMeta, SessionStatus, SessionStore, StorageError,
     ToolResultStatus,
 };
+use crate::storage::settings::Thinking;
 use crate::storage::{new_id, now_ms};
 use crate::tools::interaction::{ASK_USER, AskUserArgs, PlanArgs, UPDATE_PLAN};
 use crate::tools::trash::{self, TrashDetail};
@@ -53,6 +54,51 @@ pub struct RuntimeConfig {
     /// task is in no project or the project was deleted.
     pub project_instructions: String,
     pub model_searches_web: bool,
+    pub thinking: Thinking,
+    pub extra_body: Option<serde_json::Map<String, Value>>,
+}
+
+/// What one step has streamed so far: the reply text, the reasoning
+/// beside it, and the span the reasoning took.
+#[derive(Debug, Default)]
+struct Streamed {
+    text: String,
+    thinking: String,
+    thinking_from: Option<Instant>,
+    thinking_ms: Option<u64>,
+}
+
+impl Streamed {
+    /// Returns true on the step's first thought.
+    fn think(&mut self, delta: &str) -> bool {
+        let first = self.thinking_from.is_none();
+        if first {
+            self.thinking_from = Some(Instant::now());
+        }
+        self.thinking_ms = None;
+        self.thinking.push_str(delta);
+        first
+    }
+
+    /// The first event after a thought closes the span; a later thought
+    /// reopens it.
+    fn thinking_over(&mut self) {
+        if let (Some(from), None) = (self.thinking_from, self.thinking_ms) {
+            self.thinking_ms = Some(from.elapsed().as_millis() as u64);
+        }
+    }
+
+    fn record(&self) -> (Option<String>, Option<u64>) {
+        let thinking = self.thinking.trim();
+        if thinking.is_empty() {
+            (None, None)
+        } else {
+            (
+                Some(thinking.to_string()),
+                Some(self.thinking_ms.unwrap_or(0)),
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -741,6 +787,8 @@ impl SessionRuntime {
             tools: self.registry.defs(),
             temperature: self.config.temperature,
             context_window: None,
+            reasoning_effort: self.config.thinking.effort().map(String::from),
+            extra_body: self.config.extra_body.clone(),
         };
 
         // What this request contains, by its newest user message: stamped
@@ -779,7 +827,7 @@ impl SessionRuntime {
             }
         };
 
-        let mut text = String::new();
+        let mut streamed = Streamed::default();
         let mut calls: Vec<ToolCall> = Vec::new();
         let mut usage: Option<Usage> = None;
         let stop: StopReason;
@@ -791,26 +839,32 @@ impl SessionRuntime {
                 _ = cancel.cancelled() => {
                     // Partial output is persisted and marked interrupted;
                     // the session returns to Idle so the user can redirect.
-                    self.persist_assistant(&text, &[], usage, None, true, seen.clone())?;
+                    self.persist_assistant(&mut streamed, &[], usage, None, true, seen.clone())?;
                     let _ = self.finish_run();
                     return Ok(TurnResult::Stopped(SessionStatus::Idle));
                 }
                 ev = stream.next() => match ev {
                     Some(ProviderEvent::TextDelta(t)) => {
-                        text.push_str(&t);
+                        streamed.thinking_over();
+                        streamed.text.push_str(&t);
                         self.emit(AgentEvent::TextDelta { delta: t });
+                    }
+                    Some(ProviderEvent::ThinkingDelta(t)) => {
+                        if streamed.think(&t) {
+                            self.emit(AgentEvent::ThinkingStarted);
+                        }
                     }
                     Some(ProviderEvent::ToolCallReady(c)) => calls.push(c),
                     Some(ProviderEvent::Usage(u)) => usage = Some(u),
                     Some(ProviderEvent::Done(s)) => { stop = s; break; }
                     Some(ProviderEvent::Error(message)) => {
-                        self.persist_assistant(&text, &[], usage, None, true, seen.clone())?;
+                        self.persist_assistant(&mut streamed, &[], usage, None, true, seen.clone())?;
                         self.emit(AgentEvent::Error { message, recoverable: true });
                         let _ = self.finish_run();
                         return Ok(TurnResult::Stopped(SessionStatus::Idle));
                     }
                     None => {
-                        self.persist_assistant(&text, &[], usage, None, true, seen.clone())?;
+                        self.persist_assistant(&mut streamed, &[], usage, None, true, seen.clone())?;
                         self.emit(AgentEvent::Error {
                             message: "model stream ended unexpectedly".into(),
                             recoverable: true,
@@ -822,7 +876,7 @@ impl SessionRuntime {
             }
         }
 
-        self.persist_assistant(&text, &calls, usage, Some(stop), false, seen)?;
+        self.persist_assistant(&mut streamed, &calls, usage, Some(stop), false, seen)?;
 
         if calls.is_empty() {
             Ok(TurnResult::Text)
@@ -839,23 +893,25 @@ impl SessionRuntime {
     /// for the next run.
     fn persist_assistant(
         &mut self,
-        text: &str,
+        streamed: &mut Streamed,
         calls: &[ToolCall],
         usage: Option<Usage>,
         stop: Option<StopReason>,
         interrupted: bool,
         answers_through: Option<String>,
     ) -> Result<(), RuntimeError> {
+        streamed.thinking_over();
+        let (thinking, thinking_ms) = streamed.record();
         let entry_id = new_id();
         self.store.append(
             &self.meta.id,
             &SessionEntry::Assistant {
                 id: entry_id.clone(),
                 ts: now_ms(),
-                content: if text.is_empty() {
+                content: if streamed.text.is_empty() {
                     None
                 } else {
-                    Some(text.to_string())
+                    Some(streamed.text.clone())
                 },
                 tool_calls: calls.to_vec(),
                 model: self.config.model.clone(),
@@ -863,6 +919,8 @@ impl SessionRuntime {
                 stop,
                 interrupted,
                 answers_through,
+                thinking,
+                thinking_ms,
             },
         )?;
         // Announced here, after the append and before any dispatch: the
@@ -2403,4 +2461,52 @@ enum TurnResult {
     Text,
     Calls(Vec<ToolCall>),
     Stopped(SessionStatus),
+}
+
+#[cfg(test)]
+mod streamed_tests {
+    use super::Streamed;
+    use std::thread::sleep;
+    use std::time::Duration;
+
+    #[test]
+    fn the_span_runs_from_the_first_thought_to_the_first_event_after_the_last() {
+        let mut s = Streamed::default();
+        assert!(s.think("a"), "the first thought is announced");
+        assert!(!s.think("b"), "later thoughts are not");
+        sleep(Duration::from_millis(20));
+        s.thinking_over();
+        let first = s.thinking_ms.unwrap();
+        assert!(first >= 20, "{first}");
+        s.thinking_over();
+        assert_eq!(
+            s.thinking_ms,
+            Some(first),
+            "a later event does not stretch it"
+        );
+        assert!(!s.think("c"));
+        sleep(Duration::from_millis(20));
+        s.thinking_over();
+        assert!(
+            s.thinking_ms.unwrap() >= first + 20,
+            "a later thought reopens it"
+        );
+        assert_eq!(s.record(), (Some("abc".into()), s.thinking_ms));
+    }
+
+    #[test]
+    fn whitespace_only_thinking_is_no_thinking() {
+        let mut s = Streamed::default();
+        s.think("\n\n");
+        s.thinking_over();
+        assert_eq!(s.record(), (None, None));
+    }
+
+    #[test]
+    fn a_step_without_thoughts_records_none() {
+        let mut s = Streamed::default();
+        s.text.push_str("hi");
+        s.thinking_over();
+        assert_eq!(s.record(), (None, None));
+    }
 }

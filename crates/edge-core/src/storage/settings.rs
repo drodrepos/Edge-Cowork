@@ -35,6 +35,36 @@ pub enum ModelKind {
     Cloud,
 }
 
+/// How hard the model thinks before it answers, for endpoints that take
+/// an effort word. `Default` sends nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub enum Thinking {
+    #[default]
+    Default,
+    Off,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl Thinking {
+    /// The word sent as the request's `reasoning_effort`; `None` sends no
+    /// parameter. `Off` is spelled `none` on the wire.
+    pub fn effort(self) -> Option<&'static str> {
+        match self {
+            Thinking::Default => None,
+            Thinking::Off => Some("none"),
+            Thinking::Low => Some("low"),
+            Thinking::Medium => Some("medium"),
+            Thinking::High => Some("high"),
+            Thinking::Xhigh => Some("xhigh"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct ModelConfig {
@@ -60,6 +90,12 @@ pub struct ModelConfig {
     /// app then offers no search of its own for this model.
     #[serde(default)]
     pub searches_web: bool,
+    #[serde(default)]
+    pub thinking: Thinking,
+    /// Merged into every request to this model, last, so its fields win.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "Record<string, unknown>")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 fn default_context_window() -> u32 {
@@ -82,6 +118,8 @@ impl ModelConfig {
             context_window: default_context_window(),
             temperature: default_temperature(),
             searches_web: false,
+            thinking: Thinking::Default,
+            extra_body: None,
         }
     }
 }
@@ -269,6 +307,40 @@ mod tests {
         );
         s.remove_model(&b.id);
         assert_eq!(s.active_model_id, None);
+    }
+
+    #[test]
+    fn a_config_saved_before_thinking_existed_reads_as_model_default() {
+        let raw = r#"{"id":"m1","label":"L","kind":"local","base_url":"http://a/v1","model":"a"}"#;
+        let config: ModelConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(config.thinking, Thinking::Default);
+        assert_eq!(config.extra_body, None);
+        let back = serde_json::to_value(&config).unwrap();
+        assert_eq!(back["thinking"], "default");
+        assert!(back.get("extra_body").is_none(), "absent, not null: {back}");
+    }
+
+    #[test]
+    fn extra_request_fields_round_trip_as_an_object() {
+        let mut config = ModelConfig::new_local("L", "http://a/v1", "a");
+        config.thinking = Thinking::Off;
+        config.extra_body = serde_json::json!({"think": false, "top_k": 20})
+            .as_object()
+            .cloned();
+        let raw = serde_json::to_string(&config).unwrap();
+        let back: ModelConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, config);
+        assert!(raw.contains(r#""thinking":"off""#), "{raw}");
+    }
+
+    #[test]
+    fn the_effort_word_is_absent_by_default_and_off_is_spelled_none() {
+        assert_eq!(Thinking::Default.effort(), None);
+        assert_eq!(Thinking::Off.effort(), Some("none"));
+        assert_eq!(Thinking::Low.effort(), Some("low"));
+        assert_eq!(Thinking::Medium.effort(), Some("medium"));
+        assert_eq!(Thinking::High.effort(), Some("high"));
+        assert_eq!(Thinking::Xhigh.effort(), Some("xhigh"));
     }
 
     #[test]

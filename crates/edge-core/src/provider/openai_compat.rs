@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, Role, StopReason, Usage};
 use crate::provider::accumulator::{DeltaToolCall, ToolCallAccumulator};
+use crate::provider::think_tags::{Piece, ThinkTags};
 use crate::provider::{EventStream, Provider, ProviderError};
 
 #[derive(Debug, Clone)]
@@ -118,6 +119,14 @@ impl OpenAiCompat {
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
         }
+        if let Some(effort) = &req.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if let Some(extra) = &req.extra_body {
+            for (key, value) in extra {
+                body[key] = value.clone();
+            }
+        }
         body
     }
 }
@@ -144,6 +153,10 @@ struct WireChoice {
 struct WireDelta {
     #[serde(default)]
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<WireDeltaToolCall>>,
 }
@@ -177,6 +190,7 @@ struct WireUsage {
 /// Decoder state carried across SSE events.
 struct Decode<S> {
     events: S,
+    tags: ThinkTags,
     acc: Option<ToolCallAccumulator>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
@@ -185,8 +199,24 @@ struct Decode<S> {
 }
 
 impl<S> Decode<S> {
+    fn push_pieces(&mut self, pieces: Vec<Piece>) {
+        for piece in pieces {
+            self.out.push_back(match piece {
+                Piece::Text(t) => ProviderEvent::TextDelta(t),
+                Piece::Thinking(t) => ProviderEvent::ThinkingDelta(t),
+            });
+        }
+    }
+
+    /// Release content held back as a possible partial tag.
+    fn flush_content(&mut self) {
+        let pieces = self.tags.flush();
+        self.push_pieces(pieces);
+    }
+
     /// Emit terminal events once the stream concludes cleanly.
     fn conclude(&mut self) {
+        self.flush_content();
         let acc = self.acc.take().unwrap_or_default();
         let had_calls = !acc.is_empty();
         if had_calls {
@@ -234,10 +264,18 @@ impl<S> Decode<S> {
             });
         }
         for choice in chunk.choices {
+            for reasoning in [choice.delta.reasoning_content, choice.delta.reasoning]
+                .into_iter()
+                .flatten()
+                .filter(|r| !r.is_empty())
+            {
+                self.out.push_back(ProviderEvent::ThinkingDelta(reasoning));
+            }
             if let Some(content) = choice.delta.content
                 && !content.is_empty()
             {
-                self.out.push_back(ProviderEvent::TextDelta(content));
+                let pieces = self.tags.feed(&content);
+                self.push_pieces(pieces);
             }
             if let Some(calls) = choice.delta.tool_calls {
                 let acc = self.acc.get_or_insert_with(ToolCallAccumulator::new);
@@ -284,6 +322,7 @@ impl Provider for OpenAiCompat {
         let events = response.bytes_stream().eventsource();
         let state = Decode {
             events,
+            tags: ThinkTags::new(),
             acc: None,
             finish_reason: None,
             usage: None,
@@ -302,6 +341,7 @@ impl Provider for OpenAiCompat {
                 match st.events.next().await {
                     Some(Ok(event)) => st.handle_payload(&event.data),
                     Some(Err(e)) => {
+                        st.flush_content();
                         st.out.push_back(ProviderEvent::Error(format!(
                             "stream transport error: {e}"
                         )));
@@ -314,6 +354,7 @@ impl Provider for OpenAiCompat {
                         if st.finish_reason.is_some() {
                             st.conclude();
                         } else {
+                            st.flush_content();
                             st.out.push_back(ProviderEvent::Error(
                                 "stream ended unexpectedly (no finish_reason, no [DONE])".into(),
                             ));

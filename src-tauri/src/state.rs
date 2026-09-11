@@ -814,6 +814,8 @@ mod tests {
             usage: None,
             stop: None,
             interrupted: false,
+            thinking: None,
+            thinking_ms: None,
             answers_through: Some("u1".into()),
         });
         append(&SessionEntry::ApprovalRequest {
@@ -900,6 +902,8 @@ mod tests {
             usage: None,
             stop: None,
             interrupted: false,
+            thinking: None,
+            thinking_ms: None,
             answers_through: None,
         });
         state.sessions.set_status(&id, SessionStatus::Idle).unwrap();

@@ -214,12 +214,18 @@
 }
 
 .ec-session__mark {
+  position: relative;
   flex-shrink: 0;
   align-self: center;
   box-sizing: border-box;
   width: 7px;
   height: 7px;
   border-radius: 50%;
+}
+.ec-session__mark::before {
+  content: "";
+  position: absolute;
+  inset: -8px -6px;
 }
 .ec-session__mark--needs-input {
   background: var(--accent);

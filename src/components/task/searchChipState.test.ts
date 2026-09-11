@@ -16,6 +16,7 @@ const model = (searches_web: boolean): ModelConfig => ({
   has_api_key: false,
   context_window: 32768,
   temperature: 0.7,
+  thinking: "default",
   searches_web,
 });
 

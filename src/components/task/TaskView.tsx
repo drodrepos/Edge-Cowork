@@ -3,6 +3,7 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import {
   ArrowUp,
   Check,
+  ChevronRight,
   Cloud,
   Copy,
   GitBranch,
@@ -32,7 +33,9 @@ import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
 import { composerState } from "./composerState";
+import { modelChipLabel } from "./modelChipLabel";
 import { splitTrailingPending } from "./transcriptLayout";
+import { workingLabel } from "./workingLabel";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import { SearchChip } from "./SearchChip";
@@ -61,6 +64,7 @@ export function TaskView({
     sessionId,
     items,
     streaming,
+    thinking,
     liveActions,
     status,
     lastRun,
@@ -121,6 +125,12 @@ export function TaskView({
       bottom resumes it. */
   const followRef = useRef(true);
   const running = status === "running";
+  const activity = workingLabel({
+    running,
+    streaming,
+    thinking,
+    liveActionCount: liveActions.length,
+  });
   // Parked is a STATUS, not just a loaded card: in the reload-affordance
   // state (parked, card unloadable) a message still queues behind the
   // unanswered card, and the composer says so (tenth round).
@@ -431,6 +441,12 @@ export function TaskView({
               // must be kept in sync.
               <div key={item.key} className="ec-msg-group">
                 <div className="ec-msg ec-msg--assistant">
+                  {item.thinking ? (
+                    <ThinkingDisclosure
+                      text={item.thinking}
+                      ms={item.thinkingMs}
+                    />
+                  ) : null}
                   {item.actions?.length ? (
                     <ActionList actions={item.actions} />
                   ) : null}
@@ -534,9 +550,7 @@ export function TaskView({
             </div>
           ) : null}
 
-          {running && !streaming && !liveActions.length ? (
-            <p className="ec-task__working">Working…</p>
-          ) : null}
+          {activity ? <p className="ec-task__working">{activity}</p> : null}
 
           {waitingItems.map((item) => (
             <UserMessage key={item.key} item={item} />
@@ -585,13 +599,19 @@ export function TaskView({
           <div className="ec-composer__footer">
             <FolderChip sessionId={sessionId} />
             <PermissionModeChip sessionId={sessionId} />
-            <button className="ec-composer__chip" onClick={onOpenSettings}>
+            <button
+              className="ec-composer__chip"
+              title={modelChipLabel(model)}
+              onClick={onOpenSettings}
+            >
               {model?.kind === "cloud" ? (
                 <Cloud size={14} strokeWidth={1.75} />
               ) : (
                 <Monitor size={14} strokeWidth={1.75} />
               )}
-              {model?.label ?? "No model"}
+              <span className="ec-composer__chip-label ec-composer__chip-label--model">
+                {modelChipLabel(model)}
+              </span>
             </button>
             <SearchChip sessionId={sessionId} onManageSearch={onManageSearch} />
             <span className="ec-composer__spacer" />
@@ -720,6 +740,28 @@ function CopyButton({ text, label }: { text: string; label: string }) {
       className={`ec-msg__tool ec-msg__copy${copied ? " is-copied" : ""}`}
       onClick={() => void copy()}
     />
+  );
+}
+
+/** The step's reasoning behind one line. The open state lives here, so
+    every step starts folded whenever the task is opened. */
+function ThinkingDisclosure({ text, ms }: { text: string; ms?: number }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="ec-thinking">
+      <button
+        type="button"
+        className="ec-thinking__toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((o) => !o)}
+      >
+        <span className={`ec-thinking__chevron${open ? " is-open" : ""}`}>
+          <Icon as={ChevronRight} size={12} />
+        </span>
+        {ms === undefined ? "Thoughts" : `Thought for ${formatDuration(ms)}`}
+      </button>
+      {open ? <pre className="ec-thinking__body selectable">{text}</pre> : null}
+    </div>
   );
 }
 

@@ -18,10 +18,11 @@ use edge_core::storage::paths::DataRoot;
 use edge_core::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionStatus, SessionStore, StorageError, ToolResultStatus,
 };
+use edge_core::storage::settings::Thinking;
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::trash::{TrashDetail, TrashItemKind};
 use edge_core::tools::{ToolCtx, ToolRegistry};
-use edge_mockoai::{MockServer, MockTurn};
+use edge_mockoai::{MockServer, MockTurn, SseChunk};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::mpsc;
@@ -96,6 +97,8 @@ impl Harness {
                 profile_instructions: String::new(),
                 project_instructions: String::new(),
                 model_searches_web: false,
+                thinking: Thinking::Default,
+                extra_body: None,
             },
             tx,
         );
@@ -141,6 +144,28 @@ impl Harness {
         registry: Arc<ToolRegistry>,
         model_searches_web: bool,
     ) {
+        self.reload_config(
+            mode,
+            registry,
+            RuntimeConfig {
+                model: "mock-model".into(),
+                temperature: None,
+                profile_instructions: instructions.to_string(),
+                project_instructions: String::new(),
+                model_searches_web,
+                thinking: Thinking::Default,
+                extra_body: None,
+            },
+        );
+    }
+
+    /// Same, with the whole runtime config in the test's hands.
+    fn reload_config(
+        &mut self,
+        mode: PermissionMode,
+        registry: Arc<ToolRegistry>,
+        config: RuntimeConfig,
+    ) {
         // The mode a later rebuild must use is the CURRENT one, not the one
         // the harness started in: a test that tightens permissions mid-run
         // and then answers a card would otherwise have the answer land
@@ -167,13 +192,7 @@ impl Harness {
                 tmp_dir: self.store.data_root().tmp_dir(),
             },
             PermissionGate::new(mode),
-            RuntimeConfig {
-                model: "mock-model".into(),
-                temperature: None,
-                profile_instructions: instructions.to_string(),
-                project_instructions: String::new(),
-                model_searches_web,
-            },
+            config,
             tx,
         )
         .unwrap();
@@ -1697,6 +1716,8 @@ async fn an_unparsable_question_on_resume_is_answered_with_an_error_not_parked()
         usage: None,
         stop: None,
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: Some(u1),
     });
     h.store
@@ -1840,6 +1861,8 @@ async fn a_message_after_a_crash_does_not_refill_the_blast_radius_budget() {
         usage: None,
         stop: None,
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: Some(u1),
     });
     for id in ["c1", "c2", "c3"] {
@@ -2007,6 +2030,8 @@ async fn crash_window_read_reruns_silently() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -2111,6 +2136,8 @@ async fn crash_window_write_reasks_the_user() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -2212,6 +2239,8 @@ async fn crash_window_denied_completes_the_record() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -2418,6 +2447,8 @@ async fn crash_between_calls_finishes_the_orphaned_call() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -2522,6 +2553,8 @@ async fn remembered_approval_survives_restart_and_stays_scoped() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -2583,6 +2616,8 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             profile_instructions: String::new(),
             project_instructions: String::new(),
             model_searches_web: false,
+            thinking: Thinking::Default,
+            extra_body: None,
         },
         tx,
     );
@@ -2645,6 +2680,8 @@ fn seed_covered_writes(h: &Harness) {
         usage: None,
         stop: None,
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: None,
     });
     // The rule came from an explicit click on the first call's card…
@@ -2821,6 +2858,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
         usage: None,
         stop: None,
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: None,
     });
     h.reload(PermissionMode::AskToMakeChanges);
@@ -2844,6 +2883,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
         usage: None,
         stop: None,
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: None,
     });
     // …and records its end, which is where the next run's budget begins.
@@ -2883,6 +2924,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
         usage: None,
         stop: None,
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: None,
     });
     write_result(&h, "c30");
@@ -2945,6 +2988,8 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 usage: None,
                 stop: None,
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -5124,6 +5169,8 @@ async fn only_the_tools_that_record_digests_count_as_a_look() {
         usage: None,
         stop: Some(edge_core::protocol::StopReason::ToolCalls),
         interrupted: false,
+        thinking: None,
+        thinking_ms: None,
         answers_through: None,
     });
     h.append(&SessionEntry::Tool {
@@ -6692,6 +6739,8 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 usage: None,
                 stop: Some(edge_core::protocol::StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -7209,6 +7258,8 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             profile_instructions: String::new(),
             project_instructions: String::new(),
             model_searches_web: false,
+            thinking: Thinking::Default,
+            extra_body: None,
         },
         tx,
     );
@@ -7645,4 +7696,205 @@ async fn a_parked_turn_cannot_be_branched_until_its_card_is_answered() {
         "no card re-appears in the child"
     );
     h.assert_no_rejections().await;
+}
+
+// ------------------------------------------------------------ reasoning
+
+/// A chunk carrying reasoning in a named delta field.
+fn reasoning_chunk(field: &str, text: &str) -> SseChunk {
+    SseChunk::Raw(
+        json!({
+            "id": "chatcmpl-mock",
+            "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {field: text}, "finish_reason": null}]
+        })
+        .to_string(),
+    )
+}
+
+fn thinking_of(entries: &[SessionEntry]) -> Vec<(Option<String>, Option<String>, bool, bool)> {
+    entries
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::Assistant {
+                content,
+                thinking,
+                thinking_ms,
+                interrupted,
+                ..
+            } => Some((
+                content.clone(),
+                thinking.clone(),
+                thinking_ms.is_some(),
+                *interrupted,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reasoning_lands_on_the_step_and_stays_out_of_the_next_request() {
+    let mut h = Harness::start(
+        vec![
+            MockTurn {
+                chunks: vec![
+                    reasoning_chunk("reasoning_content", "Let me weigh "),
+                    reasoning_chunk("reasoning", "the options."),
+                    SseChunk::Text("Done.".into()),
+                    SseChunk::FinishReason("stop".into()),
+                    SseChunk::Done,
+                ],
+            },
+            MockTurn::text("Again."),
+        ],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("think about it").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let events = h.drain_events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ThinkingStarted))
+            .count(),
+        1,
+        "announced once per step: {events:?}"
+    );
+    assert_eq!(
+        thinking_of(&h.entries()),
+        vec![(
+            Some("Done.".into()),
+            Some("Let me weigh the options.".into()),
+            true,
+            false
+        )]
+    );
+
+    h.rt.send_message("again").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let second = requests[1].to_string();
+    assert!(
+        !second.contains("weigh the options"),
+        "reasoning is never echoed: {second}"
+    );
+    let assistant = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    assert_eq!(assistant["content"], "Done.");
+}
+
+#[tokio::test]
+async fn inline_think_tags_split_across_deltas_never_reach_the_prose() {
+    let mut h = Harness::start(
+        vec![MockTurn {
+            chunks: vec![
+                SseChunk::Text("<thi".into()),
+                SseChunk::Text("nk>Plan it.</th".into()),
+                SseChunk::Text("ink>\n\nHere.".into()),
+                SseChunk::FinishReason("stop".into()),
+                SseChunk::Done,
+            ],
+        }],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let streamed: String = h
+        .drain_events()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta { delta } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, "Here.", "no tag reaches the live text");
+    assert_eq!(
+        thinking_of(&h.entries()),
+        vec![(Some("Here.".into()), Some("Plan it.".into()), true, false)]
+    );
+}
+
+#[tokio::test]
+async fn a_stop_mid_thought_keeps_the_partial_reasoning_on_the_interrupted_step() {
+    let mut h = Harness::start(
+        vec![MockTurn {
+            chunks: vec![
+                reasoning_chunk("reasoning_content", "first thought, "),
+                SseChunk::DelayMs(60),
+                reasoning_chunk("reasoning_content", "second thought,"),
+                SseChunk::DelayMs(600),
+                reasoning_chunk("reasoning_content", " never seen"),
+                SseChunk::Text("nor this".into()),
+                SseChunk::FinishReason("stop".into()),
+                SseChunk::Done,
+            ],
+        }],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    let token = h.rt.cancel_token();
+    let side = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        token.cancel();
+    });
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    side.await.unwrap();
+    assert_eq!(
+        thinking_of(&h.entries()),
+        vec![(
+            None,
+            Some("first thought, second thought,".into()),
+            true,
+            true
+        )]
+    );
+}
+
+#[tokio::test]
+async fn the_thinking_setting_and_extra_fields_shape_the_request() {
+    let mut h = Harness::start(
+        vec![MockTurn::text("ok"), MockTurn::text("ok")],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("one").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    h.reload_config(
+        PermissionMode::AskToMakeChanges,
+        Arc::new(ToolRegistry::standard()),
+        RuntimeConfig {
+            model: "mock-model".into(),
+            temperature: Some(0.7),
+            profile_instructions: String::new(),
+            project_instructions: String::new(),
+            model_searches_web: false,
+            thinking: Thinking::High,
+            extra_body: json!({"temperature": 0.1, "think": false})
+                .as_object()
+                .cloned(),
+        },
+    );
+    h.rt.send_message("two").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    let requests = h.server.requests().await;
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].get("reasoning_effort").is_none(),
+        "model default sends nothing: {}",
+        requests[0]
+    );
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert_eq!(requests[1]["temperature"], 0.1, "the extra field wins");
+    assert_eq!(requests[1]["think"], false);
 }

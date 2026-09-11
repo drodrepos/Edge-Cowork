@@ -37,6 +37,7 @@ export type { SessionMeta } from "./generated/SessionMeta";
 export type { SessionStatus } from "./generated/SessionStatus";
 export type { StepStatus } from "./generated/StepStatus";
 export type { StopReason } from "./generated/StopReason";
+export type { Thinking } from "./generated/Thinking";
 export type { ToolCall } from "./generated/ToolCall";
 export type { ToolResultStatus } from "./generated/ToolResultStatus";
 export type { TrashDetail } from "./generated/TrashDetail";

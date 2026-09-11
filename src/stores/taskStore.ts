@@ -127,6 +127,9 @@ export interface TranscriptItem {
     note?: string;
   }[];
   interrupted?: boolean;
+  /** The model's reasoning behind this step, kept behind a disclosure. */
+  thinking?: string;
+  thinkingMs?: number;
   /** A user message logged while the run worked: not a new turn. */
   queued?: boolean;
   /** Queued and not yet with the model: no request has held it — by the
@@ -140,6 +143,8 @@ interface TaskStore {
   items: TranscriptItem[];
   /** Text arriving from the model right now (not yet in the log). */
   streaming: string;
+  /** The live step is reasoning and has shown nothing yet. */
+  thinking: boolean;
   liveActions: { callId: string; summary: string; status?: string }[];
   lastRun: { durationMs: number; actionCount: number } | null;
   /** Set while the run is parked waiting on the user. */
@@ -218,6 +223,8 @@ interface LiveRun {
   text: string;
   /** How much of `text` the last log read already showed. */
   persisted: number;
+  /** The current step announced reasoning and no prose has followed. */
+  thinking: boolean;
   actions: TaskStore["liveActions"];
   /** The engine's own account of what it has persisted: at each
       `stepPersisted`, the entry id and where the record stood — the text
@@ -442,7 +449,15 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           break;
         case "textDelta":
           run.text += event.delta;
-          if (current) scheduleFlush();
+          run.thinking = false;
+          if (current) {
+            scheduleFlush();
+            if (get().thinking) set({ thinking: false });
+          }
+          break;
+        case "thinkingStarted":
+          run.thinking = true;
+          if (current) set({ thinking: true });
           break;
         case "toolStarted":
           run.actions = [
@@ -451,6 +466,8 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           ];
           break;
         case "stepPersisted":
+          run.thinking = false;
+          if (current && get().thinking) set({ thinking: false });
           run.steps.push({
             entryId: event.entryId,
             textEnd: run.text.length,
@@ -462,7 +479,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           // entry ids, so this is the same lookup reconcile makes.
           if (current && get().items.some((i) => i.key === event.entryId)) {
             run.persisted = run.text.length;
-            set({ streaming: "", liveActions: [] });
+            set({ streaming: "", thinking: false, liveActions: [] });
           }
           break;
         case "toolFinished":
@@ -598,6 +615,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // its own card when both the call and this read failed.
       set((s) => ({
         streaming: "",
+        thinking: false,
         liveActions: [],
         // Without a read, the command's own ending says what it can. A
         // command that completed left the engine's status word — an
@@ -658,6 +676,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           }
         : {}),
       streaming: "",
+      thinking: false,
       liveActions: [],
     });
     return true;
@@ -714,6 +733,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       liveRuns.set(sessionId, {
         text: "",
         persisted: 0,
+        thinking: false,
         actions: [],
         steps: [],
         status: "running",
@@ -786,6 +806,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       const seen = reconcile(run, entries);
       run.persisted = seen.persisted;
       patch.streaming = run.text.slice(run.persisted);
+      patch.thinking = run.thinking;
       patch.liveActions = seen.actions;
       patch.status = isParkedStatus(pending.status)
         ? pending.status
@@ -832,6 +853,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     status: "idle",
     items: [],
     streaming: "",
+    thinking: false,
     liveActions: [],
     lastRun: null,
     pendingApproval: null,
@@ -846,6 +868,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         sessionId,
         items: [],
         streaming: "",
+        thinking: false,
         liveActions: [],
         lastRun: null,
         pendingApproval: null,
@@ -870,6 +893,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (live && !read) {
         set((s) => ({
           streaming: live.text.slice(live.persisted),
+          thinking: live.thinking,
           liveActions: live.actions,
           status: isParkedStatus(s.status) ? s.status : live.status,
         }));
@@ -893,6 +917,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         sessionId: null,
         items: [],
         streaming: "",
+        thinking: false,
         liveActions: [],
         lastRun: null,
         pendingApproval: null,
@@ -1570,15 +1595,24 @@ export function toItems(
           note: paired[i].outcome?.note,
         }));
         const text = entry.content ?? "";
+        const thinking = entry.thinking ?? "";
         // A turn with neither text nor calls is an interruption artefact;
         // an empty bubble would only confuse.
-        if (text || actions.length) {
+        if (text || actions.length || thinking) {
           items.push({
             key: entry.id,
             kind: "assistant",
             text,
             actions: actions.length ? actions : undefined,
             interrupted: entry.interrupted,
+            ...(thinking
+              ? {
+                  thinking,
+                  ...(entry.thinking_ms !== undefined
+                    ? { thinkingMs: entry.thinking_ms }
+                    : {}),
+                }
+              : {}),
           });
         }
         if (index === lastStep) items.push(...afterLastStep);

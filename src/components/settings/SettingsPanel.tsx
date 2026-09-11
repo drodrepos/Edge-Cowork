@@ -21,6 +21,7 @@ import type {
   Profile,
   SearchKind,
   SearchProviderConfig,
+  Thinking,
 } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
 import { folderName } from "@/components/task/FolderChip";
@@ -31,6 +32,7 @@ import {
   IconButton,
   SegmentedControl,
 } from "@/components/ui/primitives";
+import { THINKING_OPTIONS, parseExtraBody } from "./modelEditor";
 import "./SettingsPanel.css";
 import { formatBytes } from "@/lib/formatBytes";
 import {
@@ -186,6 +188,7 @@ function ModelsPane() {
       context_window: 32768,
       temperature: 0.7,
       searches_web: false,
+      thinking: "default",
     });
   };
 
@@ -311,6 +314,7 @@ function ModelsPane() {
             context_window: 32768,
             temperature: 0.7,
             searches_web: false,
+            thinking: "default",
           })
         }
       >
@@ -345,6 +349,10 @@ function ModelEditor({
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState(config);
+  const [extraText, setExtraText] = useState(
+    config.extra_body ? JSON.stringify(config.extra_body, null, 2) : "",
+  );
+  const extra = parseExtraBody(extraText);
   const [apiKey, setApiKey] = useState("");
   const [touched, setTouched] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -359,11 +367,18 @@ function ModelEditor({
     draft.label.trim() &&
     draft.base_url.trim() &&
     draft.model.trim() &&
-    contextValid;
+    contextValid &&
+    extra.ok;
+  const toSave = (): ModelConfig => ({
+    ...draft,
+    extra_body: extra.ok ? extra.value : draft.extra_body,
+  });
 
   // A typed API key or any changed field is unsaved work; pane switches
   // consult this so they can confirm before unmounting it.
-  useEditorDirty(touched || JSON.stringify(draft) !== JSON.stringify(config));
+  useEditorDirty(
+    touched || JSON.stringify(toSave()) !== JSON.stringify(config),
+  );
 
   // Escape closes this editor and stops there — the panel behind it (and
   // this draft) survives the keypress.
@@ -468,6 +483,42 @@ function ModelEditor({
         />
       </Field>
 
+      <Field
+        label="Thinking"
+        hint="How much the model reasons before it answers. Which levels a model accepts varies — if unsure, leave on Model default."
+      >
+        <select
+          className="ec-input"
+          value={draft.thinking}
+          onChange={(e) =>
+            setDraft({ ...draft, thinking: e.target.value as Thinking })
+          }
+        >
+          {THINKING_OPTIONS.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </Field>
+
+      <Field
+        label="Extra request fields"
+        hint={
+          extra.ok
+            ? "Advanced. A JSON object added to every request to this model, on top of the settings above. Use the names and units your server documents for the options you add here — tokens for a reasoning budget, for example. A field that sets reasoning effort replaces the Thinking choice in the list above."
+            : 'Enter a JSON object, like {"reasoning": {"max_tokens": 2048}}, or leave this empty.'
+        }
+      >
+        <textarea
+          className="ec-input mono"
+          rows={3}
+          value={extraText}
+          placeholder='{"reasoning": {"max_tokens": 2048}}'
+          onChange={(e) => setExtraText(e.target.value)}
+        />
+      </Field>
+
       <label className="ec-check">
         <input
           type="checkbox"
@@ -497,7 +548,7 @@ function ModelEditor({
             setSaveError(null);
             setSaving(true);
             try {
-              await onSave(draft, touched ? apiKey || null : undefined);
+              await onSave(toSave(), touched ? apiKey || null : undefined);
             } catch (e) {
               // Swallowing this used to leave the dialog looking frozen —
               // no save, no explanation.

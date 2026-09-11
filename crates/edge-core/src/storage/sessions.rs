@@ -223,6 +223,14 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         answers_through: Option<String>,
+        /// The model's reasoning for this step: shown behind the
+        /// transcript's disclosure, never sent back to the model.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        thinking: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        thinking_ms: Option<u64>,
     },
     Tool {
         call_id: String,
@@ -1741,6 +1749,8 @@ mod tests {
                 }),
                 stop: Some(StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
             SessionEntry::ApprovalRequest {
@@ -1782,6 +1792,8 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::EndTurn),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
             SessionEntry::Event {
@@ -1959,6 +1971,46 @@ mod tests {
         }
         let back = s.entries(&meta.id).unwrap();
         assert_eq!(back, sample_entries());
+    }
+
+    #[test]
+    fn a_step_logged_before_reasoning_existed_reads_with_none_and_a_reasoning_step_round_trips() {
+        let old =
+            r#"{"t":"assistant","id":"a1","ts":1,"content":"hi","model":"m","interrupted":false}"#;
+        let e: SessionEntry = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            e,
+            SessionEntry::Assistant {
+                thinking: None,
+                thinking_ms: None,
+                ..
+            }
+        ));
+        let without = serde_json::to_string(&e).unwrap();
+        assert!(
+            !without.contains("thinking"),
+            "absent fields stay absent: {without}"
+        );
+
+        let with = SessionEntry::Assistant {
+            id: "a2".into(),
+            ts: 2,
+            content: Some("Here.".into()),
+            tool_calls: vec![],
+            model: "m".into(),
+            usage: None,
+            stop: Some(StopReason::EndTurn),
+            interrupted: false,
+            thinking: Some("Let me see.".into()),
+            thinking_ms: Some(1200),
+            answers_through: None,
+        };
+        let line = serde_json::to_string(&with).unwrap();
+        assert!(
+            line.contains(r#""thinking":"Let me see.""#) && line.contains(r#""thinking_ms":1200"#),
+            "{line}"
+        );
+        assert_eq!(serde_json::from_str::<SessionEntry>(&line).unwrap(), with);
     }
 
     /// Logs written before every entry type carried `ts` must keep loading:
@@ -3074,6 +3126,8 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::EndTurn),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: Some(u1),
             },
         )
@@ -3130,6 +3184,8 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::EndTurn),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: Some("u2".into()),
             },
         )
@@ -3167,6 +3223,8 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::EndTurn),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: Some(u1),
             },
         )
@@ -3232,6 +3290,8 @@ mod tests {
                 usage: None,
                 stop: Some(StopReason::ToolCalls),
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )
@@ -3326,6 +3386,8 @@ mod tests {
                 usage: None,
                 stop: None,
                 interrupted: false,
+                thinking: None,
+                thinking_ms: None,
                 answers_through: None,
             },
         )

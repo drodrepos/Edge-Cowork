@@ -26,7 +26,12 @@ queued: boolean, } | { "t": "assistant", id: string, ts: number, content?: strin
  * this existed, where a step is taken to have seen everything
  * logged before it.
  */
-answers_through?: string, } | { "t": "tool", call_id: string, ts: number, name: string, status: ToolResultStatus, result: unknown, } | { "t": "approval_request", id: string, ts: number, call_id: string, tool: string, summary: string, risk: RiskTier, 
+answers_through?: string, 
+/**
+ * The model's reasoning for this step: shown behind the
+ * transcript's disclosure, never sent back to the model.
+ */
+thinking?: string, thinking_ms?: number, } | { "t": "tool", call_id: string, ts: number, name: string, status: ToolResultStatus, result: unknown, } | { "t": "approval_request", id: string, ts: number, call_id: string, tool: string, summary: string, risk: RiskTier, 
 /**
  * Set when this card is the blast-radius pause: how many mutations
  * a remembered rule had auto-approved this run before the gate

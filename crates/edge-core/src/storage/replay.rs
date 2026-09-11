@@ -576,6 +576,8 @@ mod tests {
             usage: None,
             stop: Some(StopReason::EndTurn),
             interrupted: false,
+            thinking: None,
+            thinking_ms: None,
             answers_through: None,
         }
     }
@@ -590,6 +592,8 @@ mod tests {
             usage: Some(Usage::default()),
             stop: Some(StopReason::ToolCalls),
             interrupted: false,
+            thinking: None,
+            thinking_ms: None,
             answers_through: None,
         }
     }
@@ -1241,6 +1245,28 @@ mod tests {
         }
     }
 
+    /// The step's reasoning is the log's to keep; the wire never sees it.
+    #[test]
+    fn a_step_s_reasoning_stays_out_of_the_messages() {
+        let mut step = assistant_text("a1", "Here.");
+        if let SessionEntry::Assistant {
+            thinking,
+            thinking_ms,
+            ..
+        } = &mut step
+        {
+            *thinking = Some("Let me weigh the options.".into());
+            *thinking_ms = Some(1200);
+        }
+        let state = replay(&[user("u1", "go"), step]);
+        let wire = serde_json::to_string(&state.messages).unwrap();
+        assert!(!wire.contains("weigh the options"), "{wire}");
+        assert_eq!(
+            state.messages.last().unwrap().content.as_deref(),
+            Some("Here.")
+        );
+    }
+
     /// A reply the log marks interrupted goes to the model with the note;
     /// a finished one goes as it was. The log itself is untouched — the
     /// note is a wire-only reading of the entry's own flag.
@@ -1255,6 +1281,8 @@ mod tests {
             usage: None,
             stop: None,
             interrupted: true,
+            thinking: None,
+            thinking_ms: None,
             answers_through: Some("u1".into()),
         };
         let state = replay(&[
@@ -1505,6 +1533,8 @@ mod tests {
             usage: None,
             stop: None,
             interrupted: true,
+            thinking: None,
+            thinking_ms: None,
             answers_through: Some("u1".into()),
         };
         let entries = vec![

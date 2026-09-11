@@ -5,6 +5,7 @@
 pub mod accumulator;
 pub mod discovery;
 pub mod openai_compat;
+pub mod think_tags;
 
 use std::pin::Pin;
 
