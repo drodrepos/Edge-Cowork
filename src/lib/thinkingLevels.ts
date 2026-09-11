@@ -1,16 +1,29 @@
 import type { Thinking } from "@/ipc/types";
 
-/** Every rung of the Thinking setting with the words the app uses for it,
-    Model default first. */
-export const THINKING_OPTIONS: readonly [Thinking, string][] = [
-  ["default", "Model default"],
-  ["off", "Off"],
-  ["low", "Low"],
-  ["medium", "Medium"],
-  ["high", "High"],
-  ["xhigh", "Extra high"],
+/** The words the app uses for each rung; a rung added to the setting
+    must be named here before the code typechecks. */
+export const THINKING_NAMES: Record<Thinking, string> = {
+  default: "Model default",
+  off: "Off",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+};
+
+/** Picker order, Model default first. */
+export const THINKING_ORDER: readonly Thinking[] = [
+  "default",
+  "off",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
 ];
 
+export const THINKING_OPTIONS: readonly [Thinking, string][] =
+  THINKING_ORDER.map((value) => [value, THINKING_NAMES[value]]);
+
 export function thinkingName(value: Thinking): string {
-  return THINKING_OPTIONS.find(([v]) => v === value)?.[1] ?? value;
+  return THINKING_NAMES[value];
 }

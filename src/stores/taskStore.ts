@@ -427,6 +427,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     });
   };
 
+  /** The live step's run of thought is over: at the engine's word, or
+      when the step lands. */
+  const endThinking = (run: LiveRun, current: boolean) => {
+    run.thinking = false;
+    if (current && get().thinking) set({ thinking: false });
+  };
+
   /** Events are addressed to the session that produced them: the run's
       record first, watched or not, then the view if it is showing that
       session. */
@@ -449,19 +456,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           break;
         case "textDelta":
           run.text += event.delta;
-          run.thinking = false;
-          if (current) {
-            scheduleFlush();
-            if (get().thinking) set({ thinking: false });
-          }
+          if (current) scheduleFlush();
           break;
         case "thinkingStarted":
           run.thinking = true;
           if (current) set({ thinking: true });
           break;
         case "thinkingEnded":
-          run.thinking = false;
-          if (current && get().thinking) set({ thinking: false });
+          endThinking(run, current);
           break;
         case "toolStarted":
           run.actions = [
@@ -470,8 +472,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           ];
           break;
         case "stepPersisted":
-          run.thinking = false;
-          if (current && get().thinking) set({ thinking: false });
+          endThinking(run, current);
           run.steps.push({
             entryId: event.entryId,
             textEnd: run.text.length,

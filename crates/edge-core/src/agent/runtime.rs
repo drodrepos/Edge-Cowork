@@ -65,7 +65,6 @@ struct Streamed {
     thinking: String,
     thinking_from: Option<Instant>,
     thinking_ms: u64,
-    run_blank: bool,
     announced: bool,
 }
 
@@ -75,13 +74,11 @@ impl Streamed {
     fn think(&mut self, delta: &str) -> bool {
         if self.thinking_from.is_none() {
             self.thinking_from = Some(Instant::now());
-            self.run_blank = true;
         }
         self.thinking.push_str(delta);
-        if !self.run_blank || delta.trim().is_empty() {
+        if self.announced || delta.trim().is_empty() {
             return false;
         }
-        self.run_blank = false;
         self.announced = true;
         true
     }

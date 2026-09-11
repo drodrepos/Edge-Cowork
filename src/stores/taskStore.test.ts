@@ -1692,6 +1692,7 @@ describe("running a turn", () => {
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().thinking).toBe(true);
 
+    emit({ type: "thinkingEnded" });
     emit({ type: "textDelta", delta: "Here." });
     expect(useTaskStore.getState().thinking).toBe(false);
     expect(useTaskStore.getState().streaming).toBe("Here.");
@@ -1754,6 +1755,7 @@ describe("running a turn", () => {
     emit({ type: "thinkingEnded" });
     expect(useTaskStore.getState().thinking).toBe(false);
     emit({ type: "thinkingStarted" });
+    emit({ type: "thinkingEnded" });
     emit({ type: "textDelta", delta: "Some prose. " });
     expect(useTaskStore.getState().thinking).toBe(false);
     emit({ type: "thinkingStarted" });
