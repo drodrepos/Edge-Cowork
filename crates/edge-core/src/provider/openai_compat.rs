@@ -20,10 +20,6 @@ use crate::provider::accumulator::{DeltaToolCall, ToolCallAccumulator};
 use crate::provider::think_tags::{Piece, ThinkTags};
 use crate::provider::{EventStream, Provider, ProviderError};
 
-/// Body fields the app sets itself; an extra request field of the same
-/// name is ignored.
-pub const RESERVED_FIELDS: [&str; 4] = ["model", "messages", "stream", "tools"];
-
 #[derive(Debug, Clone)]
 pub struct OpenAiCompat {
     /// Base URL including the version segment, e.g. `http://127.0.0.1:11434/v1`.
@@ -125,15 +121,6 @@ impl OpenAiCompat {
         }
         if let Some(effort) = &req.reasoning_effort {
             body["reasoning_effort"] = json!(effort);
-        }
-        if let Some(extra) = &req.extra_body {
-            for (key, value) in extra {
-                if RESERVED_FIELDS.contains(&key.as_str()) {
-                    tracing::warn!(field = %key, "extra request field ignored: set by the app");
-                    continue;
-                }
-                body[key] = value.clone();
-            }
         }
         body
     }
@@ -272,13 +259,24 @@ impl<S> Decode<S> {
             });
         }
         for choice in chunk.choices {
-            if let Some(reasoning) = [choice.delta.reasoning_content, choice.delta.reasoning]
+            let reasoning_fields = [choice.delta.reasoning_content, choice.delta.reasoning];
+            match reasoning_fields
                 .iter()
                 .flatten()
                 .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
             {
-                self.out
-                    .push_back(ProviderEvent::ThinkingDelta(reasoning.to_string()));
+                Some(reasoning) => self
+                    .out
+                    .push_back(ProviderEvent::ThinkingDelta(reasoning.to_string())),
+                None => {
+                    if reasoning_fields
+                        .iter()
+                        .flatten()
+                        .any(|v| !v.is_string() && !v.is_null())
+                    {
+                        tracing::debug!("reasoning field ignored: not a string");
+                    }
+                }
             }
             if let Some(content) = choice.delta.content
                 && !content.is_empty()

@@ -1738,6 +1738,30 @@ describe("running a turn", () => {
     await sending;
   });
 
+  it("the end of a run of thought clears the label before the arguments stream, and a later run raises it again", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("hello");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "thinkingStarted" });
+    emit({ type: "thinkingEnded" });
+    expect(useTaskStore.getState().thinking).toBe(false);
+    emit({ type: "thinkingStarted" });
+    emit({ type: "textDelta", delta: "Some prose. " });
+    expect(useTaskStore.getState().thinking).toBe(false);
+    emit({ type: "thinkingStarted" });
+    expect(useTaskStore.getState().thinking).toBe(true);
+    run.resolve("idle");
+    await sending;
+  });
+
   it("an answer during a run waits for the run, and a card the log does not hold is dropped", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");

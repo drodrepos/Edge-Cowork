@@ -32,8 +32,4 @@ temperature: number,
  * True for an endpoint that retrieves web content server-side; the
  * app then offers no search of its own for this model.
  */
-searches_web: boolean, thinking: Thinking, 
-/**
- * Merged into every request to this model, last, so its fields win.
- */
-extra_body?: Record<string, unknown>, };
+searches_web: boolean, thinking: Thinking, };

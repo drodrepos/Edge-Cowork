@@ -73,14 +73,18 @@ impl ThinkTags {
                         return out;
                     }
                 },
-                Phase::Prose { closer_open: true } => match buf.find(CLOSE) {
-                    Some(at) => {
+                Phase::Prose { closer_open: true } => match (buf.find(OPEN), buf.find(CLOSE)) {
+                    (Some(o), c) if c.is_none_or(|c| o < c) => {
+                        self.phase = Phase::Prose { closer_open: false };
+                    }
+                    (_, Some(at)) => {
                         self.push_text(&mut out, &buf[..at]);
                         buf.drain(..at + CLOSE.len());
                         self.phase = Phase::Prose { closer_open: false };
                     }
-                    None => {
-                        let cut = buf.len() - partial_tag_len(&buf, CLOSE);
+                    _ => {
+                        let cut = buf.len()
+                            - partial_tag_len(&buf, OPEN).max(partial_tag_len(&buf, CLOSE));
                         self.push_text(&mut out, &buf[..cut]);
                         self.held = buf[cut..].to_string();
                         return out;
@@ -222,6 +226,19 @@ mod tests {
                 "You look for the opening <think> marker and drop the rest.".into()
             )
         );
+    }
+
+    #[test]
+    fn prose_that_opens_a_literal_tag_keeps_its_closer() {
+        let whole = "the text between <think> and </think> is the reasoning.";
+        for cut in 0..=whole.len() {
+            let (a, b) = whole.split_at(cut);
+            assert_eq!(
+                joined(&run(&[a, b])),
+                (String::new(), whole.into()),
+                "cut at {cut}"
+            );
+        }
     }
 
     #[test]

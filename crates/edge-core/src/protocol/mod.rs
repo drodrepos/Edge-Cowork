@@ -95,8 +95,6 @@ pub struct ChatRequest {
     pub context_window: Option<u32>,
     /// Sent as `reasoning_effort` when set.
     pub reasoning_effort: Option<String>,
-    /// Merged into the request body last, field by field, so it wins.
-    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]

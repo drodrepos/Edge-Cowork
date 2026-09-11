@@ -23,7 +23,6 @@ fn request() -> ChatRequest {
         temperature: Some(0.7),
         context_window: None,
         reasoning_effort: None,
-        extra_body: None,
     }
 }
 
@@ -180,60 +179,6 @@ async fn the_first_tool_call_fragment_is_marked_before_the_calls_arrive() {
 }
 
 #[tokio::test]
-async fn extra_fields_never_replace_what_the_app_sets() {
-    let server = MockServer::start(vec![MockTurn::text("ok")]).await;
-    let provider = OpenAiCompat::new(server.base_url.clone(), None);
-    let mut req = request();
-    req.extra_body = json!({
-        "stream": false,
-        "model": "other",
-        "messages": [],
-        "tools": [],
-        "think": false
-    })
-    .as_object()
-    .cloned();
-    let mut stream = provider.chat_stream(&req).await.unwrap();
-    while stream.next().await.is_some() {}
-    let body = &server.requests().await[0];
-    assert_eq!(body["stream"], true);
-    assert_eq!(body["model"], "mock-model");
-    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
-    assert_eq!(body["think"], false, "other fields still land");
-}
-
-#[tokio::test]
-async fn the_effort_word_is_sent_only_when_set_and_extra_fields_win() {
-    let server = MockServer::start(vec![MockTurn::text("ok"), MockTurn::text("ok")]).await;
-    let provider = OpenAiCompat::new(server.base_url.clone(), None);
-
-    let mut plain = provider.chat_stream(&request()).await.unwrap();
-    while plain.next().await.is_some() {}
-
-    let mut req = request();
-    req.reasoning_effort = Some("high".into());
-    req.extra_body = json!({"temperature": 0.1, "think": false})
-        .as_object()
-        .cloned();
-    let mut shaped = provider.chat_stream(&req).await.unwrap();
-    while shaped.next().await.is_some() {}
-
-    let requests = server.requests().await;
-    assert!(
-        requests[0].get("reasoning_effort").is_none(),
-        "nothing sent by default: {}",
-        requests[0]
-    );
-    assert_eq!(requests[1]["reasoning_effort"], "high");
-    assert_eq!(
-        requests[1]["temperature"], 0.1,
-        "an extra field replaces the setting's own"
-    );
-    assert_eq!(requests[1]["think"], false);
-}
-
-#[tokio::test]
 async fn plain_text_turn_streams_and_ends() {
     let server = MockServer::start(vec![MockTurn::text("Hello there, world.")]).await;
     let events = collect(&server).await;
@@ -377,4 +322,26 @@ async fn discovery_lists_models_and_probe_finds_endpoint() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].base_url, server.base_url);
     assert_eq!(found[0].model_ids, vec!["mock-model".to_string()]);
+}
+
+#[tokio::test]
+async fn the_effort_word_is_sent_only_when_set() {
+    let server = MockServer::start(vec![MockTurn::text("ok"), MockTurn::text("ok")]).await;
+    let provider = OpenAiCompat::new(server.base_url.clone(), None);
+
+    let mut plain = provider.chat_stream(&request()).await.unwrap();
+    while plain.next().await.is_some() {}
+
+    let mut req = request();
+    req.reasoning_effort = Some("high".into());
+    let mut shaped = provider.chat_stream(&req).await.unwrap();
+    while shaped.next().await.is_some() {}
+
+    let requests = server.requests().await;
+    assert!(
+        requests[0].get("reasoning_effort").is_none(),
+        "nothing sent by default: {}",
+        requests[0]
+    );
+    assert_eq!(requests[1]["reasoning_effort"], "high");
 }

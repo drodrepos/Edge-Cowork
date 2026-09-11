@@ -34,9 +34,11 @@ pub enum AgentEvent {
     TextDelta {
         delta: String,
     },
-    /// The step's reasoning has begun; the text itself lands on the
+    /// A run of reasoning has begun; the text itself lands on the
     /// persisted step, not on this channel.
     ThinkingStarted,
+    /// The run of reasoning gave way to prose or a tool call.
+    ThinkingEnded,
     /// An assistant step is in the log, under this entry id — emitted from
     /// the one persist funnel, so no path can skip it, and on the same
     /// channel as the deltas, so it is ordered with them. The frontend
@@ -144,6 +146,7 @@ mod tests {
                 r#"{"type":"textDelta","delta":"hi"}"#,
             ),
             (AgentEvent::ThinkingStarted, r#"{"type":"thinkingStarted"}"#),
+            (AgentEvent::ThinkingEnded, r#"{"type":"thinkingEnded"}"#),
             (
                 AgentEvent::ToolStarted {
                     call_id: "c1".into(),

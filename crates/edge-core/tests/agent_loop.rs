@@ -98,7 +98,6 @@ impl Harness {
                 project_instructions: String::new(),
                 model_searches_web: false,
                 thinking: Thinking::Default,
-                extra_body: None,
             },
             tx,
         );
@@ -154,7 +153,6 @@ impl Harness {
                 project_instructions: String::new(),
                 model_searches_web,
                 thinking: Thinking::Default,
-                extra_body: None,
             },
         );
     }
@@ -2617,7 +2615,6 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             project_instructions: String::new(),
             model_searches_web: false,
             thinking: Thinking::Default,
-            extra_body: None,
         },
         tx,
     );
@@ -7259,7 +7256,6 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             project_instructions: String::new(),
             model_searches_web: false,
             thinking: Thinking::Default,
-            extra_body: None,
         },
         tx,
     );
@@ -7934,10 +7930,26 @@ async fn the_thinking_span_excludes_the_tool_call_arguments_that_follow() {
         "the half-second of argument streaming is not thinking: {first}ms"
     );
     assert_eq!(spans[1], None, "the reply step did not think");
+
+    let order: Vec<&str> = h
+        .drain_events()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ThinkingStarted => Some("thinking-started"),
+            AgentEvent::ThinkingEnded => Some("thinking-ended"),
+            AgentEvent::ToolStarted { .. } => Some("tool-started"),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        order,
+        vec!["thinking-started", "thinking-ended", "tool-started"],
+        "the view hears the run end before the arguments stream"
+    );
 }
 
 #[tokio::test]
-async fn the_thinking_setting_and_extra_fields_shape_the_request() {
+async fn the_thinking_setting_shapes_the_request() {
     let mut h = Harness::start(
         vec![MockTurn::text("ok"), MockTurn::text("ok")],
         PermissionMode::AskToMakeChanges,
@@ -7956,9 +7968,6 @@ async fn the_thinking_setting_and_extra_fields_shape_the_request() {
             project_instructions: String::new(),
             model_searches_web: false,
             thinking: Thinking::High,
-            extra_body: json!({"temperature": 0.1, "think": false})
-                .as_object()
-                .cloned(),
         },
     );
     h.rt.send_message("two").unwrap();
@@ -7972,6 +7981,5 @@ async fn the_thinking_setting_and_extra_fields_shape_the_request() {
         requests[0]
     );
     assert_eq!(requests[1]["reasoning_effort"], "high");
-    assert_eq!(requests[1]["temperature"], 0.1, "the extra field wins");
-    assert_eq!(requests[1]["think"], false);
+    assert_eq!(requests[1]["temperature"], 0.7);
 }

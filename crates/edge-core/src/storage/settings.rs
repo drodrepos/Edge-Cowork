@@ -92,10 +92,6 @@ pub struct ModelConfig {
     pub searches_web: bool,
     #[serde(default)]
     pub thinking: Thinking,
-    /// Merged into every request to this model, last, so its fields win.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional, type = "Record<string, unknown>")]
-    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 fn default_context_window() -> u32 {
@@ -119,7 +115,6 @@ impl ModelConfig {
             temperature: default_temperature(),
             searches_web: false,
             thinking: Thinking::Default,
-            extra_body: None,
         }
     }
 }
@@ -314,23 +309,17 @@ mod tests {
         let raw = r#"{"id":"m1","label":"L","kind":"local","base_url":"http://a/v1","model":"a"}"#;
         let config: ModelConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(config.thinking, Thinking::Default);
-        assert_eq!(config.extra_body, None);
         let back = serde_json::to_value(&config).unwrap();
         assert_eq!(back["thinking"], "default");
-        assert!(back.get("extra_body").is_none(), "absent, not null: {back}");
     }
 
     #[test]
-    fn extra_request_fields_round_trip_as_an_object() {
+    fn the_thinking_setting_round_trips_by_its_word() {
         let mut config = ModelConfig::new_local("L", "http://a/v1", "a");
         config.thinking = Thinking::Off;
-        config.extra_body = serde_json::json!({"think": false, "top_k": 20})
-            .as_object()
-            .cloned();
         let raw = serde_json::to_string(&config).unwrap();
-        let back: ModelConfig = serde_json::from_str(&raw).unwrap();
-        assert_eq!(back, config);
         assert!(raw.contains(r#""thinking":"off""#), "{raw}");
+        assert_eq!(serde_json::from_str::<ModelConfig>(&raw).unwrap(), config);
     }
 
     #[test]

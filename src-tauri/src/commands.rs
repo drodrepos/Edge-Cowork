@@ -702,7 +702,6 @@ fn build_runtime(
             project_instructions,
             model_searches_web: model.searches_web,
             thinking: model.thinking,
-            extra_body: model.extra_body.clone(),
         },
         events,
     )?)

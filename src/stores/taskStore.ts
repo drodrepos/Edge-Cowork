@@ -459,6 +459,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           run.thinking = true;
           if (current) set({ thinking: true });
           break;
+        case "thinkingEnded":
+          run.thinking = false;
+          if (current && get().thinking) set({ thinking: false });
+          break;
         case "toolStarted":
           run.actions = [
             ...run.actions,
