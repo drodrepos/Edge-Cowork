@@ -7860,6 +7860,83 @@ async fn a_stop_mid_thought_keeps_the_partial_reasoning_on_the_interrupted_step(
 }
 
 #[tokio::test]
+async fn an_empty_think_block_announces_nothing_and_records_nothing() {
+    let mut h = Harness::start(
+        vec![MockTurn {
+            chunks: vec![
+                SseChunk::Text("<think>\n".into()),
+                SseChunk::Text("\n</think>\n\nHi.".into()),
+                SseChunk::FinishReason("stop".into()),
+                SseChunk::Done,
+            ],
+        }],
+        PermissionMode::AskToMakeChanges,
+    )
+    .await;
+    h.rt.send_message("go").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let events = h.drain_events();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ThinkingStarted)),
+        "a blank block is not thinking: {events:?}"
+    );
+    assert_eq!(
+        thinking_of(&h.entries()),
+        vec![(Some("Hi.".into()), None, false, false)]
+    );
+}
+
+#[tokio::test]
+async fn the_thinking_span_excludes_the_tool_call_arguments_that_follow() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |grant| {
+        let path = grant.to_string_lossy().into_owned();
+        vec![
+            MockTurn {
+                chunks: vec![
+                    reasoning_chunk("reasoning_content", "plan"),
+                    SseChunk::DelayMs(80),
+                    SseChunk::ToolCallDelta {
+                        index: Some(0),
+                        id: Some("c1".into()),
+                        name: Some("list_dir".into()),
+                        args_fragment: "{\"path\":".into(),
+                    },
+                    SseChunk::DelayMs(500),
+                    SseChunk::ToolCallDelta {
+                        index: Some(0),
+                        id: None,
+                        name: None,
+                        args_fragment: format!("\"{path}\"}}"),
+                    },
+                    SseChunk::FinishReason("tool_calls".into()),
+                    SseChunk::Done,
+                ],
+            },
+            MockTurn::text("done"),
+        ]
+    })
+    .await;
+    h.rt.send_message("look").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let spans: Vec<Option<u64>> = h
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::Assistant { thinking_ms, .. } => Some(*thinking_ms),
+            _ => None,
+        })
+        .collect();
+    let first = spans[0].expect("the step thought");
+    assert!(
+        first < 400,
+        "the half-second of argument streaming is not thinking: {first}ms"
+    );
+    assert_eq!(spans[1], None, "the reply step did not think");
+}
+
+#[tokio::test]
 async fn the_thinking_setting_and_extra_fields_shape_the_request() {
     let mut h = Harness::start(
         vec![MockTurn::text("ok"), MockTurn::text("ok")],

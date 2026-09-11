@@ -59,32 +59,35 @@ pub struct RuntimeConfig {
 }
 
 /// What one step has streamed so far: the reply text, the reasoning
-/// beside it, and the span the reasoning took.
+/// beside it, and the time the reasoning took.
 #[derive(Debug, Default)]
 struct Streamed {
     text: String,
     thinking: String,
     thinking_from: Option<Instant>,
-    thinking_ms: Option<u64>,
+    thinking_ms: u64,
+    announced: bool,
 }
 
 impl Streamed {
-    /// Returns true on the step's first thought.
+    /// Returns true once, on the step's first non-blank thought.
     fn think(&mut self, delta: &str) -> bool {
-        let first = self.thinking_from.is_none();
-        if first {
+        if self.thinking_from.is_none() {
             self.thinking_from = Some(Instant::now());
         }
-        self.thinking_ms = None;
         self.thinking.push_str(delta);
-        first
+        if self.announced || self.thinking.trim().is_empty() {
+            return false;
+        }
+        self.announced = true;
+        true
     }
 
-    /// The first event after a thought closes the span; a later thought
-    /// reopens it.
+    /// The first event after a run of thoughts closes it; the time between
+    /// runs is not counted.
     fn thinking_over(&mut self) {
-        if let (Some(from), None) = (self.thinking_from, self.thinking_ms) {
-            self.thinking_ms = Some(from.elapsed().as_millis() as u64);
+        if let Some(from) = self.thinking_from.take() {
+            self.thinking_ms += from.elapsed().as_millis() as u64;
         }
     }
 
@@ -93,10 +96,7 @@ impl Streamed {
         if thinking.is_empty() {
             (None, None)
         } else {
-            (
-                Some(thinking.to_string()),
-                Some(self.thinking_ms.unwrap_or(0)),
-            )
+            (Some(thinking.to_string()), Some(self.thinking_ms))
         }
     }
 }
@@ -854,6 +854,7 @@ impl SessionRuntime {
                             self.emit(AgentEvent::ThinkingStarted);
                         }
                     }
+                    Some(ProviderEvent::ToolCallsStarted) => streamed.thinking_over(),
                     Some(ProviderEvent::ToolCallReady(c)) => calls.push(c),
                     Some(ProviderEvent::Usage(u)) => usage = Some(u),
                     Some(ProviderEvent::Done(s)) => { stop = s; break; }
@@ -2470,36 +2471,34 @@ mod streamed_tests {
     use std::time::Duration;
 
     #[test]
-    fn the_span_runs_from_the_first_thought_to_the_first_event_after_the_last() {
+    fn runs_of_thought_add_up_and_the_time_between_them_does_not_count() {
         let mut s = Streamed::default();
         assert!(s.think("a"), "the first thought is announced");
         assert!(!s.think("b"), "later thoughts are not");
         sleep(Duration::from_millis(20));
         s.thinking_over();
-        let first = s.thinking_ms.unwrap();
+        let first = s.thinking_ms;
         assert!(first >= 20, "{first}");
         s.thinking_over();
-        assert_eq!(
-            s.thinking_ms,
-            Some(first),
-            "a later event does not stretch it"
-        );
+        assert_eq!(s.thinking_ms, first, "a later event does not stretch it");
+        sleep(Duration::from_millis(60));
         assert!(!s.think("c"));
         sleep(Duration::from_millis(20));
         s.thinking_over();
-        assert!(
-            s.thinking_ms.unwrap() >= first + 20,
-            "a later thought reopens it"
-        );
-        assert_eq!(s.record(), (Some("abc".into()), s.thinking_ms));
+        let total = s.thinking_ms;
+        assert!(total >= first + 20, "the second run counts: {total}");
+        assert!(total < first + 60, "the gap between runs does not: {total}");
+        assert_eq!(s.record(), (Some("abc".into()), Some(total)));
     }
 
     #[test]
-    fn whitespace_only_thinking_is_no_thinking() {
+    fn whitespace_only_thinking_is_no_thinking_and_is_never_announced() {
         let mut s = Streamed::default();
-        s.think("\n\n");
+        assert!(!s.think("\n\n"), "a blank thought announces nothing");
         s.thinking_over();
         assert_eq!(s.record(), (None, None));
+        assert!(s.think("real"), "announced on the first non-blank thought");
+        assert!(!s.think(" more"));
     }
 
     #[test]

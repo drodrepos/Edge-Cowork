@@ -126,6 +126,9 @@ pub enum ProviderEvent {
     TextDelta(String),
     /// Reasoning text: kept for the transcript's disclosure, never prose.
     ThinkingDelta(String),
+    /// The first tool-call fragment arrived; the calls follow, complete,
+    /// once the stream concludes.
+    ToolCallsStarted,
     /// A complete tool call whose arguments parsed as JSON.
     ToolCallReady(ToolCall),
     Usage(Usage),

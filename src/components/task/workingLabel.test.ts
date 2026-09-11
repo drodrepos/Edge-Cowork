@@ -20,14 +20,23 @@ describe("workingLabel", () => {
     );
   });
 
-  it("lets the action rows stand alone once they exist", () => {
-    expect(workingLabel({ ...base, liveActionCount: 2 })).toBeNull();
+  it("reads Thinking… over an earlier step's text still on screen", () => {
+    expect(
+      workingLabel({
+        ...base,
+        thinking: true,
+        streaming: "I'll check the folder.",
+        liveActionCount: 1,
+      }),
+    ).toBe("Thinking…");
   });
 
-  it("goes as soon as prose streams, and when nothing runs", () => {
-    expect(
-      workingLabel({ ...base, thinking: true, streaming: "He" }),
-    ).toBeNull();
+  it("lets prose and action rows stand alone", () => {
+    expect(workingLabel({ ...base, liveActionCount: 2 })).toBeNull();
+    expect(workingLabel({ ...base, streaming: "He" })).toBeNull();
+  });
+
+  it("shows nothing when nothing runs", () => {
     expect(
       workingLabel({ ...base, running: false, thinking: true }),
     ).toBeNull();

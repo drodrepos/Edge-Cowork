@@ -1,5 +1,6 @@
 //! Inline `<think>` blocks in streamed content, split into reasoning and
-//! prose. A tag may arrive split across deltas; a block may never close.
+//! prose. A block is recognised only at the start of a step; a tag may
+//! arrive split across deltas; a block may never close.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
@@ -10,11 +11,28 @@ pub enum Piece {
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Start,
+    Inside,
+    Prose { closer_open: bool },
+}
+
+#[derive(Debug)]
 pub struct ThinkTags {
-    inside: bool,
+    phase: Phase,
     held: String,
-    skip_ws: bool,
+    after_block: Option<String>,
+}
+
+impl Default for ThinkTags {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Start,
+            held: String::new(),
+            after_block: None,
+        }
+    }
 }
 
 impl ThinkTags {
@@ -27,70 +45,90 @@ impl ThinkTags {
         let mut buf = std::mem::take(&mut self.held);
         buf.push_str(delta);
         loop {
-            if self.inside {
-                match buf.find(CLOSE) {
+            match self.phase {
+                Phase::Start => {
+                    let body = buf.trim_start();
+                    if body.is_empty() || (body.len() < OPEN.len() && OPEN.starts_with(body)) {
+                        self.held = buf;
+                        return out;
+                    }
+                    if let Some(rest) = body.strip_prefix(OPEN) {
+                        buf = rest.to_string();
+                        self.phase = Phase::Inside;
+                    } else {
+                        self.phase = Phase::Prose { closer_open: true };
+                    }
+                }
+                Phase::Inside => match buf.find(CLOSE) {
                     Some(at) => {
                         self.push_thinking(&mut out, &buf[..at]);
                         buf.drain(..at + CLOSE.len());
-                        self.inside = false;
-                        self.skip_ws = true;
+                        self.phase = Phase::Prose { closer_open: false };
+                        self.after_block = Some(String::new());
                     }
                     None => {
-                        let cut = buf.len() - partial_tag_len(&buf, &[CLOSE]);
+                        let cut = buf.len() - partial_tag_len(&buf, CLOSE);
                         self.push_thinking(&mut out, &buf[..cut]);
                         self.held = buf[cut..].to_string();
                         return out;
                     }
-                }
-            } else {
-                let open = buf.find(OPEN);
-                let close = buf.find(CLOSE);
-                match (open, close) {
-                    (Some(o), c) if c.is_none_or(|c| o < c) => {
-                        self.push_text(&mut out, &buf[..o]);
-                        buf.drain(..o + OPEN.len());
-                        self.inside = true;
+                },
+                Phase::Prose { closer_open: true } => match buf.find(CLOSE) {
+                    Some(at) => {
+                        self.push_text(&mut out, &buf[..at]);
+                        buf.drain(..at + CLOSE.len());
+                        self.phase = Phase::Prose { closer_open: false };
                     }
-                    (_, Some(c)) => {
-                        self.push_text(&mut out, &buf[..c]);
-                        buf.drain(..c + CLOSE.len());
-                        self.skip_ws = true;
-                    }
-                    _ => {
-                        let cut = buf.len() - partial_tag_len(&buf, &[OPEN, CLOSE]);
+                    None => {
+                        let cut = buf.len() - partial_tag_len(&buf, CLOSE);
                         self.push_text(&mut out, &buf[..cut]);
                         self.held = buf[cut..].to_string();
                         return out;
                     }
+                },
+                Phase::Prose { closer_open: false } => {
+                    self.push_text(&mut out, &buf);
+                    return out;
                 }
             }
         }
     }
 
-    /// End of stream: whatever was held back is text or reasoning by the
-    /// state it was held in.
+    /// End of stream: whatever was held back is reasoning inside a block
+    /// that never closed, and text anywhere else.
     pub fn flush(&mut self) -> Vec<Piece> {
         let held = std::mem::take(&mut self.held);
         let mut out = Vec::new();
-        if self.inside {
-            self.push_thinking(&mut out, &held);
-        } else {
-            self.push_text(&mut out, &held);
+        match self.phase {
+            Phase::Inside => self.push_thinking(&mut out, &held),
+            Phase::Start | Phase::Prose { .. } => {
+                self.phase = Phase::Prose { closer_open: false };
+                self.push_text(&mut out, &held);
+            }
         }
         out
     }
 
     fn push_text(&mut self, out: &mut Vec<Piece>, text: &str) {
-        let text = if self.skip_ws {
-            text.trim_start()
-        } else {
-            text
+        let text = match self.after_block.take() {
+            None => text.to_string(),
+            Some(mut pending) => {
+                pending.push_str(text);
+                match pending.find(|c: char| !c.is_whitespace()) {
+                    None => {
+                        self.after_block = Some(pending);
+                        return;
+                    }
+                    Some(at) => {
+                        let cut = pending[..at].rfind('\n').map_or(0, |n| n + 1);
+                        pending[cut..].to_string()
+                    }
+                }
+            }
         };
-        if text.is_empty() {
-            return;
+        if !text.is_empty() {
+            out.push(Piece::Text(text));
         }
-        self.skip_ws = false;
-        out.push(Piece::Text(text.to_string()));
     }
 
     fn push_thinking(&mut self, out: &mut Vec<Piece>, text: &str) {
@@ -100,16 +138,12 @@ impl ThinkTags {
     }
 }
 
-/// How many trailing bytes of `buf` could be the start of one of `tags`.
-fn partial_tag_len(buf: &str, tags: &[&str]) -> usize {
-    let longest = tags.iter().map(|t| t.len()).max().unwrap_or(0);
-    (1..longest)
+/// How many trailing bytes of `buf` could be the start of `tag`.
+fn partial_tag_len(buf: &str, tag: &str) -> usize {
+    (1..tag.len())
         .rev()
         .filter(|n| buf.len() >= *n && buf.is_char_boundary(buf.len() - n))
-        .find(|n| {
-            let tail = &buf[buf.len() - n..];
-            tags.iter().any(|t| t.starts_with(tail))
-        })
+        .find(|n| tag.starts_with(&buf[buf.len() - n..]))
         .unwrap_or(0)
 }
 
@@ -161,6 +195,14 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_before_the_opening_tag_still_starts_the_block() {
+        assert_eq!(
+            joined(&run(&[" \n", "<thi", "nk>x</think>y"])),
+            ("x".into(), "y".into())
+        );
+    }
+
+    #[test]
     fn a_block_that_never_closes_is_all_thinking() {
         assert_eq!(
             joined(&run(&["<think>still ", "going"])),
@@ -169,26 +211,38 @@ mod tests {
     }
 
     #[test]
-    fn text_before_the_block_stays_text() {
+    fn an_opening_tag_after_prose_is_text() {
         assert_eq!(
-            joined(&run(&["Sure. <think>hmm</think> Done."])),
-            ("hmm".into(), "Sure. Done.".into())
+            joined(&run(&[
+                "You look for the opening <think> marker ",
+                "and drop the rest."
+            ])),
+            (
+                String::new(),
+                "You look for the opening <think> marker and drop the rest.".into()
+            )
         );
     }
 
     #[test]
-    fn two_blocks_both_route_to_thinking() {
+    fn a_second_block_in_the_same_step_is_text() {
         assert_eq!(
             joined(&run(&["<think>one</think>A<think>two</think>B"])),
-            ("onetwo".into(), "AB".into())
+            ("one".into(), "A<think>two</think>B".into())
         );
     }
 
     #[test]
-    fn a_closing_tag_with_no_opening_is_dropped() {
+    fn a_closing_tag_with_no_opening_is_dropped_and_its_paragraph_break_kept() {
         assert_eq!(
-            joined(&run(&["thoughts</think>\n\nanswer"])),
-            (String::new(), "thoughtsanswer".into())
+            joined(&run(&[
+                "so the answer is 42.</thi",
+                "nk>\n\nHere is the answer."
+            ])),
+            (
+                String::new(),
+                "so the answer is 42.\n\nHere is the answer.".into()
+            )
         );
     }
 
@@ -200,11 +254,25 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_tag_at_the_end_of_the_stream_is_text() {
+    fn blank_lines_after_a_block_go_but_indentation_stays() {
         assert_eq!(
-            run(&["a <th"]),
-            vec![Piece::Text("a ".into()), Piece::Text("<th".into())]
+            joined(&run(&[
+                "<think>x</think>\n",
+                "\n  ",
+                "  npm run build\n    npm test"
+            ])),
+            ("x".into(), "    npm run build\n    npm test".into())
         );
+        assert_eq!(
+            joined(&run(&["<think>x</think> Done."])),
+            ("x".into(), " Done.".into())
+        );
+    }
+
+    #[test]
+    fn a_partial_tag_at_the_end_of_the_stream_is_text() {
+        assert_eq!(joined(&run(&["a <th"])), (String::new(), "a <th".into()));
+        assert_eq!(joined(&run(&["a </th"])), (String::new(), "a </th".into()));
     }
 
     #[test]
@@ -221,5 +289,13 @@ mod tests {
             joined(&run(&["<think>still", " ", "going</think>ok"])),
             ("still going".into(), "ok".into())
         );
+    }
+
+    #[test]
+    fn nothing_is_held_back_once_the_block_has_closed() {
+        let mut tags = ThinkTags::new();
+        let mut out = tags.feed("<think>x</think>done <");
+        out.extend(tags.feed("/th"));
+        assert_eq!(joined(&out), ("x".into(), "done </th".into()));
     }
 }

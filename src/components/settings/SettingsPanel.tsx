@@ -32,7 +32,7 @@ import {
   IconButton,
   SegmentedControl,
 } from "@/components/ui/primitives";
-import { THINKING_OPTIONS, parseExtraBody } from "./modelEditor";
+import { THINKING_OPTIONS, extraBodyText, parseExtraBody } from "./modelEditor";
 import "./SettingsPanel.css";
 import { formatBytes } from "@/lib/formatBytes";
 import {
@@ -349,9 +349,7 @@ function ModelEditor({
   onCancel: () => void;
 }) {
   const [draft, setDraft] = useState(config);
-  const [extraText, setExtraText] = useState(
-    config.extra_body ? JSON.stringify(config.extra_body, null, 2) : "",
-  );
+  const [extraText, setExtraText] = useState(extraBodyText(config.extra_body));
   const extra = parseExtraBody(extraText);
   const [apiKey, setApiKey] = useState("");
   const [touched, setTouched] = useState(false);
@@ -377,7 +375,9 @@ function ModelEditor({
   // A typed API key or any changed field is unsaved work; pane switches
   // consult this so they can confirm before unmounting it.
   useEditorDirty(
-    touched || JSON.stringify(toSave()) !== JSON.stringify(config),
+    touched ||
+      extraText !== extraBodyText(config.extra_body) ||
+      JSON.stringify(toSave()) !== JSON.stringify(config),
   );
 
   // Escape closes this editor and stops there — the panel behind it (and
@@ -507,7 +507,11 @@ function ModelEditor({
         hint={
           extra.ok
             ? "Advanced. A JSON object added to every request to this model, on top of the settings above. Use the names and units your server documents for the options you add here — tokens for a reasoning budget, for example. A field that sets reasoning effort replaces the Thinking choice in the list above."
-            : 'Enter a JSON object, like {"reasoning": {"max_tokens": 2048}}, or leave this empty.'
+            : extra.reason === "reserved"
+              ? `“${extra.key}” is set by Edge Cowork and cannot be changed here — nor can model, messages, stream, or tools.`
+              : extra.reason === "credential"
+                ? `Keys and tokens never belong here (“${extra.key}”). Use the API key field above; it stores them in your Mac's keychain.`
+                : 'Enter a JSON object, like {"reasoning": {"max_tokens": 2048}}, or leave this empty.'
         }
       >
         <textarea

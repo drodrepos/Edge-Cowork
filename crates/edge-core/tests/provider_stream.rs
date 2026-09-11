@@ -114,6 +114,96 @@ async fn inline_think_tags_stream_as_thinking_and_held_text_is_released_before_d
 }
 
 #[tokio::test]
+async fn a_reasoning_field_that_is_not_a_string_is_ignored_not_fatal() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![
+            SseChunk::Raw(
+                json!({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"content": "Here ", "reasoning": {"text": "x"}}, "finish_reason": null}]
+                })
+                .to_string(),
+            ),
+            SseChunk::Text("we go".into()),
+            SseChunk::FinishReason("stop".into()),
+            SseChunk::Done,
+        ],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(joined_text(&events), "Here we go", "{events:?}");
+    assert_eq!(joined_thinking(&events), "");
+}
+
+#[tokio::test]
+async fn reasoning_under_both_field_names_streams_once() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![
+            SseChunk::Raw(
+                json!({
+                    "id": "chatcmpl-mock",
+                    "object": "chat.completion.chunk",
+                    "choices": [{"index": 0, "delta": {"reasoning_content": "Let me weigh ", "reasoning": "Let me weigh "}, "finish_reason": null}]
+                })
+                .to_string(),
+            ),
+            SseChunk::Text("ok".into()),
+            SseChunk::FinishReason("stop".into()),
+            SseChunk::Done,
+        ],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(joined_thinking(&events), "Let me weigh ");
+}
+
+#[tokio::test]
+async fn the_first_tool_call_fragment_is_marked_before_the_calls_arrive() {
+    let args = json!({"path": "/g/notes.md", "content": "hello"});
+    let mut turn = MockTurn::tool_call("call_9", "write_file", &args);
+    turn.chunks
+        .insert(0, reasoning_chunk("reasoning_content", "plan"));
+    let server = MockServer::start(vec![turn]).await;
+    let events = collect(&server).await;
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| match e {
+            ProviderEvent::ThinkingDelta(_) => "thinking",
+            ProviderEvent::ToolCallsStarted => "calls-started",
+            ProviderEvent::ToolCallReady(_) => "call",
+            ProviderEvent::Done(_) => "done",
+            _ => "other",
+        })
+        .collect();
+    assert_eq!(kinds, vec!["thinking", "calls-started", "call", "done"]);
+}
+
+#[tokio::test]
+async fn extra_fields_never_replace_what_the_app_sets() {
+    let server = MockServer::start(vec![MockTurn::text("ok")]).await;
+    let provider = OpenAiCompat::new(server.base_url.clone(), None);
+    let mut req = request();
+    req.extra_body = json!({
+        "stream": false,
+        "model": "other",
+        "messages": [],
+        "tools": [],
+        "think": false
+    })
+    .as_object()
+    .cloned();
+    let mut stream = provider.chat_stream(&req).await.unwrap();
+    while stream.next().await.is_some() {}
+    let body = &server.requests().await[0];
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["model"], "mock-model");
+    assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["think"], false, "other fields still land");
+}
+
+#[tokio::test]
 async fn the_effort_word_is_sent_only_when_set_and_extra_fields_win() {
     let server = MockServer::start(vec![MockTurn::text("ok"), MockTurn::text("ok")]).await;
     let provider = OpenAiCompat::new(server.base_url.clone(), None);

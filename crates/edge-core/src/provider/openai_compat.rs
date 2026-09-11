@@ -20,6 +20,10 @@ use crate::provider::accumulator::{DeltaToolCall, ToolCallAccumulator};
 use crate::provider::think_tags::{Piece, ThinkTags};
 use crate::provider::{EventStream, Provider, ProviderError};
 
+/// Body fields the app sets itself; an extra request field of the same
+/// name is ignored.
+pub const RESERVED_FIELDS: [&str; 4] = ["model", "messages", "stream", "tools"];
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompat {
     /// Base URL including the version segment, e.g. `http://127.0.0.1:11434/v1`.
@@ -124,6 +128,10 @@ impl OpenAiCompat {
         }
         if let Some(extra) = &req.extra_body {
             for (key, value) in extra {
+                if RESERVED_FIELDS.contains(&key.as_str()) {
+                    tracing::warn!(field = %key, "extra request field ignored: set by the app");
+                    continue;
+                }
                 body[key] = value.clone();
             }
         }
@@ -154,9 +162,9 @@ struct WireDelta {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
-    reasoning_content: Option<String>,
+    reasoning_content: Option<serde_json::Value>,
     #[serde(default)]
-    reasoning: Option<String>,
+    reasoning: Option<serde_json::Value>,
     #[serde(default)]
     tool_calls: Option<Vec<WireDeltaToolCall>>,
 }
@@ -264,12 +272,13 @@ impl<S> Decode<S> {
             });
         }
         for choice in chunk.choices {
-            for reasoning in [choice.delta.reasoning_content, choice.delta.reasoning]
-                .into_iter()
+            if let Some(reasoning) = [choice.delta.reasoning_content, choice.delta.reasoning]
+                .iter()
                 .flatten()
-                .filter(|r| !r.is_empty())
+                .find_map(|v| v.as_str().filter(|s| !s.is_empty()))
             {
-                self.out.push_back(ProviderEvent::ThinkingDelta(reasoning));
+                self.out
+                    .push_back(ProviderEvent::ThinkingDelta(reasoning.to_string()));
             }
             if let Some(content) = choice.delta.content
                 && !content.is_empty()
@@ -278,6 +287,9 @@ impl<S> Decode<S> {
                 self.push_pieces(pieces);
             }
             if let Some(calls) = choice.delta.tool_calls {
+                if self.acc.is_none() {
+                    self.out.push_back(ProviderEvent::ToolCallsStarted);
+                }
                 let acc = self.acc.get_or_insert_with(ToolCallAccumulator::new);
                 for c in calls {
                     let (name, arguments) = match c.function {
