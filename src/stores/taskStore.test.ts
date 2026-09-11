@@ -26,6 +26,7 @@ vi.mock("@/ipc/commands", () => ({
 }));
 
 import * as api from "@/ipc/commands";
+import { isBranchPoint } from "@/components/task/branching";
 import {
   UNKNOWN_STATUS,
   isParkedStatus,
@@ -3983,6 +3984,54 @@ describe("the details rail", () => {
     expect(items[1].actions?.map((a) => a.callId)).toEqual(["c1"]);
   });
 
+  it("keeps the row of a plan call the engine refused, with its note", () => {
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+        planStep("a1", "p1", "Planning."),
+        toolResult("p1", "update_plan", "error", {
+          error: {
+            type: "invalid_arguments",
+            message: "update_plan requires 2-10 steps",
+          },
+        }),
+      ],
+      {},
+    );
+    expect(items[1].actions?.map((a) => [a.callId, a.status, a.note])).toEqual([
+      ["p1", "error", "the model's request was malformed"],
+    ]);
+  });
+
+  it("a reply whose only call was a plan update is an action turn, not a branch point", () => {
+    const items = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+        planStep("a1", "p1", "Here is my plan."),
+        toolResult("p1", "update_plan"),
+        { t: "user", id: "u2", ts: 3, content: "thanks", queued: false },
+        {
+          t: "assistant",
+          id: "a2",
+          ts: 4,
+          content: "Done.",
+          tool_calls: [],
+          model: "m",
+          interrupted: false,
+        },
+      ],
+      {},
+    );
+    expect(items[1]).toMatchObject({
+      key: "a1",
+      text: "Here is my plan.",
+      calls: 1,
+    });
+    expect(items[1].actions).toBeUndefined();
+    expect(isBranchPoint(items[1])).toBe(false);
+    expect(isBranchPoint(items[3])).toBe(true);
+  });
+
   it("shows the plan live, keeps it over a read that predates its result, and reads it back on reopen", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
@@ -4051,12 +4100,27 @@ describe("the details rail", () => {
       callId: "f1",
       status: "ok",
       summary: "Read a.test",
+      tier: "network",
     });
     emit({ type: "source", url: "https://a.test/1", title: "One" });
     emit({ type: "source", url: "https://a.test/1", title: "One again" });
     expect(useTaskStore.getState().sources).toEqual([
       { url: "https://a.test/1", title: "One" },
     ]);
+    expect(useTaskStore.getState().filesTick).toBe(tick);
+    emit({
+      type: "toolStarted",
+      callId: "w1",
+      tool: "write_file",
+      summary: "Write a.txt",
+    });
+    emit({
+      type: "toolFinished",
+      callId: "w1",
+      status: "ok",
+      summary: "Write a.txt",
+      tier: "write",
+    });
     expect(useTaskStore.getState().filesTick).toBe(tick + 1);
 
     (api.getTranscript as Mock).mockResolvedValue(

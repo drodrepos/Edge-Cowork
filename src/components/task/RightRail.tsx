@@ -20,11 +20,34 @@ import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { IconButton } from "@/components/ui/primitives";
 import { formatBytes } from "@/lib/formatBytes";
-import { sourceLabel } from "@/lib/railState";
+import { sourceHost, sourceLabel } from "@/lib/railState";
 import { folderName } from "./FolderChip";
 import "./RightRail.css";
 
-export function RightRail({ sessionId }: { sessionId: string }) {
+/** Whether the window is too narrow for the rail to sit beside the
+    conversation, so it opens over it instead when asked. */
+export function useNarrowWindow(): boolean {
+  const [narrow, setNarrow] = useState(() => window.matchMedia(NARROW).matches);
+  useEffect(() => {
+    const media = window.matchMedia(NARROW);
+    const update = () => setNarrow(media.matches);
+    update();
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, []);
+  return narrow;
+}
+
+const NARROW = "(max-width: 999px)";
+
+export function RightRail({
+  sessionId,
+  over,
+}: {
+  sessionId: string;
+  /** Drawn over the conversation rather than beside it. */
+  over: boolean;
+}) {
   const plan = useTaskStore((s) => s.plan);
   const sources = useTaskStore((s) => s.sources);
   const filesTick = useTaskStore((s) => s.filesTick);
@@ -35,7 +58,10 @@ export function RightRail({ sessionId }: { sessionId: string }) {
   const report = (e: unknown) => setError(String(e));
 
   return (
-    <aside className="ec-rail" aria-label="Task details">
+    <aside
+      className={`ec-rail${over ? " ec-rail--over" : ""}`}
+      aria-label="Task details"
+    >
       {plan ? (
         <section className="ec-rail__section">
           <h3 className="ec-rail__caption">Progress</h3>
@@ -90,6 +116,7 @@ export function RightRail({ sessionId }: { sessionId: string }) {
                 >
                   <Link size={12} strokeWidth={1.75} />
                   <span className="ec-rail__name">{sourceLabel(source)}</span>
+                  <SourceHost source={source} />
                 </button>
               </li>
             ))}
@@ -98,6 +125,14 @@ export function RightRail({ sessionId }: { sessionId: string }) {
       ) : null}
     </aside>
   );
+}
+
+/** The site beside a source's title, so where a click leads is on the
+    row and not only in its hover hint. Absent when the title IS the site. */
+function SourceHost({ source }: { source: { url: string; title: string } }) {
+  const host = sourceHost(source);
+  if (!host || host === sourceLabel(source)) return null;
+  return <span className="ec-rail__host">{host}</span>;
 }
 
 /** One step: an outlined circle, the accent outline with a pulse while
@@ -177,42 +212,46 @@ function FolderNode({
         </button>
         <RevealButton sessionId={sessionId} path={path} onError={onError} />
       </div>
-      {open ? (
-        failure ? (
-          <p className="ec-rail__empty ec-rail__empty--nested">{failure}</p>
-        ) : listing ? (
-          <ul className="ec-rail__tree">
-            {listing.entries.map((entry) =>
-              entry.kind === "dir" ? (
-                <FolderNode
-                  key={entry.name}
-                  sessionId={sessionId}
-                  path={`${listing.path}/${entry.name}`}
-                  name={entry.name}
-                  depth={depth + 1}
-                  tick={tick}
-                  onError={onError}
-                />
-              ) : (
-                <FileRow
-                  key={entry.name}
-                  sessionId={sessionId}
-                  path={`${listing.path}/${entry.name}`}
-                  entry={entry}
-                  onError={onError}
-                />
-              ),
-            )}
-            {listing.entries.length === 0 ? (
-              <li className="ec-rail__empty ec-rail__empty--nested">Empty</li>
-            ) : null}
-            {listing.more > 0 ? (
-              <li className="ec-rail__empty ec-rail__empty--nested">
-                and {listing.more} more
-              </li>
-            ) : null}
-          </ul>
-        ) : null
+      {open && failure ? (
+        <p className="ec-rail__empty ec-rail__empty--nested">{failure}</p>
+      ) : null}
+      {open && listing ? (
+        <ul className="ec-rail__tree">
+          {listing.entries.map((entry) =>
+            entry.kind === "dir" ? (
+              <FolderNode
+                key={entry.name}
+                sessionId={sessionId}
+                path={`${listing.path}/${entry.name}`}
+                name={entry.name}
+                depth={depth + 1}
+                tick={tick}
+                onError={onError}
+              />
+            ) : (
+              <FileRow
+                key={entry.name}
+                sessionId={sessionId}
+                path={`${listing.path}/${entry.name}`}
+                entry={entry}
+                onError={onError}
+              />
+            ),
+          )}
+          {listing.entries.length === 0 ? (
+            <li className="ec-rail__empty ec-rail__empty--nested">Empty</li>
+          ) : null}
+          {listing.moreDirs > 0 ? (
+            <li className="ec-rail__empty ec-rail__empty--nested">
+              and {listing.moreDirs} more folders
+            </li>
+          ) : null}
+          {listing.moreFiles > 0 ? (
+            <li className="ec-rail__empty ec-rail__empty--nested">
+              and {listing.moreFiles} more files
+            </li>
+          ) : null}
+        </ul>
       ) : null}
     </li>
   );
@@ -229,12 +268,22 @@ function FileRow({
   entry: FolderEntry;
   onError: (e: unknown) => void;
 }) {
+  if (entry.kind === "symlink") {
+    return (
+      <li className="ec-rail__row">
+        <span
+          className="ec-rail__leaf ec-rail__leaf--link"
+          title={`${path} — a link that leads outside the task's folders, or nowhere`}
+        >
+          <Link size={13} strokeWidth={1.75} />
+          <span className="ec-rail__name">{entry.name}</span>
+        </span>
+      </li>
+    );
+  }
   return (
     <li className="ec-rail__row">
-      <span
-        className="ec-rail__leaf"
-        title={entry.kind === "symlink" ? `${path} (a link)` : path}
-      >
+      <span className="ec-rail__leaf" title={path}>
         <File size={13} strokeWidth={1.75} />
         <span className="ec-rail__name">{entry.name}</span>
         {entry.size != null ? (

@@ -56,6 +56,11 @@ pub enum AgentEvent {
         call_id: String,
         status: ToolResultStatus,
         summary: String,
+        /// The call's risk tier — what kind of thing it could have done.
+        /// Absent only for a call whose tool is no longer registered.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        tier: Option<RiskTier>,
     },
     /// A web page the model read in full, as the page reported itself:
     /// the rail's sources list grows by these while the run works.
@@ -166,8 +171,9 @@ mod tests {
                     call_id: "c1".into(),
                     status: ToolResultStatus::Ok,
                     summary: "Read a.txt".into(),
+                    tier: Some(RiskTier::Read),
                 },
-                r#"{"type":"toolFinished","callId":"c1","status":"ok","summary":"Read a.txt"}"#,
+                r#"{"type":"toolFinished","callId":"c1","status":"ok","summary":"Read a.txt","tier":"read"}"#,
             ),
             (
                 AgentEvent::Source {

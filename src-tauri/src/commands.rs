@@ -495,11 +495,18 @@ async fn drive(
     let rows = app.clone();
     let forwarder = tokio::spawn(async move {
         let mut seen = notify::Seen::default();
+        let mut announced: Option<SessionStatus> = None;
         while let Some(event) = rx.recv().await {
             seen.note(&event);
-            let status_written = matches!(event, AgentEvent::TaskState { .. });
+            let status_changed = match event {
+                AgentEvent::TaskState { state } if announced != Some(state) => {
+                    announced = Some(state);
+                    true
+                }
+                _ => false,
+            };
             let _ = on_event.send(event);
-            if status_written {
+            if status_changed {
                 notify::rows_changed(&rows);
             }
         }
@@ -1141,8 +1148,9 @@ pub fn set_rail_open(state: State<'_, AppState>, open: bool) -> AppResult<()> {
 pub struct FolderListing {
     pub path: String,
     pub entries: Vec<FolderEntry>,
-    /// How many entries the cap left out.
-    pub more: usize,
+    /// How many folders and files the caps left out, each kind on its own.
+    pub more_dirs: usize,
+    pub more_files: usize,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -1154,6 +1162,8 @@ pub struct FolderEntry {
     pub size: Option<u64>,
 }
 
+/// A link is shown as what it points to when that is inside the task's
+/// folders; `Symlink` is left for a link that leads out of them or nowhere.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EntryKind {
@@ -1163,49 +1173,123 @@ pub enum EntryKind {
 }
 
 /// The rail lists a folder to be glanced at, not searched: past this many
-/// entries it says how many more there are.
+/// entries of a kind it says how many more there are.
 pub const LISTING_CAP: usize = 200;
 
-/// List one level inside the task's folders. The guard is the run's
-/// own, so a symlink out of the folders is refused here as it would be
-/// for the model; dotfiles are left out; folders come first, then names
-/// in case-insensitive order.
+/// The task folder `raw` sits in, by canonical prefix: the folder itself or
+/// anything beneath it, never a folder whose name merely starts the same.
+fn grant_for<'a>(grants: &'a [String], raw: &str) -> Option<&'a str> {
+    grants.iter().map(String::as_str).find(|grant| {
+        raw == *grant
+            || raw
+                .strip_prefix(grant)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// The guard for one of a task's folders — the one `raw` is in. A run needs
+/// every folder in place ([`task_guard`]); a glance at one folder needs
+/// only that folder, so a second folder that has vanished does not take
+/// this one's listing or Reveal with it. The checks on the folder itself
+/// are the run's: it must exist and must not contain the app's own data.
+fn folder_guard(
+    state: &State<'_, AppState>,
+    meta: &SessionMeta,
+    raw: &str,
+) -> AppResult<PathGuard> {
+    let folder = grant_for(&meta.session_grants, raw)
+        .ok_or_else(|| AppError::Message(format!("“{raw}” isn't in this task's folders.")))?;
+    if !std::path::Path::new(folder).is_dir() {
+        return Err(AppError::Message(format!(
+            "A working folder for this task no longer exists: {folder}. \
+             Restore it, or remove it from the task's folders."
+        )));
+    }
+    let canonical = std::fs::canonicalize(folder)
+        .map_err(|e| AppError::Message(format!("“{folder}” can't be used: {e}")))?;
+    if overlaps_data_root(state, &canonical)? {
+        return Err(AppError::Message(format!(
+            "A working folder for this task contains Edge Cowork's own data: {folder}. \
+             Remove it from the task's folders — and from its project, if it came from one."
+        )));
+    }
+    PathGuard::new([std::path::PathBuf::from(folder)]).map_err(|e| AppError::Message(e.to_string()))
+}
+
+/// List one level inside one of the task's folders. Dotfiles are left out;
+/// folders come first, then files, each kind in case-insensitive order and
+/// each capped on its own, so a folder full of subfolders still shows its
+/// files. A link is classified by its target when the guard can follow it
+/// there — a link out of the task's folders, or to nothing, is listed as a
+/// link and nothing more. Sizes are read only for the files kept, and an
+/// entry that cannot be read is skipped rather than failing the listing.
 fn list_within(guard: &PathGuard, raw: &str) -> AppResult<FolderListing> {
     let path = guard
         .resolve(raw)
         .map_err(|e| AppError::Message(e.to_string()))?;
     let read = std::fs::read_dir(&path).map_err(|e| AppError::Message(format!("{raw}: {e}")))?;
-    let mut entries = Vec::new();
-    for entry in read {
-        let entry = entry.map_err(|e| AppError::Message(e.to_string()))?;
+    let mut dirs: Vec<String> = Vec::new();
+    let mut files: Vec<(String, EntryKind)> = Vec::new();
+    for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') {
             continue;
         }
-        let file_type = entry
-            .file_type()
-            .map_err(|e| AppError::Message(e.to_string()))?;
-        let (kind, size) = if file_type.is_symlink() {
-            (EntryKind::Symlink, None)
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let kind = if file_type.is_symlink() {
+            let target = path.join(&name);
+            match guard
+                .resolve(&target.to_string_lossy())
+                .ok()
+                .and_then(|t| std::fs::metadata(t).ok())
+            {
+                Some(md) if md.is_dir() => EntryKind::Dir,
+                Some(_) => EntryKind::File,
+                None => EntryKind::Symlink,
+            }
         } else if file_type.is_dir() {
-            (EntryKind::Dir, None)
+            EntryKind::Dir
         } else {
-            (EntryKind::File, entry.metadata().ok().map(|m| m.len()))
+            EntryKind::File
+        };
+        match kind {
+            EntryKind::Dir => dirs.push(name),
+            other => files.push((name, other)),
+        }
+    }
+    let by_name = |a: &str, b: &str| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    };
+    dirs.sort_by(|a, b| by_name(a, b));
+    files.sort_by(|a, b| by_name(&a.0, &b.0));
+    let more_dirs = dirs.len().saturating_sub(LISTING_CAP);
+    let more_files = files.len().saturating_sub(LISTING_CAP);
+    dirs.truncate(LISTING_CAP);
+    files.truncate(LISTING_CAP);
+    let mut entries: Vec<FolderEntry> = dirs
+        .into_iter()
+        .map(|name| FolderEntry {
+            name,
+            kind: EntryKind::Dir,
+            size: None,
+        })
+        .collect();
+    for (name, kind) in files {
+        let size = match kind {
+            EntryKind::File => std::fs::metadata(path.join(&name)).ok().map(|m| m.len()),
+            _ => None,
         };
         entries.push(FolderEntry { name, kind, size });
     }
-    entries.sort_by(|a, b| {
-        (a.kind != EntryKind::Dir)
-            .cmp(&(b.kind != EntryKind::Dir))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    let more = entries.len().saturating_sub(LISTING_CAP);
-    entries.truncate(LISTING_CAP);
     Ok(FolderListing {
         path: path.to_string_lossy().into_owned(),
         entries,
-        more,
+        more_dirs,
+        more_files,
     })
 }
 
@@ -1216,22 +1300,32 @@ pub async fn list_folder(
     path: String,
 ) -> AppResult<FolderListing> {
     let meta = state.sessions.load_meta(&session_id)?;
-    let guard = task_guard(&state, &meta)?;
+    let guard = folder_guard(&state, &meta, &path)?;
     tokio::task::spawn_blocking(move || list_within(&guard, &path))
         .await
         .map_err(join_err)?
 }
 
+/// What Reveal selects: the entry as the guard resolves it — a link is
+/// followed, and refused when it leads out of the task's folders — and it
+/// must exist, since Finder is asked to select it.
+fn reveal_target(guard: &PathGuard, raw: &str) -> AppResult<std::path::PathBuf> {
+    let target = guard
+        .resolve(raw)
+        .map_err(|e| AppError::Message(e.to_string()))?;
+    std::fs::metadata(&target).map_err(|e| AppError::Message(format!("{raw}: {e}")))?;
+    Ok(target)
+}
+
 /// Select an entry of the task's folders in Finder. Same guard as the
-/// listing: nothing outside the task's folders can be reached from here.
+/// listing: nothing outside the task's folders can be reached from here,
+/// through a link included.
 #[tauri::command]
 pub fn reveal_path(state: State<'_, AppState>, session_id: String, path: String) -> AppResult<()> {
     let meta = state.sessions.load_meta(&session_id)?;
-    let guard = task_guard(&state, &meta)?;
-    let entry = guard
-        .resolve_entry(&path)
-        .map_err(|e| AppError::Message(e.to_string()))?;
-    tauri_plugin_opener::reveal_item_in_dir(&entry).map_err(|e| AppError::Message(e.to_string()))
+    let guard = folder_guard(&state, &meta, &path)?;
+    let target = reveal_target(&guard, &path)?;
+    tauri_plugin_opener::reveal_item_in_dir(&target).map_err(|e| AppError::Message(e.to_string()))
 }
 
 /// Open one of the task's sources in the browser. Only web addresses:
@@ -1473,6 +1567,14 @@ mod tests {
         PathGuard::new([root.to_path_buf()]).unwrap()
     }
 
+    fn names(listing: &FolderListing) -> Vec<(&str, EntryKind, Option<u64>)> {
+        listing
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind, e.size))
+            .collect()
+    }
+
     #[test]
     fn a_listing_hides_dotfiles_and_puts_folders_first_in_case_insensitive_order() {
         let tmp = TempDir::new().unwrap();
@@ -1486,13 +1588,8 @@ mod tests {
 
         let listing = list_within(&guard_for(root), root.to_str().unwrap()).unwrap();
 
-        let entries: Vec<(&str, EntryKind, Option<u64>)> = listing
-            .entries
-            .iter()
-            .map(|e| (e.name.as_str(), e.kind, e.size))
-            .collect();
         assert_eq!(
-            entries,
+            names(&listing),
             vec![
                 ("alpha", EntryKind::Dir, None),
                 ("zeta", EntryKind::Dir, None),
@@ -1500,42 +1597,111 @@ mod tests {
                 ("b.txt", EntryKind::File, Some(1)),
             ]
         );
-        assert_eq!(listing.more, 0);
+        assert_eq!((listing.more_dirs, listing.more_files), (0, 0));
         assert_eq!(
             listing.path,
             std::fs::canonicalize(root).unwrap().to_string_lossy()
         );
     }
 
+    /// Reviewer's case: a folder of 200+ subfolders must still show its
+    /// files, so each kind is capped on its own.
     #[test]
-    fn a_listing_stops_at_the_cap_and_says_how_many_more() {
+    fn each_kind_is_capped_on_its_own_and_says_how_many_more() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..(LISTING_CAP + 50) {
+            std::fs::create_dir(tmp.path().join(format!("d{i:04}"))).unwrap();
+        }
+        std::fs::write(tmp.path().join("README.md"), "r").unwrap();
+        std::fs::write(tmp.path().join("summary.csv"), "s").unwrap();
+        let listing = list_within(&guard_for(tmp.path()), tmp.path().to_str().unwrap()).unwrap();
+        assert_eq!(listing.entries.len(), LISTING_CAP + 2);
+        assert_eq!(listing.more_dirs, 50);
+        assert_eq!(listing.more_files, 0);
+        let files: Vec<&str> = listing
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::File)
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(files, vec!["README.md", "summary.csv"]);
+
         let tmp = TempDir::new().unwrap();
         for i in 0..(LISTING_CAP + 3) {
             std::fs::write(tmp.path().join(format!("f{i:04}.txt")), "").unwrap();
         }
         let listing = list_within(&guard_for(tmp.path()), tmp.path().to_str().unwrap()).unwrap();
         assert_eq!(listing.entries.len(), LISTING_CAP);
-        assert_eq!(listing.more, 3);
+        assert_eq!((listing.more_dirs, listing.more_files), (0, 3));
     }
 
+    /// Reviewer's cases: a link to a folder inside the task's folders is a
+    /// folder (its subtree reachable); a link to a file inside is a file
+    /// with the file's size; a link out of the folders is a link and
+    /// nothing more, and Reveal refuses it rather than following it.
     #[test]
-    fn a_listing_refuses_paths_outside_the_task_folders_including_through_a_symlink() {
+    fn a_link_is_what_it_points_to_inside_the_folders_and_a_dead_end_outside() {
         let tmp = TempDir::new().unwrap();
         let inside = tmp.path().join("inside");
         let outside = tmp.path().join("outside");
-        std::fs::create_dir_all(&inside).unwrap();
+        std::fs::create_dir_all(inside.join("2026-q3")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, inside.join("link")).unwrap();
+        std::fs::write(inside.join("2026-q3").join("notes.md"), "hello").unwrap();
+        std::os::unix::fs::symlink(inside.join("2026-q3"), inside.join("current")).unwrap();
+        std::os::unix::fs::symlink(inside.join("2026-q3/notes.md"), inside.join("latest.md"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, inside.join("archive")).unwrap();
+        std::os::unix::fs::symlink(inside.join("gone"), inside.join("dangling")).unwrap();
         let guard = guard_for(&inside);
 
-        assert!(list_within(&guard, outside.to_str().unwrap()).is_err());
-        assert!(list_within(&guard, inside.join("link").to_str().unwrap()).is_err());
-        assert!(list_within(&guard, "../inside").is_err());
-        let ok = list_within(&guard, inside.to_str().unwrap()).unwrap();
+        let listing = list_within(&guard, inside.to_str().unwrap()).unwrap();
         assert_eq!(
-            ok.entries.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            vec![EntryKind::Symlink],
-            "the link is listed as what it is, and never followed"
+            names(&listing),
+            vec![
+                ("2026-q3", EntryKind::Dir, None),
+                ("current", EntryKind::Dir, None),
+                ("archive", EntryKind::Symlink, None),
+                ("dangling", EntryKind::Symlink, None),
+                ("latest.md", EntryKind::File, Some(5)),
+            ]
         );
+        let through = list_within(&guard, inside.join("current").to_str().unwrap()).unwrap();
+        assert_eq!(
+            names(&through),
+            vec![("notes.md", EntryKind::File, Some(5))]
+        );
+
+        assert!(list_within(&guard, outside.to_str().unwrap()).is_err());
+        assert!(list_within(&guard, inside.join("archive").to_str().unwrap()).is_err());
+        assert!(list_within(&guard, "../inside").is_err());
+
+        let canonical = std::fs::canonicalize(&inside).unwrap();
+        assert_eq!(
+            reveal_target(&guard, inside.join("latest.md").to_str().unwrap()).unwrap(),
+            canonical.join("2026-q3").join("notes.md"),
+            "a link inside reveals its target"
+        );
+        assert!(reveal_target(&guard, inside.join("archive").to_str().unwrap()).is_err());
+        assert!(reveal_target(&guard, inside.join("dangling").to_str().unwrap()).is_err());
+        assert!(reveal_target(&guard, inside.join("nothing-here").to_str().unwrap()).is_err());
+    }
+
+    /// Reviewer's case: a path belongs to the folder it sits in, by
+    /// canonical prefix — never to a folder whose name merely starts the
+    /// same — so one folder's listing is judged by that folder alone.
+    #[test]
+    fn a_path_is_matched_to_its_own_folder_by_prefix() {
+        let grants = vec!["/Users/me/Reports".to_string(), "/Users/me/Rep".to_string()];
+        assert_eq!(
+            grant_for(&grants, "/Users/me/Reports"),
+            Some("/Users/me/Reports")
+        );
+        assert_eq!(
+            grant_for(&grants, "/Users/me/Reports/2026/q3.md"),
+            Some("/Users/me/Reports")
+        );
+        assert_eq!(grant_for(&grants, "/Users/me/Rep/x"), Some("/Users/me/Rep"));
+        assert_eq!(grant_for(&grants, "/Users/me/Reportsx/y"), None);
+        assert_eq!(grant_for(&grants, "/Users/me"), None);
     }
 }

@@ -19,7 +19,12 @@ export type AgentEvent = { "type": "turnStarted", turnId: string,
  * message at or before it is with the model now; one after it is
  * still waiting.
  */
-answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type": "thinkingStarted" } | { "type": "thinkingEnded" } | { "type": "stepPersisted", entryId: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, } | { "type": "source", url: string, title: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
+answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type": "thinkingStarted" } | { "type": "thinkingEnded" } | { "type": "stepPersisted", entryId: string, } | { "type": "toolStarted", callId: string, tool: string, summary: string, } | { "type": "toolFinished", callId: string, status: ToolResultStatus, summary: string, 
+/**
+ * The call's risk tier — what kind of thing it could have done.
+ * Absent only for a call whose tool is no longer registered.
+ */
+tier?: RiskTier, } | { "type": "source", url: string, title: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
 /**
  * Set when this is the blast-radius pause card: mutations a
  * remembered rule auto-approved this run before the gate stopped

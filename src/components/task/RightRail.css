@@ -212,12 +212,28 @@
 .ec-rail__source:hover {
   background: var(--bg-hover);
 }
+.ec-rail__host {
+  flex-shrink: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.ec-rail__leaf--link {
+  color: var(--text-tertiary);
+}
 
-/* Below this width the conversation would be squeezed to nothing beside
-   the rail, so the rail and its toggle step aside until there is room. */
-@media (max-width: 999px) {
-  .ec-rail,
-  .ec-task__railtoggle {
-    display: none;
-  }
+/* When the window is too narrow for the rail beside the conversation, it
+   opens over the conversation instead, on the toggle's word, and closes
+   the same way. */
+.ec-rail--over {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-popover);
 }

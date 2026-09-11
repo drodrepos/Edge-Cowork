@@ -2318,8 +2318,8 @@ async fn a_page_the_model_read_is_named_as_a_source_after_its_row_settles() {
     );
     let finished = events
         .iter()
-        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "f1"))
-        .unwrap();
+        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, tier, .. } if call_id == "f1" && *tier == Some(RiskTier::Network)))
+        .expect("the page read's finish names its tier");
     let named = events
         .iter()
         .position(|e| matches!(e, AgentEvent::Source { .. }))

@@ -59,7 +59,7 @@ pub fn today_local() -> String {
 /// work, so the model is told to plan liberally and to end every plan
 /// by checking its own output. The checks named are ones the app's
 /// tools can do today.
-pub const PLAN_SECTION: &str = "\n\n# Plan and progress\n\nFor any task that involves more than a trivial number of tool calls, create a plan with the update_plan tool before you begin, and keep it current as you work. The plan renders as a progress checklist the user watches while you work — it is how they see what you are doing, so use it far more liberally than you otherwise might. Send the complete list of steps on every call, with exactly one step active at a time.\n\nEvery plan's final step is verification. Before declaring a task done, check your own work with your tools: re-read the file you wrote, list the folder to confirm what is there, re-run the numbers. Fix what you find and only then report completion. Skip the plan only for pure conversation or when the user asks you not to use it.";
+pub const PLAN_SECTION: &str = "\n\n# Plan and progress\n\nFor any task that involves more than a trivial number of tool calls, create a plan with the update_plan tool before you begin, and keep it current as you work. The plan renders as a progress checklist the user watches while you work — it is how they see what you are doing, so use it far more liberally than you otherwise might. Send the complete list of steps on every call, with at most one step active at a time, and mark every step done once the work is done.\n\nEvery plan's final step is verification. Before declaring a task done, check your own work with your tools: re-read the file you wrote, list the folder to confirm what is there, re-run the numbers. Fix what you find and only then report completion. Skip the plan only for pure conversation or when the user asks you not to use it.";
 
 pub fn web_section(web: WebAccess) -> &'static str {
     match web {
@@ -198,7 +198,12 @@ mod tests {
         let p = sample();
         assert_eq!(p.matches("# Plan and progress").count(), 1);
         assert!(p.contains("renders as a progress checklist the user watches"));
-        assert!(p.contains("exactly one step active at a time"));
+        assert!(p.contains("at most one step active at a time"));
+        assert!(p.contains("mark every step done once the work is done"));
+        assert!(
+            !p.contains("exactly one step active"),
+            "the tool accepts zero active, and a finished plan has none"
+        );
         assert!(p.contains("Every plan's final step is verification"));
         assert!(p.contains("Skip the plan only for pure conversation"));
         assert!(!p.contains("maintain a plan with update_plan"));

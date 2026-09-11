@@ -75,6 +75,7 @@
 /* The conversation and the details rail side by side, under the one
    drag strip. */
 .ec-task__body {
+  position: relative;
   display: flex;
   flex: 1;
   min-height: 0;

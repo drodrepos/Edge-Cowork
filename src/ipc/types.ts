@@ -98,13 +98,17 @@ export interface Transcript {
 }
 
 /** One level of a working folder, as the host lists it for the rail:
-    dotfiles left out, folders first, capped with a count of the rest. */
+    dotfiles left out, folders first, each kind capped on its own with a
+    count of the rest. */
 export interface FolderListing {
   path: string;
   entries: FolderEntry[];
-  more: number;
+  moreDirs: number;
+  moreFiles: number;
 }
 
+/** A link is listed as what it points to when that is inside the task's
+    folders; `symlink` is a link that leads out of them, or nowhere. */
 export interface FolderEntry {
   name: string;
   kind: "dir" | "file" | "symlink";

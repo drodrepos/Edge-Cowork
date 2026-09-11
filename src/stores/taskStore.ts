@@ -20,6 +20,7 @@ import {
 } from "@/lib/railState";
 import type {
   AgentEvent,
+  RiskTier,
   AskUserArgs,
   PendingApproval,
   SentMessage,
@@ -30,6 +31,19 @@ import type {
 
 /** The interaction tool the loop intercepts; mirrors ASK_USER_TOOL in Rust. */
 const ASK_USER = "ask_user";
+
+/** Whether a finished call of this tier could have changed the task's
+    folders: writes, deletions, and commands can; reads, searches, and the
+    interaction tools cannot. A call whose tier the engine could not name
+    counts as one that could. */
+export function mayChangeFiles(tier: RiskTier | undefined): boolean {
+  return (
+    tier === undefined ||
+    tier === "write" ||
+    tier === "delete" ||
+    tier === "shell"
+  );
+}
 
 /**
  * Accept an ask_user payload only if `AskUserArgs::parse` in the engine
@@ -135,6 +149,9 @@ export interface TranscriptItem {
     note?: string;
   }[];
   interrupted?: boolean;
+  /** How many tool calls the step made, plan calls included: an action
+      turn even when it draws no row. */
+  calls?: number;
   /** The model's reasoning behind this step, kept behind a disclosure. */
   thinking?: string;
   thinkingMs?: number;
@@ -562,7 +579,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           event.status,
         );
         if (stamped !== get().liveActions) set({ liveActions: stamped });
-        set((s) => ({ filesTick: s.filesTick + 1 }));
+        if (mayChangeFiles(event.tier)) {
+          set((s) => ({ filesTick: s.filesTick + 1 }));
+        }
         break;
       }
       case "permissionRequest":
@@ -1649,7 +1668,12 @@ export function toItems(
             status: paired[i].outcome?.status,
             note: paired[i].outcome?.note,
           }))
-          .filter((_, i) => calls[i].name !== UPDATE_PLAN);
+          .filter(
+            (_, i) =>
+              calls[i].name !== UPDATE_PLAN ||
+              (paired[i].outcome !== undefined &&
+                paired[i].outcome?.status !== "ok"),
+          );
         const text = entry.content ?? "";
         const thinking = entry.thinking ?? "";
         // A turn with neither text nor calls is an interruption artefact;
@@ -1660,6 +1684,7 @@ export function toItems(
             kind: "assistant",
             text,
             actions: actions.length ? actions : undefined,
+            ...(calls.length ? { calls: calls.length } : {}),
             interrupted: entry.interrupted,
             ...(thinking
               ? {

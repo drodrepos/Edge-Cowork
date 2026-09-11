@@ -14,17 +14,22 @@
 
 /**
  * Whether a transcript item is a branch point: a reply with prose, no
- * announced actions, and not cut off mid-stream. An action turn's
- * settled-ness does not make it one — completed exchange, not completed
- * calls, is the rule.
+ * tool calls, and not cut off mid-stream. An action turn's settled-ness
+ * does not make it one — completed exchange, not completed calls, is the
+ * rule — and a call the transcript draws no row for (a plan update) still
+ * makes the turn one.
  */
 export function isBranchPoint(item: {
   text: string;
   actions?: unknown[];
+  calls?: number;
   interrupted?: boolean;
 }): boolean {
   return (
-    item.text.length > 0 && !(item.actions?.length ?? 0) && !item.interrupted
+    item.text.length > 0 &&
+    !(item.actions?.length ?? 0) &&
+    !(item.calls ?? 0) &&
+    !item.interrupted
   );
 }
 

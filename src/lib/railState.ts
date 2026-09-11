@@ -105,14 +105,18 @@ export function sourcesFromLog(entries: SessionEntry[]): Source[] {
   return sources;
 }
 
+/** The site a source came from, or null when the address has no host. */
+export function sourceHost(source: Source): string | null {
+  try {
+    return new URL(source.url).host || null;
+  } catch {
+    return null;
+  }
+}
+
 /** What a source row says: the page's title, or its host when the page
-    reported none. */
+    reported none, or the address as written when it has no host. */
 export function sourceLabel(source: Source): string {
   const title = source.title.trim();
-  if (title) return title;
-  try {
-    return new URL(source.url).host || source.url;
-  } catch {
-    return source.url;
-  }
+  return title || sourceHost(source) || source.url;
 }

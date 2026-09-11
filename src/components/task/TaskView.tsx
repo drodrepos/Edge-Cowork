@@ -40,7 +40,7 @@ import { workingLabel } from "./workingLabel";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import { SearchChip } from "./SearchChip";
-import { RightRail } from "./RightRail";
+import { RightRail, useNarrowWindow } from "./RightRail";
 import "./TaskView.css";
 
 export function TaskView({
@@ -94,6 +94,16 @@ export function TaskView({
   const setAppError = useAppStore((s) => s.setError);
   const setRailOpen = useAppStore((s) => s.setRailOpen);
   const railOpen = settings?.rail_open ?? true;
+  const narrow = useNarrowWindow();
+  const [peek, setPeek] = useState(false);
+  useEffect(() => {
+    setPeek(false);
+  }, [narrow, sessionId]);
+  const railShown = narrow ? peek : railOpen;
+  const toggleRail = () => {
+    if (narrow) setPeek(!peek);
+    else void setRailOpen(!railOpen).catch((e) => setAppError(String(e)));
+  };
   /** The breadcrumb's target — absent when the task is in no project (or
       the project was deleted; the crumb then simply doesn't render). */
   const taskProject = useAppStore((s) =>
@@ -393,12 +403,10 @@ export function TaskView({
             <IconButton
               icon={PanelRight}
               iconSize={14}
-              label={railOpen ? "Hide details" : "Show details"}
-              aria-pressed={railOpen}
-              className={`ec-task__railtoggle${railOpen ? " is-on" : ""}`}
-              onClick={() =>
-                void setRailOpen(!railOpen).catch((e) => setAppError(String(e)))
-              }
+              label={railShown ? "Hide details" : "Show details"}
+              aria-pressed={railShown}
+              className={`ec-task__railtoggle${railShown ? " is-on" : ""}`}
+              onClick={toggleRail}
             />
           </header>
         ) : null}
@@ -676,7 +684,7 @@ export function TaskView({
             </div>
           </div>
         </div>
-        {railOpen ? <RightRail sessionId={sessionId} /> : null}
+        {railShown ? <RightRail sessionId={sessionId} over={narrow} /> : null}
       </div>
 
       {branching ? (

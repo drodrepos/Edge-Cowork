@@ -1048,7 +1048,12 @@ impl SessionRuntime {
             // the write will not run.
             let target = self.check_target(tool.as_ref(), &call, None).await?;
             if let Some(message) = target.refusal {
-                self.refuse_call(&call, tool.summarize(&call.arguments), message)?;
+                self.refuse_call(
+                    &call,
+                    tool.summarize(&call.arguments),
+                    message,
+                    Some(tool.tier()),
+                )?;
                 continue;
             }
 
@@ -1167,6 +1172,7 @@ impl SessionRuntime {
             call_id: call.id.clone(),
             status,
             summary: tool.summarize(&call.arguments),
+            tier: Some(tool.tier()),
         });
         if let Some((url, title)) = source {
             self.emit(AgentEvent::Source { url, title });
@@ -1187,6 +1193,7 @@ impl SessionRuntime {
         call: &ToolCall,
         summary: String,
         message: String,
+        tier: Option<RiskTier>,
     ) -> Result<(), RuntimeError> {
         self.emit(AgentEvent::ToolStarted {
             call_id: call.id.clone(),
@@ -1203,6 +1210,7 @@ impl SessionRuntime {
             call_id: call.id.clone(),
             status: ToolResultStatus::Error,
             summary,
+            tier,
         });
         Ok(())
     }
@@ -2147,6 +2155,7 @@ impl SessionRuntime {
                         call_id: call.id.clone(),
                         status: ToolResultStatus::Error,
                         summary: call.name.clone(),
+                        tier: Some(t.tier()),
                     });
                     let outcome = self.dispatch_calls(remaining).await?;
                     return self.carry_on(outcome).await;
@@ -2173,7 +2182,8 @@ impl SessionRuntime {
                 let summary = tool
                     .as_ref()
                     .map_or_else(|| call.name.clone(), |t| t.summarize(&call.arguments));
-                self.refuse_call(&call, summary, message)?;
+                let tier = tool.as_ref().map(|t| t.tier());
+                self.refuse_call(&call, summary, message, tier)?;
                 let outcome = self.dispatch_calls(remaining).await?;
                 return self.carry_on(outcome).await;
             }
@@ -2227,6 +2237,7 @@ impl SessionRuntime {
                 call_id: call.id.clone(),
                 status: ToolResultStatus::Denied,
                 summary: call.name.clone(),
+                tier: tool.as_ref().map(|t| t.tier()),
             });
         }
 

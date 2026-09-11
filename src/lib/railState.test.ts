@@ -3,6 +3,7 @@ import type { SessionEntry } from "@/ipc/types";
 import {
   addSource,
   planFromLog,
+  sourceHost,
   sourceLabel,
   sourcesFromLog,
   validPlan,
@@ -176,6 +177,15 @@ describe("sourcesFromLog", () => {
     expect(
       addSource(list, { url: "https://b.test/", title: "B" }),
     ).toHaveLength(2);
+  });
+});
+
+describe("sourceHost", () => {
+  it("names the site, and nothing for an address without one", () => {
+    expect(sourceHost({ url: "https://evil.test/phish", title: "bank" })).toBe(
+      "evil.test",
+    );
+    expect(sourceHost({ url: "not a url", title: "" })).toBeNull();
   });
 });
 
