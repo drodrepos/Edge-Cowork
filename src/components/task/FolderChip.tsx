@@ -12,13 +12,10 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Check, Folder } from "lucide-react";
 import { useAppStore } from "@/stores/appStore";
 import { Button } from "@/components/ui/primitives";
+import { folderName } from "@/lib/folderName";
 
 /** Longer lists belong to Settings › Folder Access, not a composer menu. */
 const QUICK_PICK_LIMIT = 5;
-
-import { folderName } from "@/lib/folderName";
-
-export { folderName };
 
 export function FolderChip({ sessionId }: { sessionId: string }) {
   const grants = useAppStore((s) => s.grants);

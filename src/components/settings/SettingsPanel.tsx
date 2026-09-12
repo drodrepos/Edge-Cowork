@@ -24,7 +24,7 @@ import type {
   Thinking,
 } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
-import { folderName } from "@/components/task/FolderChip";
+import { folderName } from "@/lib/folderName";
 import {
   Button,
   ConfirmDialog,

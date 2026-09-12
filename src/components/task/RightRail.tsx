@@ -14,7 +14,7 @@ import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { IconButton } from "@/components/ui/primitives";
 import { changedLabel } from "@/lib/railState";
-import { folderName } from "./FolderChip";
+import { folderName } from "@/lib/folderName";
 import "./RightRail.css";
 
 /** Whether the window is too narrow for the rail to sit beside the

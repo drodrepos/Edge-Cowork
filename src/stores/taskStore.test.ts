@@ -4155,6 +4155,62 @@ describe("the details rail", () => {
     ]);
   });
 
+  it("keeps a change announced while a read is in flight, over the read's older list", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    let emit: (event: AgentEvent) => void = () => {};
+    const run = deferred<string>();
+    (api.sendMessage as Mock).mockResolvedValue(fresh());
+    (api.runTurn as Mock).mockImplementation((_id: string, onEvent) => {
+      emit = onEvent;
+      return run.promise;
+    });
+    const sending = useTaskStore.getState().send("go");
+    await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
+    emit({ type: "fileChanged", path: "/g/early.md", change: "written" });
+
+    const read = deferred<Transcript>();
+    (api.getTranscript as Mock).mockReturnValueOnce(read.promise);
+    const reloading = useTaskStore.getState().reloadCard();
+    emit({ type: "fileChanged", path: "/g/late.md", change: "written" });
+    emit({
+      type: "fileChanged",
+      path: "/g/final.md",
+      change: "moved",
+      from: "/g/late.md",
+    });
+    expect(useTaskStore.getState().changed).toEqual([
+      "/g/early.md",
+      "/g/final.md",
+    ]);
+    read.resolve(
+      transcript(
+        [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
+        {},
+        ["/g/early.md"],
+      ),
+    );
+    await reloading;
+    expect(
+      useTaskStore.getState().changed,
+      "the read's list predates the two changes; they are folded over it",
+    ).toEqual(["/g/early.md", "/g/final.md"]);
+
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript(
+        [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
+        {},
+        ["/g/early.md", "/g/final.md"],
+      ),
+    );
+    run.resolve("idle");
+    await sending;
+    expect(useTaskStore.getState().changed).toEqual([
+      "/g/early.md",
+      "/g/final.md",
+    ]);
+  });
+
   it("shows a working task's plan from its record when reopened mid-run, and the changed files from the log", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
@@ -4178,20 +4234,20 @@ describe("the details rail", () => {
       transcript(
         [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
         {},
-        ["/g/earlier.md"],
+        ["/g/notes.md"],
       ),
     );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().plan).toEqual(plan);
     expect(
       useTaskStore.getState().changed,
-      "a read is the log's list; a change announced before it was recorded first",
-    ).toEqual(["/g/earlier.md"]);
+      "a change announced before the read was recorded first, so the read has it",
+    ).toEqual(["/g/notes.md"]);
     emit({
       type: "fileChanged",
       path: "/g/renamed.md",
       change: "moved",
-      from: "/g/earlier.md",
+      from: "/g/notes.md",
     });
     expect(useTaskStore.getState().changed).toEqual(["/g/renamed.md"]);
     run.resolve("idle");

@@ -10,7 +10,7 @@ import { useState } from "react";
 import { Folder, MessageSquarePlus } from "lucide-react";
 import type { Project } from "@/ipc/types";
 import { filterSessions, useAppStore } from "@/stores/appStore";
-import { folderName } from "@/components/task/FolderChip";
+import { folderName } from "@/lib/folderName";
 import { Button, ConfirmDialog, Icon } from "@/components/ui/primitives";
 import { ProjectEditor } from "./ProjectEditor";
 import "./ProjectView.css";

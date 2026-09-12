@@ -18,6 +18,7 @@ import {
 } from "@/lib/railState";
 import type {
   AgentEvent,
+  FileChangeKind,
   AskUserArgs,
   PendingApproval,
   SentMessage,
@@ -362,6 +363,35 @@ const afterglow = new Map<string, Ending>();
     dropped rather than kept under an id nothing will ever open. */
 const forgotten = new Set<string>();
 
+/**
+ * File changes announced while a read of the log is in flight for the
+ * open task, by task. The engine records a change before announcing it,
+ * but a read may have snapshotted the log before the record and resolve
+ * after the announcement; each such change is applied live as it arrives
+ * and folded over the read's list when the read lands. Only that window,
+ * never the whole run: folding a change the list already took is a no-op
+ * by the rule (a written path joins once, a removed one is gone, a moved
+ * one finds nothing to move and its destination present).
+ */
+type Announced = { path: string; change: FileChangeKind; from?: string };
+const readWindows = new Map<string, Announced[]>();
+
+/** Open a window for a read about to start. */
+function openReadWindow(sessionId: string): void {
+  readWindows.set(sessionId, []);
+}
+
+/** Close the read's window and fold what arrived during it over the
+    read's list. */
+function foldReadWindow(sessionId: string, changed: string[]): string[] {
+  const late = readWindows.get(sessionId) ?? [];
+  readWindows.delete(sessionId);
+  return late.reduce(
+    (list, c) => applyFileChange(list, c.path, c.change, c.from),
+    changed,
+  );
+}
+
 /** One definition of the read-merge-write: an ending is a pair, and a
     hand copy that forgot the spread discarded the other half. */
 function noteEnding(sessionId: string, patch: Ending): void {
@@ -377,6 +407,7 @@ export function forgetRunsForTests(): void {
   driving.clear();
   afterglow.clear();
   forgotten.clear();
+  readWindows.clear();
   flushScheduled = false;
 }
 
@@ -516,21 +547,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           run.plan = { steps: event.steps, note: event.note ?? null };
           if (current) set({ plan: run.plan });
           break;
-        case "fileChanged":
-          // The engine records a change before announcing it, so a read
-          // has every change announced before it, and one announced after
-          // applies here once: nothing is replayed.
-          if (current) {
-            set((s) => ({
-              changed: applyFileChange(
-                s.changed,
-                event.path,
-                event.change,
-                event.from,
-              ),
-            }));
-          }
-          break;
         case "taskState":
           run.status = isParkedStatus(event.state) ? event.state : "running";
           break;
@@ -594,6 +610,21 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           },
         });
         break;
+      case "fileChanged":
+        readWindows.get(sessionId)?.push({
+          path: event.path,
+          change: event.change,
+          from: event.from,
+        });
+        set((s) => ({
+          changed: applyFileChange(
+            s.changed,
+            event.path,
+            event.change,
+            event.from,
+          ),
+        }));
+        break;
       case "askUser":
         set({
           pendingQuestions: {
@@ -647,12 +678,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     if (!isCurrent(sessionId)) return true;
 
     let transcript: Transcript | null = null;
+    openReadWindow(sessionId);
     try {
       transcript = await api.getTranscript(sessionId);
     } catch {
       // The session can vanish mid-run (deleted from the sidebar). Keep
       // whatever is on screen rather than leaving the view stuck mid-stream.
     }
+    const changed = foldReadWindow(sessionId, transcript?.changed ?? []);
     if (!isCurrent(sessionId)) return true;
 
     if (!transcript) {
@@ -688,7 +721,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // questions get no such preference — the live and log-rebuilt payloads
     // are render-equivalent (validQuestions mirrors the engine validator),
     // so the log's card simply wins (tenth round).
-    const { entries, answered, waiting, changed } = transcript;
+    const { entries, answered, waiting } = transcript;
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
     // A card the engine re-presented from the crash window — its request
@@ -830,15 +863,18 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     token: number,
   ): Promise<boolean> => {
     let transcript: Transcript;
+    openReadWindow(sessionId);
     try {
       transcript = await api.getTranscript(sessionId);
     } catch (e) {
+      readWindows.delete(sessionId);
       if (token === openToken && isCurrent(sessionId))
         set({ error: String(e) });
       return false;
     }
+    const changed = foldReadWindow(sessionId, transcript.changed);
     if (token !== openToken || !isCurrent(sessionId)) return false;
-    const { entries, answered, waiting, changed } = transcript;
+    const { entries, answered, waiting } = transcript;
     const pending = pendingFromLog(entries);
     const patch: Partial<TaskStore> = {
       items: withNewerThan(toItems(entries, answered), get().items),

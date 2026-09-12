@@ -1192,13 +1192,15 @@ fn folder_of<'a>(states: &'a [FolderState], raw: &str) -> Option<&'a FolderState
     };
     states
         .iter()
-        .filter(|f| {
-            under(&f.stored)
-                || f.state
-                    .as_ref()
-                    .is_ok_and(|real| under(&real.to_string_lossy()))
+        .filter_map(|f| {
+            if under(&f.stored) {
+                return Some((f, f.stored.len()));
+            }
+            let real = f.state.as_ref().ok()?.to_string_lossy();
+            under(&real).then(|| (f, real.len()))
         })
-        .max_by_key(|f| f.stored.len())
+        .max_by_key(|(_, matched)| *matched)
+        .map(|(f, _)| f)
 }
 
 /// The folders the rail may read through: every attached folder that is in
@@ -1609,15 +1611,40 @@ mod tests {
         );
         // A folder stored by one path and reached by its real one: the model
         // is given the real path, so a file it wrote is found by either.
-        let alias = tmp.path().join("alias");
+        let alias = tmp.path().join("a-long-alias-name-for-the-same-folder");
         std::os::unix::fs::symlink(&ok, &alias).unwrap();
+        std::fs::write(ok.join("notes.md"), "n").unwrap();
         let aliased: Vec<String> = vec![alias.to_string_lossy().into_owned()];
         let real = std::fs::canonicalize(&ok).unwrap();
         let by_real = format!("{}/notes.md", real.display());
         let by_alias = format!("{}/notes.md", alias.display());
         let guard = rail_guard(&aliased, &data_root, &by_real).unwrap();
-        assert!(guard.resolve(&by_real).is_ok());
-        assert!(rail_guard(&aliased, &data_root, &by_alias).is_ok());
+        assert_eq!(
+            reveal_target(&guard, &by_real).unwrap(),
+            real.join("notes.md")
+        );
+        let guard = rail_guard(&aliased, &data_root, &by_alias).unwrap();
+        assert_eq!(
+            reveal_target(&guard, &by_alias).unwrap(),
+            real.join("notes.md")
+        );
+
+        // The alias is a long stored path over a short real one; a nested
+        // folder stored by its real path, now vanished, still owns the
+        // paths beneath it: the match is ranked by the path that matched.
+        let nested = real.join("app");
+        let both: Vec<String> = vec![
+            alias.to_string_lossy().into_owned(),
+            nested.to_string_lossy().into_owned(),
+        ];
+        let message = rail_guard(&both, &data_root, &format!("{}/notes.md", nested.display()))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("no longer exists")
+                && message.contains(nested.to_string_lossy().as_ref()),
+            "{message}"
+        );
 
         // A folder attached inside another: the nested one has vanished,
         // the parent is fine. The nested folder and its paths name the

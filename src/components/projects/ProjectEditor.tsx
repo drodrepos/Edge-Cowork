@@ -13,7 +13,7 @@ import { useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { X } from "lucide-react";
 import type { Project } from "@/ipc/types";
-import { folderName } from "@/components/task/FolderChip";
+import { folderName } from "@/lib/folderName";
 import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
 import {
   INSTRUCTIONS_TRIMMED_HINT,
