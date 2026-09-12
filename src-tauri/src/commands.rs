@@ -336,11 +336,8 @@ pub async fn get_transcript(
     tokio::task::spawn_blocking(move || {
         let entries = sessions.entries(&session_id)?;
         let replayed = edge_core::storage::replay::replay(&entries);
-        let changed = edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
-        let changed_version = entries
-            .iter()
-            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
-            .count() as u64;
+        let (changed, changed_version) =
+            edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
         Ok(Transcript {
             entries,
             waiting: replayed.pending.is_some(),

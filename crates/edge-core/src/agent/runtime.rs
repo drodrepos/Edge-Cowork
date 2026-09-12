@@ -423,11 +423,7 @@ impl SessionRuntime {
         };
 
         let mut rt = Self::new(meta, store, provider, registry, ctx, gate, config, events);
-        rt.changed = changes::from_log(&entries, &rt.registry);
-        rt.tool_entries = entries
-            .iter()
-            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
-            .count() as u64;
+        (rt.changed, rt.tool_entries) = changes::from_log(&entries, &rt.registry);
         rt.status = status;
         rt.pending = pending;
         // Calls dispatched but never executed before a crash. When something
@@ -1177,10 +1173,11 @@ impl SessionRuntime {
             summary: tool.summarize(&call.arguments),
             tier: Some(tool.tier()),
         });
-        if !named.is_empty() {
-            for change in &named {
-                changes::apply(&mut self.changed, change);
-            }
+        let mut altered = false;
+        for change in &named {
+            altered |= changes::apply(&mut self.changed, change);
+        }
+        if altered {
             self.emit(AgentEvent::FileChanged {
                 changed: self.changed.clone(),
                 version: self.tool_entries,

@@ -446,18 +446,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     });
   };
 
-  /** A read's changed list, when it is at least as new as what the view
-      holds. The engine stamps its announcements and the transcript reply
-      with the count of tool results behind the list; the view keeps the
-      higher and never merges, so a read that snapshotted the log before
-      an announcement cannot undo it. */
-  const newerChanged = (transcript: Transcript) =>
-    transcript.changedVersion >= get().changedVersion
-      ? {
-          changed: transcript.changed,
-          changedVersion: transcript.changedVersion,
-        }
-      : {};
+  /** A changed list and its version, when at least as new as what the
+      view holds; otherwise nothing. The engine stamps its announcements
+      and the transcript reply with the count of tool results behind the
+      list; the view keeps the higher and never merges, so a read that
+      snapshotted the log before an announcement cannot undo it. */
+  const newerChanged = (changed: string[], changedVersion: number) =>
+    changedVersion >= get().changedVersion ? { changed, changedVersion } : null;
 
   /** The live step's run of thought is over: at the engine's word, or
       when the step lands. */
@@ -589,11 +584,11 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           },
         });
         break;
-      case "fileChanged":
-        if (event.version >= get().changedVersion) {
-          set({ changed: event.changed, changedVersion: event.version });
-        }
+      case "fileChanged": {
+        const newer = newerChanged(event.changed, event.version);
+        if (newer) set(newer);
         break;
+      }
       case "askUser":
         set({
           pendingQuestions: {
@@ -707,7 +702,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
       plan: planFromLog(entries),
-      ...newerChanged(transcript),
+      ...newerChanged(transcript.changed, transcript.changedVersion),
       // The engine says the log is open; this read drew no card for it.
       interrupted: interruptedFrom(waiting, fromLog),
       ...(live &&
@@ -846,7 +841,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       interrupted: interruptedFrom(waiting, pending),
       error: null,
       plan: planFromLog(entries),
-      ...newerChanged(transcript),
+      ...newerChanged(transcript.changed, transcript.changedVersion),
     };
     // A run in flight is reconciled against this very snapshot — on
     // every read, so the card-reload path gets it too, and never by

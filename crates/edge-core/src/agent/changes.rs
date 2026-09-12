@@ -5,24 +5,29 @@
 use crate::storage::sessions::{SessionEntry, ToolResultStatus};
 use crate::tools::{FileChange, ToolRegistry};
 
-/// Apply one change to the list. A written path joins it once, in the
-/// order first touched; a removed path leaves it, with anything beneath;
-/// a rename or move re-addresses what the list held at or under the old
-/// path, and lists the new path when nothing was — the task moved
-/// something it had not written. Paths meet without their trailing
-/// slashes, so a folder removed as "drafts/" takes "drafts/a.md" with it.
-pub fn apply(list: &mut Vec<String>, change: &FileChange) {
+/// Apply one change to the list, and say whether the list changed. A
+/// written path joins it once, in the order first touched; a removed
+/// path leaves it, with anything beneath; a rename or move re-addresses
+/// what the list held at or under the old path, and lists the new path
+/// when nothing was — the task moved something it had not written.
+/// Paths meet without their trailing slashes, so a folder removed as
+/// "drafts/" takes "drafts/a.md" with it.
+pub fn apply(list: &mut Vec<String>, change: &FileChange) -> bool {
     match change {
         FileChange::Written(path) => {
             let path = trimmed(path);
-            if !list.iter().any(|p| p == path) {
-                list.push(path.to_string());
+            if list.iter().any(|p| p == path) {
+                return false;
             }
+            list.push(path.to_string());
+            true
         }
         FileChange::Removed(path) => {
             let path = trimmed(path);
             let under = format!("{path}/");
+            let before = list.len();
             list.retain(|p| p != path && !p.starts_with(&under));
+            list.len() != before
         }
         FileChange::Moved { from, to } => {
             let (from, to) = (trimmed(from), trimmed(to));
@@ -40,8 +45,12 @@ pub fn apply(list: &mut Vec<String>, change: &FileChange) {
             if moved {
                 let mut seen = std::collections::HashSet::new();
                 list.retain(|p| seen.insert(p.clone()));
-            } else if !list.iter().any(|p| p == to) {
+                true
+            } else if list.iter().any(|p| p == to) {
+                false
+            } else {
                 list.push(to.to_string());
+                true
             }
         }
     }
@@ -53,11 +62,15 @@ fn trimmed(path: &str) -> &str {
     if t.is_empty() { "/" } else { t }
 }
 
-/// The list as the log has it: every call the engine recorded as ok, in
-/// log order, each matched to its own call within the step that made it —
+/// The list as the log has it, with the count of tool results in the log
+/// behind it: the version a run stamps on each announcement of the list,
+/// so a view can tell a read taken before an announcement from one taken
+/// after. The list holds every call the engine recorded as ok, in log
+/// order, each matched to its own call within the step that made it —
 /// the first unmatched call with that id and name, since models reuse ids.
-pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> Vec<String> {
+pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> (Vec<String>, u64) {
     let mut list = Vec::new();
+    let mut version = 0;
     let mut calls: Vec<&crate::protocol::ToolCall> = Vec::new();
     for entry in entries {
         match entry {
@@ -70,6 +83,7 @@ pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> Vec<String
                 status,
                 ..
             } => {
+                version += 1;
                 let Some(at) = calls
                     .iter()
                     .position(|c| &c.id == call_id && &c.name == name)
@@ -89,7 +103,7 @@ pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> Vec<String
             _ => {}
         }
     }
-    list
+    (list, version)
 }
 
 #[cfg(test)]
@@ -135,16 +149,23 @@ mod tests {
     fn a_written_path_joins_once_in_first_touched_order_and_a_removed_one_leaves_with_its_children()
     {
         let mut list = Vec::new();
-        apply(&mut list, &FileChange::Written("/g/b.md".into()));
+        assert!(apply(&mut list, &FileChange::Written("/g/b.md".into())));
         apply(&mut list, &FileChange::Written("/g/a.md".into()));
-        apply(&mut list, &FileChange::Written("/g/b.md".into()));
+        assert!(
+            !apply(&mut list, &FileChange::Written("/g/b.md".into())),
+            "a repeat write changes nothing"
+        );
+        assert!(
+            !apply(&mut list, &FileChange::Removed("/g/never.md".into())),
+            "removing what was never listed changes nothing"
+        );
         apply(&mut list, &FileChange::Written("/g/sub/c.md".into()));
         apply(&mut list, &FileChange::Written("/g/subway.md".into()));
         assert_eq!(
             list,
             vec!["/g/b.md", "/g/a.md", "/g/sub/c.md", "/g/subway.md"]
         );
-        apply(&mut list, &FileChange::Removed("/g/sub/".into()));
+        assert!(apply(&mut list, &FileChange::Removed("/g/sub/".into())));
         assert_eq!(
             list,
             vec!["/g/b.md", "/g/a.md", "/g/subway.md"],
@@ -250,7 +271,9 @@ mod tests {
             ),
             result("e1", "edit_file", ToolResultStatus::Ok),
         ];
-        assert_eq!(from_log(&entries, &registry), vec!["/g/renamed.md"]);
+        let (list, version) = from_log(&entries, &registry);
+        assert_eq!(list, vec!["/g/renamed.md"]);
+        assert_eq!(version, 5, "every tool result counts, ok or not");
 
         let mut deleted = entries.clone();
         deleted.push(step(
@@ -262,7 +285,9 @@ mod tests {
             )],
         ));
         deleted.push(result("d1", "delete_path", ToolResultStatus::Ok));
-        assert!(from_log(&deleted, &registry).is_empty());
+        let (list, version) = from_log(&deleted, &registry);
+        assert!(list.is_empty());
+        assert_eq!(version, 6);
     }
 
     #[test]
@@ -287,7 +312,9 @@ mod tests {
             result("c", "write_file", ToolResultStatus::Error),
             result("c", "write_file", ToolResultStatus::Ok),
         ];
-        assert_eq!(from_log(&entries, &registry), vec!["/g/two.md"]);
+        let (list, version) = from_log(&entries, &registry);
+        assert_eq!(list, vec!["/g/two.md"]);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -318,6 +345,8 @@ mod tests {
             result("m1", "move_path", ToolResultStatus::Ok),
             result("s1", "run_command", ToolResultStatus::Ok),
         ];
-        assert_eq!(from_log(&entries, &registry), vec!["/g/a.md", "/g/b.md"]);
+        let (list, version) = from_log(&entries, &registry);
+        assert_eq!(list, vec!["/g/a.md", "/g/b.md"]);
+        assert_eq!(version, 3);
     }
 }

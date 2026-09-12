@@ -2294,6 +2294,7 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         let renamed = g.join("renamed.md").to_string_lossy().into_owned();
         vec![
             MockTurn::tool_call("w1", "write_file", &json!({"path": notes, "content": "v1"})),
+            MockTurn::tool_call("w2", "write_file", &json!({"path": notes, "content": "v2"})),
             MockTurn::tool_call(
                 "m1",
                 "move_path",
@@ -2330,14 +2331,9 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
             })
             .collect()
     };
-    let tool_entries = |h: &Harness| -> u64 {
-        h.entries()
-            .iter()
-            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
-            .count() as u64
-    };
+    let log = |h: &Harness| edge_core::agent::changes::from_log(&h.entries(), &registry);
 
-    h.rt.send_message("write, rename, delete").unwrap();
+    h.rt.send_message("write twice, rename, delete").unwrap();
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
         SessionStatus::AwaitingApproval,
@@ -2347,7 +2343,42 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         changed(&h.drain_events()).is_empty(),
         "nothing changed before the approval"
     );
-    assert!(edge_core::agent::changes::from_log(&h.entries(), &registry).is_empty());
+    assert_eq!(log(&h), (Vec::new(), 0));
+
+    h.reload_full(
+        PermissionMode::AskToMakeChanges,
+        "",
+        Arc::new(ToolRegistry::standard()),
+        false,
+    );
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "parked on the second write"
+    );
+    let events = h.drain_events();
+    assert_eq!(
+        changed(&events),
+        vec![(vec![notes.clone()], 1)],
+        "the whole list, stamped with the log's tool-result count"
+    );
+    let finished = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "w1"))
+        .unwrap();
+    let announced = events
+        .iter()
+        .position(|e| matches!(e, AgentEvent::FileChanged { .. }))
+        .unwrap();
+    assert!(
+        finished < announced,
+        "the row settles before the change is named"
+    );
+    assert_eq!(log(&h), (vec![notes.clone()], 1));
 
     h.reload_full(
         PermissionMode::AskToMakeChanges,
@@ -2364,27 +2395,14 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         SessionStatus::AwaitingApproval,
         "parked on the move"
     );
-    let events = h.drain_events();
-    assert_eq!(
-        changed(&events),
-        vec![(vec![notes.clone()], tool_entries(&h))],
-        "the whole list, stamped with the log's tool-result count"
-    );
-    let finished = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "w1"))
-        .unwrap();
-    let announced = events
-        .iter()
-        .position(|e| matches!(e, AgentEvent::FileChanged { .. }))
-        .unwrap();
     assert!(
-        finished < announced,
-        "the row settles before the change is named"
+        changed(&h.drain_events()).is_empty(),
+        "a repeat write of the same file is not announced"
     );
     assert_eq!(
-        edge_core::agent::changes::from_log(&h.entries(), &registry),
-        vec![notes.clone()]
+        log(&h),
+        (vec![notes.clone()], 2),
+        "though the log counts its result"
     );
 
     h.reload_full(
@@ -2404,13 +2422,10 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     );
     assert_eq!(
         changed(&h.drain_events()),
-        vec![(vec![renamed.clone()], tool_entries(&h))],
+        vec![(vec![renamed.clone()], 3)],
         "the rename re-addresses the file in the list"
     );
-    assert_eq!(
-        edge_core::agent::changes::from_log(&h.entries(), &registry),
-        vec![renamed.clone()]
-    );
+    assert_eq!(log(&h), (vec![renamed.clone()], 3));
 
     h.reload_full(
         PermissionMode::AskToMakeChanges,
@@ -2423,11 +2438,8 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
             .await
             .unwrap();
     assert_eq!(status, SessionStatus::Idle);
-    assert_eq!(
-        changed(&h.drain_events()),
-        vec![(Vec::<String>::new(), tool_entries(&h))]
-    );
-    assert!(edge_core::agent::changes::from_log(&h.entries(), &registry).is_empty());
+    assert_eq!(changed(&h.drain_events()), vec![(Vec::new(), 4)]);
+    assert_eq!(log(&h), (Vec::new(), 4));
     h.assert_no_rejections().await;
 }
 
