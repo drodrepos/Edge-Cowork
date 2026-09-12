@@ -68,10 +68,9 @@ fn validate_working_folder(state: &State<'_, AppState>, path: &str) -> AppResult
 /// it.
 fn task_guard(state: &State<'_, AppState>, meta: &SessionMeta) -> AppResult<PathGuard> {
     let data_root = canonical_data_root(state)?;
-    for folder in &meta.session_grants {
-        if let Some(problem) = folder_problem(&meta.session_grants, &data_root, folder) {
-            return Err(AppError::Message(problem));
-        }
+    let states = folder_states(&meta.session_grants, &data_root);
+    if let Some(problem) = states.iter().find_map(|f| f.state.as_ref().err().cloned()) {
+        return Err(AppError::Message(problem));
     }
     PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
         .map_err(|e| AppError::Message(e.to_string()))
@@ -1177,45 +1176,72 @@ pub enum EntryKind {
 /// entries of a kind it says how many more there are.
 pub const LISTING_CAP: usize = 200;
 
-/// Why one of the task's stored folders cannot be shown, when `raw` is that
-/// folder or a path beneath it as stored: it has vanished, or it contains
-/// the app's own data. One set of messages for the run and the rail. None
-/// for anything else — a path the stored folders do not name is judged by
-/// the guard, whose roots are the folders' real paths.
-fn folder_problem(grants: &[String], data_root: &std::path::Path, raw: &str) -> Option<String> {
-    let folder = grants.iter().find(|g| {
-        raw == g.as_str()
-            || raw
-                .strip_prefix(g.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })?;
-    if !std::path::Path::new(folder).is_dir() {
-        return Some(format!(
-            "A working folder for this task no longer exists: {folder}. \
-             Restore it, or remove it from the task's folders."
-        ));
-    }
-    match std::fs::canonicalize(folder) {
-        Err(e) => Some(format!("“{folder}” can't be used: {e}")),
-        Ok(canonical) if overlaps(&canonical, data_root) => Some(format!(
-            "A working folder for this task contains Edge Cowork's own data: {folder}. \
-             Remove it from the task's folders — and from its project, if it came from one."
-        )),
-        Ok(_) => None,
-    }
+/// One of a task's stored folders as it stands: its real path when it can
+/// be read through, or the sentence that says why not — it has vanished,
+/// or it contains the app's own data. One set of sentences for the run and
+/// the rail, computed once per request.
+struct FolderState {
+    stored: String,
+    state: Result<std::path::PathBuf, String>,
+}
+
+fn folder_states(grants: &[String], data_root: &std::path::Path) -> Vec<FolderState> {
+    grants
+        .iter()
+        .map(|folder| {
+            let state = if !std::path::Path::new(folder).is_dir() {
+                Err(format!(
+                    "A working folder for this task no longer exists: {folder}. \
+                     Restore it, or remove it from the task's folders."
+                ))
+            } else {
+                match std::fs::canonicalize(folder) {
+                    Err(e) => Err(format!("“{folder}” can't be used: {e}")),
+                    Ok(canonical) if overlaps(&canonical, data_root) => Err(format!(
+                        "A working folder for this task contains Edge Cowork's own data: {folder}. \
+                         Remove it from the task's folders — and from its project, if it came from one."
+                    )),
+                    Ok(canonical) => Ok(canonical),
+                }
+            };
+            FolderState {
+                stored: folder.clone(),
+                state,
+            }
+        })
+        .collect()
+}
+
+/// The stored folder `raw` is, or sits beneath as stored — the longest such
+/// folder, so a folder attached inside another is judged as itself and not
+/// as its parent. None for a path no stored folder names: the guard, whose
+/// roots are the folders' real paths, judges it.
+fn folder_of<'a>(states: &'a [FolderState], raw: &str) -> Option<&'a FolderState> {
+    states
+        .iter()
+        .filter(|f| {
+            raw == f.stored
+                || raw
+                    .strip_prefix(f.stored.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|f| f.stored.len())
+}
+
+fn folder_problem(states: &[FolderState], raw: &str) -> Option<String> {
+    folder_of(states, raw)?.state.as_ref().err().cloned()
 }
 
 /// The folders the rail may read through: every attached folder that is in
-/// place and clear of the app's data, canonicalized. A run needs all of
+/// place and clear of the app's data, by its real path. A run needs all of
 /// them ([`task_guard`]); a glance needs whichever are there, so a folder
 /// that has vanished takes nothing else with it, a link from one folder
 /// into another still resolves, and a folder whose path has since come to
 /// run through a link is still known by where it really is.
-fn usable_roots(grants: &[String], data_root: &std::path::Path) -> Vec<std::path::PathBuf> {
-    grants
+fn usable_roots(states: &[FolderState]) -> Vec<std::path::PathBuf> {
+    states
         .iter()
-        .filter_map(|g| std::fs::canonicalize(g).ok())
-        .filter(|c| c.is_dir() && !overlaps(c, data_root))
+        .filter_map(|f| f.state.as_ref().ok().cloned())
         .collect()
 }
 
@@ -1224,10 +1250,11 @@ fn usable_roots(grants: &[String], data_root: &std::path::Path) -> Vec<std::path
 /// the blocking task with the listing: every path resolution here is disk
 /// work that must not sit on the command runtime's thread.
 fn rail_guard(grants: &[String], data_root: &std::path::Path, raw: &str) -> AppResult<PathGuard> {
-    if let Some(problem) = folder_problem(grants, data_root, raw) {
+    let states = folder_states(grants, data_root);
+    if let Some(problem) = folder_problem(&states, raw) {
         return Err(AppError::Message(problem));
     }
-    PathGuard::new(usable_roots(grants, data_root)).map_err(|e| AppError::Message(e.to_string()))
+    PathGuard::new(usable_roots(&states)).map_err(|e| AppError::Message(e.to_string()))
 }
 
 /// What a link stands for in the tree: the folder or file it leads to when
@@ -1793,11 +1820,13 @@ mod tests {
         assert_eq!(names(&across), vec![("a.csv", EntryKind::File, Some(3))]);
     }
 
-    /// Reviewer's case: the rail's guard is built from the folders that are
-    /// there and clear of the app's data; a stored folder that is not names
-    /// its own problem only when it is the one asked for.
+    /// Reviewers' cases across two rounds: the rail's guard is built from
+    /// the folders that are there and clear of the app's data; a stored
+    /// folder that is not names its own problem for itself and for every
+    /// path beneath it; and a folder attached inside another is judged as
+    /// itself, never as its parent.
     #[test]
-    fn the_rail_reads_through_the_usable_folders_and_names_a_bad_one_only_when_asked_for() {
+    fn the_rail_reads_through_the_usable_folders_and_a_bad_one_names_itself_for_its_paths() {
         let tmp = TempDir::new().unwrap();
         let data_root = tmp.path().join("data");
         let ok = tmp.path().join("ok");
@@ -1810,27 +1839,34 @@ mod tests {
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let states = folder_states(&grants, &data_root);
 
         assert_eq!(
-            usable_roots(&grants, &data_root),
+            usable_roots(&states),
             vec![std::fs::canonicalize(&ok).unwrap()]
         );
-        assert!(folder_problem(&grants, &data_root, &grants[0]).is_none());
+        assert!(folder_problem(&states, &grants[0]).is_none());
         assert!(
-            folder_problem(&grants, &data_root, &grants[1])
+            folder_problem(&states, &grants[1])
                 .unwrap()
                 .contains("no longer exists")
         );
         let nested = format!("{}/2026/q3.md", grants[1]);
         assert!(
-            folder_problem(&grants, &data_root, &nested)
+            folder_problem(&states, &nested)
                 .unwrap()
                 .contains(&grants[1]),
             "a path beneath a vanished folder names that folder"
         );
         let lookalike = format!("{}x/y", grants[1]);
-        assert!(folder_problem(&grants, &data_root, &lookalike).is_none());
-        assert!(folder_problem(&grants, &data_root, &format!("{}/sub", grants[0])).is_none());
+        assert!(folder_problem(&states, &lookalike).is_none());
+        assert!(folder_problem(&states, &format!("{}/sub", grants[0])).is_none());
+        assert!(
+            folder_problem(&states, &grants[2])
+                .unwrap()
+                .contains("own data")
+        );
+        assert!(folder_problem(&states, "/elsewhere").is_none());
 
         let guard = rail_guard(&grants, &data_root, &grants[0]).unwrap();
         assert!(list_within(&guard, &grants[0]).is_ok());
@@ -1846,11 +1882,36 @@ mod tests {
                 .to_string()
                 .contains("own data")
         );
+
+        // A folder attached inside another: the nested one has vanished,
+        // the parent is fine. The nested folder and its paths name the
+        // nested folder; the parent's other paths are fine; and the run's
+        // whole-task check names the nested folder too.
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(app.join("other")).unwrap();
+        let docs = app.join("docs");
+        let nested_grants: Vec<String> = [&app, &docs]
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let nested_states = folder_states(&nested_grants, &data_root);
         assert!(
-            folder_problem(&grants, &data_root, &grants[2])
+            folder_problem(&nested_states, &nested_grants[1])
                 .unwrap()
-                .contains("own data")
+                .contains(&nested_grants[1])
         );
-        assert!(folder_problem(&grants, &data_root, "/elsewhere").is_none());
+        assert!(
+            folder_problem(&nested_states, &format!("{}/x.md", nested_grants[1]))
+                .unwrap()
+                .contains(&nested_grants[1])
+        );
+        assert!(folder_problem(&nested_states, &format!("{}/other", nested_grants[0])).is_none());
+        assert!(
+            nested_states
+                .iter()
+                .find_map(|f| f.state.as_ref().err().cloned())
+                .unwrap()
+                .contains(&nested_grants[1])
+        );
     }
 }

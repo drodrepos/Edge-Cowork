@@ -14,6 +14,12 @@ describe("isBranchPoint", () => {
     expect(isBranchPoint({ text: "Looking…", actions: [{}] })).toBe(false);
   });
 
+  it("refuses a reply with a call still waiting on its result, row or no row", () => {
+    expect(isBranchPoint({ text: "Here is my plan.", unsettled: true })).toBe(
+      false,
+    );
+  });
+
   it("refuses a reply cut off mid-stream", () => {
     expect(isBranchPoint({ text: "Half a thou", interrupted: true })).toBe(
       false,

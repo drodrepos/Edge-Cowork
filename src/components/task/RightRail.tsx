@@ -17,7 +17,12 @@ import {
 import * as api from "@/ipc/commands";
 import type { FolderEntry, FolderListing, PlanStep } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
-import { useTaskStore } from "@/stores/taskStore";
+import {
+  isFolderOpen,
+  pruneOpenFolders,
+  setFolderOpen,
+  useTaskStore,
+} from "@/stores/taskStore";
 import { IconButton } from "@/components/ui/primitives";
 import { formatBytes } from "@/lib/formatBytes";
 import { sourceHost, sourceLabel } from "@/lib/railState";
@@ -56,6 +61,9 @@ export function RightRail({
   );
   const setError = useAppStore((s) => s.setError);
   const report = (e: unknown) => setError(String(e));
+  useEffect(() => {
+    pruneOpenFolders(sessionId, folders ?? []);
+  }, [sessionId, folders]);
 
   return (
     <aside
@@ -80,7 +88,7 @@ export function RightRail({
           <ul className="ec-rail__tree">
             {folders.map((path) => (
               <FolderNode
-                key={path}
+                key={`${sessionId}\n${path}`}
                 sessionId={sessionId}
                 path={path}
                 name={folderName(path)}
@@ -153,11 +161,6 @@ function PlanRow({ step }: { step: PlanStep }) {
   );
 }
 
-/** Which folders are open, by task and path: the tree's state outlives
-    its nodes, so a rail drawn afresh (the window crossing the narrow
-    breakpoint) opens where it was. */
-const openFolders = new Set<string>();
-
 /**
  * A folder in the tree, listed one level at a time when opened, and
  * listed again whenever the task's actions may have changed it (the
@@ -188,19 +191,21 @@ function FolderNode({
   tick: number;
   onError: (e: unknown) => void;
 }) {
-  const key = `${sessionId}\n${path}`;
-  const [open, setOpenState] = useState(() => openFolders.has(key));
+  const [open, setOpenState] = useState(() => isFolderOpen(sessionId, path));
   const setOpen = (next: boolean) => {
-    if (next) openFolders.add(key);
-    else openFolders.delete(key);
+    setFolderOpen(sessionId, path, next);
     setOpenState(next);
   };
   const [listing, setListing] = useState<FolderListing | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const loop = listing !== null && chain.includes(listing.path);
+  const [thaw, setThaw] = useState(0);
+  useEffect(() => {
+    if (!frozen) setThaw((n) => n + 1);
+  }, [frozen]);
 
   useEffect(() => {
-    if (!open || frozen) return;
+    if (!open || frozen || loop) return;
     let stale = false;
     api
       .listFolder(sessionId, path)
@@ -215,7 +220,10 @@ function FolderNode({
     return () => {
       stale = true;
     };
-  }, [open, frozen, sessionId, path, tick]);
+    // Freezing is not in the deps on purpose: a listing already in
+    // flight when the folder above fails still lands; thawing refetches.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, loop, sessionId, path, tick, thaw]);
 
   return (
     <li className="ec-rail__node" style={{ "--depth": depth } as CSSProperties}>
@@ -243,6 +251,9 @@ function FolderNode({
         <p className="ec-rail__empty ec-rail__empty--nested">
           A link back to a folder already open above.
         </p>
+      ) : null}
+      {open && !listing && !failure ? (
+        <p className="ec-rail__empty ec-rail__empty--nested">Reading…</p>
       ) : null}
       {open && listing && !loop ? (
         <ul
@@ -287,15 +298,23 @@ function FolderNode({
           ) : null}
           {listing.unreadable > 0 ? (
             <li className="ec-rail__empty ec-rail__empty--nested">
-              {listing.unreadable === 1
-                ? "and 1 entry that could not be read"
-                : `and ${listing.unreadable} entries that could not be read`}
+              {unreadableLine(listing)}
             </li>
           ) : null}
         </ul>
       ) : null}
     </li>
   );
+}
+
+/** How many entries the listing could not read, said after the entries
+    it could, or on its own when there were none. */
+function unreadableLine(listing: FolderListing): string {
+  const count =
+    listing.unreadable === 1
+      ? "1 entry could not be read"
+      : `${listing.unreadable} entries could not be read`;
+  return listing.entries.length > 0 ? `and ${count}` : count;
 }
 
 function FileRow({

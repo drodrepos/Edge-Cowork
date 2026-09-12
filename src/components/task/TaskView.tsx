@@ -150,6 +150,9 @@ export function TaskView({
   // unanswered card, and the composer says so (tenth round).
   const parked =
     Boolean(pendingApproval || pendingQuestions) || isParkedStatus(status);
+  useEffect(() => {
+    if (parked) setPeek(false);
+  }, [parked]);
   // A resumed run re-announces a call the transcript already lists; show one
   // row for it, not two in disagreeing states.
   const { items: shownItems, live: freshLive } = mergeLiveActions(

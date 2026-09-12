@@ -29,6 +29,9 @@ import * as api from "@/ipc/commands";
 import { isBranchPoint } from "@/components/task/branching";
 import {
   UNKNOWN_STATUS,
+  isFolderOpen,
+  pruneOpenFolders,
+  setFolderOpen,
   isParkedStatus,
   mergeLiveActions,
   needsCardReload,
@@ -4050,10 +4053,26 @@ describe("the details rail", () => {
       ],
       {},
     );
-    expect(unresolved[1].actions?.map((a) => [a.callId, a.status])).toEqual([
-      ["p1", undefined],
-    ]);
+    expect(unresolved[1].actions).toBeUndefined();
+    expect(unresolved[1].unsettled).toBe(true);
     expect(isBranchPoint(unresolved[1])).toBe(false);
+  });
+
+  it("remembers open folders per task and forgets them with the task", () => {
+    setFolderOpen("A", "/g/work", true);
+    setFolderOpen("A", "/g/work/src", true);
+    setFolderOpen("B", "/g/work", true);
+    expect(isFolderOpen("A", "/g/work/src")).toBe(true);
+    expect(isFolderOpen("B", "/g/work/src")).toBe(false);
+    pruneOpenFolders("A", ["/g/other"]);
+    expect(isFolderOpen("A", "/g/work")).toBe(false);
+    expect(isFolderOpen("B", "/g/work")).toBe(true);
+    setFolderOpen("B", "/g/workshop", true);
+    pruneOpenFolders("B", ["/g/work"]);
+    expect(isFolderOpen("B", "/g/workshop")).toBe(false);
+    expect(isFolderOpen("B", "/g/work")).toBe(true);
+    useTaskStore.getState().forget("B");
+    expect(isFolderOpen("B", "/g/work")).toBe(false);
   });
 
   it("shows the plan live, keeps it over a read that predates its result, and reads it back on reopen", async () => {

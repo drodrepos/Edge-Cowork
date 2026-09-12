@@ -14,19 +14,25 @@
 
 /**
  * Whether a transcript item is a branch point: a reply with prose, no
- * action rows, and not cut off mid-stream. An action turn's settled-ness
- * does not make it one — completed exchange, not completed calls, is the
- * rule. An accepted plan update draws no row and counts as none: it is
- * the rail's bookkeeping, not an action the answer waits on, and the
- * receipt leaves it out on the same grounds.
+ * action rows, every call answered, and not cut off mid-stream. An action
+ * turn's settled-ness does not make it one — completed exchange, not
+ * completed calls, is the rule. An accepted plan update draws no row and
+ * counts as none: it is the rail's bookkeeping, not an action the answer
+ * waits on, and the receipt leaves it out on the same grounds. A call
+ * with no result yet keeps the reply from being one whether or not it
+ * drew a row, as the store refuses such a cut.
  */
 export function isBranchPoint(item: {
   text: string;
   actions?: unknown[];
+  unsettled?: boolean;
   interrupted?: boolean;
 }): boolean {
   return (
-    item.text.length > 0 && !(item.actions?.length ?? 0) && !item.interrupted
+    item.text.length > 0 &&
+    !(item.actions?.length ?? 0) &&
+    !item.unsettled &&
+    !item.interrupted
   );
 }
 

@@ -149,6 +149,10 @@ export interface TranscriptItem {
     note?: string;
   }[];
   interrupted?: boolean;
+  /** A call of this step has no result in the log — the engine's own
+      reason to refuse a branch here (a card still waiting ahead of it, a
+      crash before the result landed). */
+  unsettled?: boolean;
   /** The model's reasoning behind this step, kept behind a disclosure. */
   thinking?: string;
   thinkingMs?: number;
@@ -381,6 +385,46 @@ function noteEnding(sessionId: string, patch: Ending): void {
   afterglow.set(sessionId, { ...afterglow.get(sessionId), ...patch });
 }
 
+/**
+ * Which folders the rail shows open, by task: the tree's state outlives
+ * its nodes, so a rail drawn afresh (the window crossing the narrow
+ * breakpoint, a task reopened) opens where it was. Kept per task, so two
+ * tasks sharing a folder each keep their own tree; forgotten with the
+ * task; pruned to the task's current folders when one is detached.
+ */
+const openFolders = new Map<string, Set<string>>();
+
+export function isFolderOpen(sessionId: string, path: string): boolean {
+  return openFolders.get(sessionId)?.has(path) ?? false;
+}
+
+export function setFolderOpen(
+  sessionId: string,
+  path: string,
+  open: boolean,
+): void {
+  const set = openFolders.get(sessionId) ?? new Set<string>();
+  if (open) set.add(path);
+  else set.delete(path);
+  if (set.size) openFolders.set(sessionId, set);
+  else openFolders.delete(sessionId);
+}
+
+/** Keep only the open folders that still sit under one of `roots`. */
+export function pruneOpenFolders(
+  sessionId: string,
+  roots: readonly string[],
+): void {
+  const set = openFolders.get(sessionId);
+  if (!set) return;
+  for (const path of [...set]) {
+    if (!roots.some((r) => path === r || path.startsWith(`${r}/`))) {
+      set.delete(path);
+    }
+  }
+  if (!set.size) openFolders.delete(sessionId);
+}
+
 /** Test hook: runs and their leftovers outlive the view on purpose, so
     tests that never resolve their runs would otherwise bleed into the
     next test's "already working" refusal. Not for the app. */
@@ -389,6 +433,7 @@ export function forgetRunsForTests(): void {
   driving.clear();
   afterglow.clear();
   forgotten.clear();
+  openFolders.clear();
   flushScheduled = false;
 }
 
@@ -1004,6 +1049,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       forgotten.add(sessionId);
       liveRuns.delete(sessionId);
       afterglow.delete(sessionId);
+      openFolders.delete(sessionId);
     },
 
     send: async (content) => {
@@ -1668,8 +1714,10 @@ export function toItems(
           .filter(
             (_, i) =>
               calls[i].name !== UPDATE_PLAN ||
-              paired[i].outcome?.status !== "ok",
+              (paired[i].outcome !== undefined &&
+                paired[i].outcome?.status !== "ok"),
           );
+        const unsettled = paired.some((p) => p.outcome === undefined);
         const text = entry.content ?? "";
         const thinking = entry.thinking ?? "";
         // A turn with neither text nor calls is an interruption artefact;
@@ -1680,6 +1728,7 @@ export function toItems(
             kind: "assistant",
             text,
             actions: actions.length ? actions : undefined,
+            ...(unsettled ? { unsettled: true } : {}),
             interrupted: entry.interrupted,
             ...(thinking
               ? {
