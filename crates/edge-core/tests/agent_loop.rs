@@ -2321,11 +2321,13 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         .to_string_lossy()
         .into_owned();
     let registry = ToolRegistry::standard();
-    let changed = |events: &[AgentEvent]| -> Vec<(String, FileChangeKind)> {
+    let changed = |events: &[AgentEvent]| -> Vec<(String, FileChangeKind, Option<String>)> {
         events
             .iter()
             .filter_map(|e| match e {
-                AgentEvent::FileChanged { path, change, .. } => Some((path.clone(), *change)),
+                AgentEvent::FileChanged { path, change, from } => {
+                    Some((path.clone(), *change, from.clone()))
+                }
                 _ => None,
             })
             .collect()
@@ -2361,7 +2363,7 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     let events = h.drain_events();
     assert_eq!(
         changed(&events),
-        vec![(notes.clone(), FileChangeKind::Written)]
+        vec![(notes.clone(), FileChangeKind::Written, None)]
     );
     let finished = events
         .iter()
@@ -2397,7 +2399,8 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     );
     assert_eq!(
         changed(&h.drain_events()),
-        vec![(renamed.clone(), FileChangeKind::Moved)]
+        vec![(renamed.clone(), FileChangeKind::Moved, Some(notes.clone()))],
+        "the rename names what it left"
     );
     assert_eq!(
         edge_core::agent::changes::from_log(&h.entries(), &registry),
@@ -2417,7 +2420,7 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     assert_eq!(status, SessionStatus::Idle);
     assert_eq!(
         changed(&h.drain_events()),
-        vec![(renamed.clone(), FileChangeKind::Removed)]
+        vec![(renamed.clone(), FileChangeKind::Removed, None)]
     );
     assert!(edge_core::agent::changes::from_log(&h.entries(), &registry).is_empty());
     h.assert_no_rejections().await;

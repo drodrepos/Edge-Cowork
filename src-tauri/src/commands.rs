@@ -1184,13 +1184,19 @@ fn folder_states(grants: &[String], data_root: &std::path::Path) -> Vec<FolderSt
 /// as its parent. None for a path no stored folder names: the guard, whose
 /// roots are the folders' real paths, judges it.
 fn folder_of<'a>(states: &'a [FolderState], raw: &str) -> Option<&'a FolderState> {
+    let under = |root: &str| {
+        raw == root
+            || raw
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
     states
         .iter()
         .filter(|f| {
-            raw == f.stored
-                || raw
-                    .strip_prefix(f.stored.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
+            under(&f.stored)
+                || f.state
+                    .as_ref()
+                    .is_ok_and(|real| under(&real.to_string_lossy()))
         })
         .max_by_key(|f| f.stored.len())
 }
@@ -1601,6 +1607,17 @@ mod tests {
                 .contains("“/elsewhere/notes.md” isn't in this task's folders"),
             "a path no folder holds is named"
         );
+        // A folder stored by one path and reached by its real one: the model
+        // is given the real path, so a file it wrote is found by either.
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&ok, &alias).unwrap();
+        let aliased: Vec<String> = vec![alias.to_string_lossy().into_owned()];
+        let real = std::fs::canonicalize(&ok).unwrap();
+        let by_real = format!("{}/notes.md", real.display());
+        let by_alias = format!("{}/notes.md", alias.display());
+        let guard = rail_guard(&aliased, &data_root, &by_real).unwrap();
+        assert!(guard.resolve(&by_real).is_ok());
+        assert!(rail_guard(&aliased, &data_root, &by_alias).is_ok());
 
         // A folder attached inside another: the nested one has vanished,
         // the parent is fine. The nested folder and its paths name the

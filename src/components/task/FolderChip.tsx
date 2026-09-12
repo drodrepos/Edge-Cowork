@@ -16,10 +16,9 @@ import { Button } from "@/components/ui/primitives";
 /** Longer lists belong to Settings › Folder Access, not a composer menu. */
 const QUICK_PICK_LIMIT = 5;
 
-export function folderName(path: string): string {
-  const parts = path.split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? path;
-}
+import { folderName } from "@/lib/folderName";
+
+export { folderName };
 
 export function FolderChip({ sessionId }: { sessionId: string }) {
   const grants = useAppStore((s) => s.grants);

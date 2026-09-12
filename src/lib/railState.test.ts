@@ -146,6 +146,9 @@ describe("applyFileChange", () => {
     expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/sub/c.md", "/g/subway.md"]);
     list = applyFileChange(list, "/g/sub/", "removed");
     expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/subway.md"]);
+    list = applyFileChange(list, "/g/sub/d.md", "written");
+    list = applyFileChange(list, "/g/sub", "removed");
+    expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/subway.md"]);
     list = applyFileChange(list, "/g/b.md", "removed");
     expect(list).toEqual(["/g/a.md", "/g/subway.md"]);
     expect(applyFileChange(list, "/g/none.md", "removed")).toBe(list);
@@ -162,6 +165,8 @@ describe("applyFileChange", () => {
     expect(list).toEqual(["/g/final.md", "/g/other.md"]);
     list = applyFileChange(list, "/g/new-folder", "moved", "/g/old-folder/");
     expect(list).toEqual(["/g/final.md", "/g/other.md", "/g/new-folder"]);
+    list = applyFileChange(list, "/g/other.md", "moved", "/g/final.md");
+    expect(list).toEqual(["/g/other.md", "/g/new-folder"]);
   });
 });
 

@@ -11,6 +11,7 @@ import type {
   SessionEntry,
   StepStatus,
 } from "@/ipc/types";
+import { folderName } from "@/lib/folderName";
 
 /** The plan tool the engine intercepts; mirrors UPDATE_PLAN in Rust. */
 export const UPDATE_PLAN = "update_plan";
@@ -109,7 +110,7 @@ export function applyFileChange(
       }
       return p;
     });
-    if (moved) return next;
+    if (moved) return [...new Set(next)];
     return list.includes(path) ? list : [...list, path];
   }
   const under = `${path}/`;
@@ -140,6 +141,5 @@ export function changedLabel(folders: readonly string[], path: string): string {
     }
   }
   if (best !== null && path !== best) return path.slice(best.length + 1);
-  const parts = path.split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? path;
+  return folderName(path);
 }

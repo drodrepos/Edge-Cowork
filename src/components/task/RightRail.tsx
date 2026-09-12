@@ -33,8 +33,8 @@ export function useNarrowWindow(): boolean {
 
 const NARROW = "(max-width: 999px)";
 
-/** The rail is a glance, not a report: past this many changed files it
-    says how many more there are. */
+/** The rail is a glance, not a report: it shows the newest of this many
+    changed files and says how many earlier ones there are. */
 const CHANGED_ROWS = 200;
 
 export function RightRail({
@@ -94,7 +94,12 @@ export function RightRail({
           <>
             <h4 className="ec-rail__subcaption">Changed by this task</h4>
             <ul className="ec-rail__list">
-              {changed.slice(0, CHANGED_ROWS).map((path) => (
+              {changed.length > CHANGED_ROWS ? (
+                <li className="ec-rail__empty">
+                  {changed.length - CHANGED_ROWS} earlier
+                </li>
+              ) : null}
+              {changed.slice(-CHANGED_ROWS).map((path) => (
                 <PathRow
                   key={path}
                   sessionId={sessionId}
@@ -104,11 +109,6 @@ export function RightRail({
                   onError={report}
                 />
               ))}
-              {changed.length > CHANGED_ROWS ? (
-                <li className="ec-rail__empty">
-                  and {changed.length - CHANGED_ROWS} more
-                </li>
-              ) : null}
             </ul>
           </>
         ) : null}

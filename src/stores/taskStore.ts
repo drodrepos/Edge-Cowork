@@ -18,7 +18,6 @@ import {
 } from "@/lib/railState";
 import type {
   AgentEvent,
-  FileChangeKind,
   AskUserArgs,
   PendingApproval,
   SentMessage,
@@ -260,8 +259,6 @@ interface LiveRun {
   answersThrough: string | null;
   /** The plan the engine announced during this run, if any. */
   plan: Plan | null;
-  /** The file changes the engine announced during this run, in order. */
-  changes: { path: string; change: FileChangeKind; from?: string }[];
   /** The drive that made this record; only it removes it. */
   owner: object;
 }
@@ -519,25 +516,21 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           run.plan = { steps: event.steps, note: event.note ?? null };
           if (current) set({ plan: run.plan });
           break;
-        case "fileChanged": {
-          const change = {
-            path: event.path,
-            change: event.change,
-            from: event.from,
-          };
-          run.changes = [...run.changes, change];
+        case "fileChanged":
+          // The engine records a change before announcing it, so a read
+          // has every change announced before it, and one announced after
+          // applies here once: nothing is replayed.
           if (current) {
             set((s) => ({
               changed: applyFileChange(
                 s.changed,
-                change.path,
-                change.change,
-                change.from,
+                event.path,
+                event.change,
+                event.from,
               ),
             }));
           }
           break;
-        }
         case "taskState":
           run.status = isParkedStatus(event.state) ? event.state : "running";
           break;
@@ -794,7 +787,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         status: "running",
         answersThrough: null,
         plan: null,
-        changes: [],
         owner,
       });
     }
@@ -875,10 +867,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // turn-start marker says so.
       patch.items = answeredThrough(patch.items ?? [], run.answersThrough);
       patch.plan = run.plan ?? patch.plan;
-      patch.changed = run.changes.reduce(
-        (list, c) => applyFileChange(list, c.path, c.change, c.from),
-        patch.changed ?? [],
-      );
     }
     set(patch);
     return true;
@@ -965,10 +953,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           liveActions: live.actions,
           status: isParkedStatus(s.status) ? s.status : live.status,
           plan: live.plan,
-          changed: live.changes.reduce(
-            (list, c) => applyFileChange(list, c.path, c.change, c.from),
-            [] as string[],
-          ),
         }));
       }
       // How this task's last run ended, shown once — on an open that

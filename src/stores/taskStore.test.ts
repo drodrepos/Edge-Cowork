@@ -4155,7 +4155,7 @@ describe("the details rail", () => {
     ]);
   });
 
-  it("shows a working task's plan and changed files from its record when reopened mid-run", async () => {
+  it("shows a working task's plan from its record when reopened mid-run, and the changed files from the log", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
@@ -4183,10 +4183,17 @@ describe("the details rail", () => {
     );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().plan).toEqual(plan);
-    expect(useTaskStore.getState().changed).toEqual([
-      "/g/earlier.md",
-      "/g/notes.md",
-    ]);
+    expect(
+      useTaskStore.getState().changed,
+      "a read is the log's list; a change announced before it was recorded first",
+    ).toEqual(["/g/earlier.md"]);
+    emit({
+      type: "fileChanged",
+      path: "/g/renamed.md",
+      change: "moved",
+      from: "/g/earlier.md",
+    });
+    expect(useTaskStore.getState().changed).toEqual(["/g/renamed.md"]);
     run.resolve("idle");
     await sending;
   });

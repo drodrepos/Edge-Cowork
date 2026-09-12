@@ -37,7 +37,10 @@ pub fn apply(list: &mut Vec<String>, change: &FileChange) {
                     moved = true;
                 }
             }
-            if !moved && !list.iter().any(|p| p == to) {
+            if moved {
+                let mut seen = std::collections::HashSet::new();
+                list.retain(|p| seen.insert(p.clone()));
+            } else if !list.iter().any(|p| p == to) {
                 list.push(to.to_string());
             }
         }
@@ -147,6 +150,13 @@ mod tests {
             vec!["/g/b.md", "/g/a.md", "/g/subway.md"],
             "a folder removed with a trailing slash takes its files"
         );
+        apply(&mut list, &FileChange::Written("/g/sub/d.md".into()));
+        apply(&mut list, &FileChange::Removed("/g/sub".into()));
+        assert_eq!(
+            list,
+            vec!["/g/b.md", "/g/a.md", "/g/subway.md"],
+            "and so does one removed without it"
+        );
         apply(&mut list, &FileChange::Written("/g/a.md/".into()));
         assert_eq!(list.len(), 3, "the spellings meet");
         apply(&mut list, &FileChange::Removed("/g/b.md".into()));
@@ -183,6 +193,18 @@ mod tests {
             list.last().map(String::as_str),
             Some("/g/new-folder"),
             "moving something the task had not written lists the destination"
+        );
+        apply(
+            &mut list,
+            &FileChange::Moved {
+                from: "/g/a.md".into(),
+                to: "/g/subway.md".into(),
+            },
+        );
+        assert_eq!(
+            list,
+            vec!["/g/subway.md", "/g/final.md", "/g/new-folder"],
+            "a move onto a listed file leaves it listed once"
         );
     }
 
