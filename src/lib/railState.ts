@@ -79,17 +79,67 @@ export function planFromLog(entries: SessionEntry[]): Plan | null {
 /**
  * Apply one of the engine's file changes to the list, by the engine's own
  * rule (`agent::changes::apply`): a written path joins once, in the order
- * first touched; a removed path leaves, with anything beneath it. Returns
- * the same array when nothing changed.
+ * first touched; a removed path leaves, with anything beneath it; a
+ * rename or move re-addresses what the list held at or under the old
+ * path, and lists the new path when nothing was; paths meet without
+ * their trailing slashes. Returns the same array when nothing changed.
  */
 export function applyFileChange(
-  list: readonly string[],
-  path: string,
+  list: string[],
+  rawPath: string,
   change: FileChangeKind,
+  rawFrom?: string,
 ): string[] {
+  const path = trimmed(rawPath);
   if (change === "written") {
-    return list.includes(path) ? [...list] : [...list, path];
+    return list.includes(path) ? list : [...list, path];
+  }
+  if (change === "moved") {
+    const from = trimmed(rawFrom ?? "");
+    const under = `${from}/`;
+    let moved = false;
+    const next = list.map((p) => {
+      if (p === from) {
+        moved = true;
+        return path;
+      }
+      if (p.startsWith(under)) {
+        moved = true;
+        return `${path}/${p.slice(under.length)}`;
+      }
+      return p;
+    });
+    if (moved) return next;
+    return list.includes(path) ? list : [...list, path];
   }
   const under = `${path}/`;
-  return list.filter((p) => p !== path && !p.startsWith(under));
+  const kept = list.filter((p) => p !== path && !p.startsWith(under));
+  return kept.length === list.length ? list : kept;
+}
+
+/** A path without its trailing slashes; the root alone keeps its one. */
+function trimmed(path: string): string {
+  const t = path.replace(/\/+$/, "");
+  return t === "" ? "/" : t;
+}
+
+/**
+ * What a changed file's row says: its path inside the working folder it
+ * sits in — the longest stored folder that is or contains it — or its
+ * last segment when no stored folder holds it, so two files of one name
+ * in different folders read as their folders.
+ */
+export function changedLabel(folders: readonly string[], path: string): string {
+  let best: string | null = null;
+  for (const folder of folders) {
+    if (
+      (path === folder || path.startsWith(`${folder}/`)) &&
+      (best === null || folder.length > best.length)
+    ) {
+      best = folder;
+    }
+  }
+  if (best !== null && path !== best) return path.slice(best.length + 1);
+  const parts = path.split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? path;
 }

@@ -333,10 +333,7 @@ pub async fn get_transcript(
     tokio::task::spawn_blocking(move || {
         let entries = sessions.entries(&session_id)?;
         let replayed = edge_core::storage::replay::replay(&entries);
-        let changed = edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard())
-            .into_iter()
-            .filter(|p| !edge_core::agent::changes::is_folder(p))
-            .collect();
+        let changed = edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
         Ok(Transcript {
             entries,
             waiting: replayed.pending.is_some(),
@@ -1198,10 +1195,6 @@ fn folder_of<'a>(states: &'a [FolderState], raw: &str) -> Option<&'a FolderState
         .max_by_key(|f| f.stored.len())
 }
 
-fn folder_problem(states: &[FolderState], raw: &str) -> Option<String> {
-    folder_of(states, raw)?.state.as_ref().err().cloned()
-}
-
 /// The folders the rail may read through: every attached folder that is in
 /// place and clear of the app's data, by its real path. A run needs all of
 /// them ([`task_guard`]); a glance needs whichever are there, so a folder
@@ -1221,8 +1214,13 @@ fn usable_roots(states: &[FolderState]) -> Vec<std::path::PathBuf> {
 /// work that must not sit on the command runtime's thread.
 fn rail_guard(grants: &[String], data_root: &std::path::Path, raw: &str) -> AppResult<PathGuard> {
     let states = folder_states(grants, data_root);
-    if let Some(problem) = folder_problem(&states, raw) {
-        return Err(AppError::Message(problem));
+    let Some(folder) = folder_of(&states, raw) else {
+        return Err(AppError::Message(format!(
+            "“{raw}” isn't in this task's folders."
+        )));
+    };
+    if let Err(problem) = &folder.state {
+        return Err(AppError::Message(problem.clone()));
     }
     PathGuard::new(usable_roots(&states)).map_err(|e| AppError::Message(e.to_string()))
 }
@@ -1495,6 +1493,11 @@ mod tests {
         PathGuard::new(roots.iter().map(|r| r.to_path_buf())).unwrap()
     }
 
+    /// The sentence a stored folder gives for `raw`, when it has one.
+    fn folder_problem(states: &[FolderState], raw: &str) -> Option<String> {
+        folder_of(states, raw)?.state.as_ref().err().cloned()
+    }
+
     /// Reveal follows a link inside the task's folders to its target and
     /// refuses one that leads out of them, to nothing, or to no entry.
     #[test]
@@ -1590,6 +1593,13 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("own data")
+        );
+        assert!(
+            rail_guard(&grants, &data_root, "/elsewhere/notes.md")
+                .unwrap_err()
+                .to_string()
+                .contains("“/elsewhere/notes.md” isn't in this task's folders"),
+            "a path no folder holds is named"
         );
 
         // A folder attached inside another: the nested one has vanished,

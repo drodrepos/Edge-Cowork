@@ -305,12 +305,6 @@ impl Tool for WriteFile {
         // whether the file pre-exists is the backup store's question.
         self.arg_paths(args)
     }
-    fn file_changes(&self, args: &Value) -> Vec<FileChange> {
-        self.arg_paths(args)
-            .into_iter()
-            .map(FileChange::Written)
-            .collect()
-    }
     fn overwrites_whole_file(&self, args: &Value) -> Option<String> {
         opt_str(args, "path").map(str::to_string)
     }
@@ -420,12 +414,6 @@ impl Tool for EditFile {
     }
     fn mutation_targets(&self, args: &Value) -> Vec<String> {
         self.arg_paths(args)
-    }
-    fn file_changes(&self, args: &Value) -> Vec<FileChange> {
-        self.arg_paths(args)
-            .into_iter()
-            .map(FileChange::Written)
-            .collect()
     }
     fn run_leaves_a_file(&self) -> bool {
         true
@@ -835,16 +823,16 @@ impl Tool for MovePath {
         }
     }
     fn file_changes(&self, args: &Value) -> Vec<FileChange> {
-        let mut out = Vec::new();
-        if !opt_bool(args, "copy", false)
-            && let Some(source) = opt_str(args, "source")
-        {
-            out.push(FileChange::Removed(source.to_string()));
+        let Some(destination) = opt_str(args, "destination") else {
+            return Vec::new();
+        };
+        match opt_str(args, "source") {
+            Some(source) if !opt_bool(args, "copy", false) => vec![FileChange::Moved {
+                from: source.to_string(),
+                to: destination.to_string(),
+            }],
+            _ => vec![FileChange::Written(destination.to_string())],
         }
-        if let Some(destination) = opt_str(args, "destination") {
-            out.push(FileChange::Written(destination.to_string()));
-        }
-        out
     }
     /// The displaced destination is what an overwriting move sends to the
     /// Trash — the same path `mutation_targets` backs up — and only when

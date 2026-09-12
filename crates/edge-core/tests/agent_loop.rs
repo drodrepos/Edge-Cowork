@@ -2325,7 +2325,7 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         events
             .iter()
             .filter_map(|e| match e {
-                AgentEvent::FileChanged { path, change } => Some((path.clone(), *change)),
+                AgentEvent::FileChanged { path, change, .. } => Some((path.clone(), *change)),
                 _ => None,
             })
             .collect()
@@ -2397,10 +2397,7 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     );
     assert_eq!(
         changed(&h.drain_events()),
-        vec![
-            (notes.clone(), FileChangeKind::Removed),
-            (renamed.clone(), FileChangeKind::Written)
-        ]
+        vec![(renamed.clone(), FileChangeKind::Moved)]
     );
     assert_eq!(
         edge_core::agent::changes::from_log(&h.entries(), &registry),

@@ -16,7 +16,6 @@ use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::changes;
 use crate::agent::events::AgentEvent;
 use crate::agent::prompt::{self, PromptEnv};
 use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
@@ -32,7 +31,7 @@ use crate::storage::settings::Thinking;
 use crate::storage::{new_id, now_ms};
 use crate::tools::interaction::{ASK_USER, AskUserArgs, PlanArgs, UPDATE_PLAN};
 use crate::tools::trash::{self, TrashDetail};
-use crate::tools::{ExecOpts, FileChange, Tool, ToolCtx, ToolRegistry};
+use crate::tools::{ExecOpts, Tool, ToolCtx, ToolRegistry};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -1166,12 +1165,10 @@ impl SessionRuntime {
             tier: Some(tool.tier()),
         });
         for change in changes {
-            if matches!(change, FileChange::Written(_)) && changes::is_folder(change.path()) {
-                continue;
-            }
             self.emit(AgentEvent::FileChanged {
                 path: change.path().to_string(),
                 change: change.kind(),
+                from: change.from().map(str::to_string),
             });
         }
         Ok(())

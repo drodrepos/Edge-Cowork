@@ -6,19 +6,48 @@ use crate::storage::sessions::{SessionEntry, ToolResultStatus};
 use crate::tools::{FileChange, ToolRegistry};
 
 /// Apply one change to the list. A written path joins it once, in the
-/// order first touched; a removed path leaves it, with anything beneath.
+/// order first touched; a removed path leaves it, with anything beneath;
+/// a rename or move re-addresses what the list held at or under the old
+/// path, and lists the new path when nothing was — the task moved
+/// something it had not written. Paths meet without their trailing
+/// slashes, so a folder removed as "drafts/" takes "drafts/a.md" with it.
 pub fn apply(list: &mut Vec<String>, change: &FileChange) {
     match change {
         FileChange::Written(path) => {
+            let path = trimmed(path);
             if !list.iter().any(|p| p == path) {
-                list.push(path.clone());
+                list.push(path.to_string());
             }
         }
         FileChange::Removed(path) => {
+            let path = trimmed(path);
             let under = format!("{path}/");
             list.retain(|p| p != path && !p.starts_with(&under));
         }
+        FileChange::Moved { from, to } => {
+            let (from, to) = (trimmed(from), trimmed(to));
+            let under = format!("{from}/");
+            let mut moved = false;
+            for p in list.iter_mut() {
+                if p == from {
+                    *p = to.to_string();
+                    moved = true;
+                } else if let Some(rest) = p.strip_prefix(&under) {
+                    *p = format!("{to}/{rest}");
+                    moved = true;
+                }
+            }
+            if !moved && !list.iter().any(|p| p == to) {
+                list.push(to.to_string());
+            }
+        }
     }
+}
+
+/// A path without its trailing slashes; the root alone keeps its one.
+fn trimmed(path: &str) -> &str {
+    let t = path.trim_end_matches('/');
+    if t.is_empty() { "/" } else { t }
 }
 
 /// The list as the log has it: every call the engine recorded as ok, in
@@ -26,14 +55,11 @@ pub fn apply(list: &mut Vec<String>, change: &FileChange) {
 /// the first unmatched call with that id and name, since models reuse ids.
 pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> Vec<String> {
     let mut list = Vec::new();
-    let mut calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+    let mut calls: Vec<&crate::protocol::ToolCall> = Vec::new();
     for entry in entries {
         match entry {
             SessionEntry::Assistant { tool_calls, .. } => {
-                calls = tool_calls
-                    .iter()
-                    .map(|c| (c.id.clone(), c.name.clone(), c.arguments.clone()))
-                    .collect();
+                calls = tool_calls.iter().collect();
             }
             SessionEntry::Tool {
                 call_id,
@@ -43,16 +69,16 @@ pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> Vec<String
             } => {
                 let Some(at) = calls
                     .iter()
-                    .position(|(id, n, _)| id == call_id && n == name)
+                    .position(|c| &c.id == call_id && &c.name == name)
                 else {
                     continue;
                 };
-                let (_, _, args) = calls.remove(at);
+                let call = calls.remove(at);
                 if *status != ToolResultStatus::Ok {
                     continue;
                 }
                 if let Some(tool) = registry.get(name) {
-                    for change in tool.file_changes(&args) {
+                    for change in tool.file_changes(&call.arguments) {
                         apply(&mut list, &change);
                     }
                 }
@@ -61,12 +87,6 @@ pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> Vec<String
         }
     }
     list
-}
-
-/// Whether a path is a folder right now: the list names files only, and a
-/// moved folder is the one way a folder's path can reach it.
-pub fn is_folder(path: &str) -> bool {
-    std::path::Path::new(path).is_dir()
 }
 
 #[cfg(test)]
@@ -121,10 +141,49 @@ mod tests {
             list,
             vec!["/g/b.md", "/g/a.md", "/g/sub/c.md", "/g/subway.md"]
         );
-        apply(&mut list, &FileChange::Removed("/g/sub".into()));
-        assert_eq!(list, vec!["/g/b.md", "/g/a.md", "/g/subway.md"]);
+        apply(&mut list, &FileChange::Removed("/g/sub/".into()));
+        assert_eq!(
+            list,
+            vec!["/g/b.md", "/g/a.md", "/g/subway.md"],
+            "a folder removed with a trailing slash takes its files"
+        );
+        apply(&mut list, &FileChange::Written("/g/a.md/".into()));
+        assert_eq!(list.len(), 3, "the spellings meet");
         apply(&mut list, &FileChange::Removed("/g/b.md".into()));
         assert_eq!(list, vec!["/g/a.md", "/g/subway.md"]);
+        apply(&mut list, &FileChange::Written("/g/drafts/idea.md".into()));
+        apply(
+            &mut list,
+            &FileChange::Moved {
+                from: "/g/drafts".into(),
+                to: "/g/notes".into(),
+            },
+        );
+        assert_eq!(
+            list,
+            vec!["/g/a.md", "/g/subway.md", "/g/notes/idea.md"],
+            "a renamed folder re-addresses the file the task wrote under it"
+        );
+        apply(
+            &mut list,
+            &FileChange::Moved {
+                from: "/g/notes/idea.md".into(),
+                to: "/g/final.md".into(),
+            },
+        );
+        assert_eq!(list, vec!["/g/a.md", "/g/subway.md", "/g/final.md"]);
+        apply(
+            &mut list,
+            &FileChange::Moved {
+                from: "/g/old-folder/".into(),
+                to: "/g/new-folder".into(),
+            },
+        );
+        assert_eq!(
+            list.last().map(String::as_str),
+            Some("/g/new-folder"),
+            "moving something the task had not written lists the destination"
+        );
     }
 
     #[test]

@@ -25,7 +25,11 @@ answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type":
  * The call's risk tier — what kind of thing it could have done.
  * Absent only for a call whose tool is no longer registered.
  */
-tier?: RiskTier, } | { "type": "fileChanged", path: string, change: FileChangeKind, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
+tier?: RiskTier, } | { "type": "fileChanged", path: string, change: FileChangeKind, 
+/**
+ * The path a rename or move left; absent for the other kinds.
+ */
+from?: string, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
 /**
  * Set when this is the blast-radius pause card: mutations a
  * remembered rule auto-approved this run before the gate stopped

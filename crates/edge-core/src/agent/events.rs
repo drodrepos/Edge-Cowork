@@ -69,6 +69,10 @@ pub enum AgentEvent {
     FileChanged {
         path: String,
         change: FileChangeKind,
+        /// The path a rename or move left; absent for the other kinds.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        from: Option<String>,
     },
     PermissionRequest {
         request_id: String,
@@ -181,6 +185,7 @@ mod tests {
                 AgentEvent::FileChanged {
                     path: "/g/notes.md".into(),
                     change: FileChangeKind::Written,
+                    from: None,
                 },
                 r#"{"type":"fileChanged","path":"/g/notes.md","change":"written"}"#,
             ),
@@ -188,8 +193,17 @@ mod tests {
                 AgentEvent::FileChanged {
                     path: "/g/old.md".into(),
                     change: FileChangeKind::Removed,
+                    from: None,
                 },
                 r#"{"type":"fileChanged","path":"/g/old.md","change":"removed"}"#,
+            ),
+            (
+                AgentEvent::FileChanged {
+                    path: "/g/notes".into(),
+                    change: FileChangeKind::Moved,
+                    from: Some("/g/drafts".into()),
+                },
+                r#"{"type":"fileChanged","path":"/g/notes","change":"moved","from":"/g/drafts"}"#,
             ),
             (
                 AgentEvent::TaskState {

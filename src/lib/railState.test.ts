@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "@/ipc/types";
-import { applyFileChange, planFromLog, validPlan } from "./railState";
+import {
+  applyFileChange,
+  changedLabel,
+  planFromLog,
+  validPlan,
+} from "./railState";
 
 const step = (
   id: string,
@@ -139,10 +144,40 @@ describe("applyFileChange", () => {
     list = applyFileChange(list, "/g/sub/c.md", "written");
     list = applyFileChange(list, "/g/subway.md", "written");
     expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/sub/c.md", "/g/subway.md"]);
-    list = applyFileChange(list, "/g/sub", "removed");
+    list = applyFileChange(list, "/g/sub/", "removed");
     expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/subway.md"]);
     list = applyFileChange(list, "/g/b.md", "removed");
     expect(list).toEqual(["/g/a.md", "/g/subway.md"]);
-    expect(applyFileChange(list, "/g/none.md", "removed")).toEqual(list);
+    expect(applyFileChange(list, "/g/none.md", "removed")).toBe(list);
+    expect(applyFileChange(list, "/g/a.md", "written")).toBe(list);
+    expect(applyFileChange(list, "/g/a.md/", "written")).toBe(list);
+  });
+
+  it("re-addresses what a rename or move carried, and lists a moved thing it had not written", () => {
+    let list = applyFileChange([], "/g/drafts/idea.md", "written");
+    list = applyFileChange(list, "/g/other.md", "written");
+    list = applyFileChange(list, "/g/notes", "moved", "/g/drafts");
+    expect(list).toEqual(["/g/notes/idea.md", "/g/other.md"]);
+    list = applyFileChange(list, "/g/final.md", "moved", "/g/notes/idea.md");
+    expect(list).toEqual(["/g/final.md", "/g/other.md"]);
+    list = applyFileChange(list, "/g/new-folder", "moved", "/g/old-folder/");
+    expect(list).toEqual(["/g/final.md", "/g/other.md", "/g/new-folder"]);
+  });
+});
+
+describe("changedLabel", () => {
+  it("shows the path inside its working folder, the deepest folder winning, else the name", () => {
+    const folders = ["/Users/me/app", "/Users/me/app/docs"];
+    expect(changedLabel(folders, "/Users/me/app/src/index.ts")).toBe(
+      "src/index.ts",
+    );
+    expect(changedLabel(folders, "/Users/me/app/docs/guide.md")).toBe(
+      "guide.md",
+    );
+    expect(changedLabel(folders, "/Users/me/app")).toBe("app");
+    expect(changedLabel(folders, "/Users/me/elsewhere/notes.md")).toBe(
+      "notes.md",
+    );
+    expect(changedLabel([], "/x/y.md")).toBe("y.md");
   });
 });

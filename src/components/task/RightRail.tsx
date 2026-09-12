@@ -13,6 +13,7 @@ import type { PlanStep } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
 import { IconButton } from "@/components/ui/primitives";
+import { changedLabel } from "@/lib/railState";
 import { folderName } from "./FolderChip";
 import "./RightRail.css";
 
@@ -31,6 +32,10 @@ export function useNarrowWindow(): boolean {
 }
 
 const NARROW = "(max-width: 999px)";
+
+/** The rail is a glance, not a report: past this many changed files it
+    says how many more there are. */
+const CHANGED_ROWS = 200;
 
 export function RightRail({
   sessionId,
@@ -87,18 +92,23 @@ export function RightRail({
         )}
         {changed.length > 0 ? (
           <>
-            <h4 className="ec-rail__subcaption">Files this task changed</h4>
+            <h4 className="ec-rail__subcaption">Changed by this task</h4>
             <ul className="ec-rail__list">
-              {changed.map((path) => (
+              {changed.slice(0, CHANGED_ROWS).map((path) => (
                 <PathRow
                   key={path}
                   sessionId={sessionId}
                   path={path}
-                  name={folderName(path)}
+                  name={changedLabel(folders ?? [], path)}
                   icon="file"
                   onError={report}
                 />
               ))}
+              {changed.length > CHANGED_ROWS ? (
+                <li className="ec-rail__empty">
+                  and {changed.length - CHANGED_ROWS} more
+                </li>
+              ) : null}
             </ul>
           </>
         ) : null}

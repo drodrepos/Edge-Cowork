@@ -81,6 +81,12 @@ pub struct ExecOpts {
 pub enum FileChange {
     Written(String),
     Removed(String),
+    /// A rename or move: what the list held under `from` now lives under
+    /// `to`, and a thing the task had not written is listed at `to`.
+    Moved {
+        from: String,
+        to: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
@@ -89,18 +95,29 @@ pub enum FileChange {
 pub enum FileChangeKind {
     Written,
     Removed,
+    Moved,
 }
 
 impl FileChange {
+    /// The path the change leaves behind: the destination, for a move.
     pub fn path(&self) -> &str {
         match self {
             FileChange::Written(p) | FileChange::Removed(p) => p,
+            FileChange::Moved { to, .. } => to,
+        }
+    }
+    /// The path a move left, for a move alone.
+    pub fn from(&self) -> Option<&str> {
+        match self {
+            FileChange::Moved { from, .. } => Some(from),
+            _ => None,
         }
     }
     pub fn kind(&self) -> FileChangeKind {
         match self {
             FileChange::Written(_) => FileChangeKind::Written,
             FileChange::Removed(_) => FileChangeKind::Removed,
+            FileChange::Moved { .. } => FileChangeKind::Moved,
         }
     }
 }
@@ -132,12 +149,17 @@ pub trait Tool: Send + Sync {
     fn mutation_targets(&self, _args: &Value) -> Vec<String> {
         Vec::new()
     }
-    /// The files a successful call of this tool leaves changed, in the
-    /// order they change, for the list of files the task changed. Tools
-    /// that cannot say which files they touched — the shell — name none:
-    /// the list holds only what the engine can vouch for.
-    fn file_changes(&self, _args: &Value) -> Vec<FileChange> {
-        Vec::new()
+    /// What a successful call of this tool leaves changed, in the order
+    /// it changes them, for the list of what the task changed. By default
+    /// the paths it would overwrite ([`Tool::mutation_targets`]), written;
+    /// a tool that moves or removes says so itself. Tools that cannot say
+    /// which files they touched — the shell — declare no targets and so
+    /// name none: the list holds only what the engine can vouch for.
+    fn file_changes(&self, args: &Value) -> Vec<FileChange> {
+        self.mutation_targets(args)
+            .into_iter()
+            .map(FileChange::Written)
+            .collect()
     }
     /// What this call would send to the Trash — raw paths plus the model's
     /// stated reason — for the destructive card to itemise. `None` for

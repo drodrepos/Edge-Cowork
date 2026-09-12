@@ -4121,33 +4121,37 @@ describe("the details rail", () => {
     emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
     emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
     emit({ type: "fileChanged", path: "/g/draft.md", change: "written" });
-    emit({ type: "fileChanged", path: "/g/notes.md", change: "removed" });
-    emit({ type: "fileChanged", path: "/g/renamed.md", change: "written" });
+    emit({
+      type: "fileChanged",
+      path: "/g/renamed.md",
+      change: "moved",
+      from: "/g/notes.md",
+    });
     expect(useTaskStore.getState().changed).toEqual([
-      "/g/draft.md",
       "/g/renamed.md",
+      "/g/draft.md",
     ]);
 
     (api.getTranscript as Mock).mockResolvedValue(
       transcript(
         [{ t: "user", id: "u1", ts: 1, content: "write", queued: false }],
         {},
-        ["/g/draft.md", "/g/renamed.md"],
+        ["/g/renamed.md", "/g/draft.md"],
       ),
     );
     run.resolve("idle");
     await sending;
     expect(useTaskStore.getState().changed).toEqual([
-      "/g/draft.md",
       "/g/renamed.md",
+      "/g/draft.md",
     ]);
 
     useTaskStore.getState().clear();
     expect(useTaskStore.getState().changed).toEqual([]);
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().changed).toEqual([
-      "/g/draft.md",
       "/g/renamed.md",
+      "/g/draft.md",
     ]);
   });
 

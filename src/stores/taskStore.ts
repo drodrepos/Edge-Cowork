@@ -261,7 +261,7 @@ interface LiveRun {
   /** The plan the engine announced during this run, if any. */
   plan: Plan | null;
   /** The file changes the engine announced during this run, in order. */
-  changes: { path: string; change: FileChangeKind }[];
+  changes: { path: string; change: FileChangeKind; from?: string }[];
   /** The drive that made this record; only it removes it. */
   owner: object;
 }
@@ -520,11 +520,20 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           if (current) set({ plan: run.plan });
           break;
         case "fileChanged": {
-          const change = { path: event.path, change: event.change };
+          const change = {
+            path: event.path,
+            change: event.change,
+            from: event.from,
+          };
           run.changes = [...run.changes, change];
           if (current) {
             set((s) => ({
-              changed: applyFileChange(s.changed, change.path, change.change),
+              changed: applyFileChange(
+                s.changed,
+                change.path,
+                change.change,
+                change.from,
+              ),
             }));
           }
           break;
@@ -867,7 +876,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       patch.items = answeredThrough(patch.items ?? [], run.answersThrough);
       patch.plan = run.plan ?? patch.plan;
       patch.changed = run.changes.reduce(
-        (list, c) => applyFileChange(list, c.path, c.change),
+        (list, c) => applyFileChange(list, c.path, c.change, c.from),
         patch.changed ?? [],
       );
     }
@@ -957,7 +966,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           status: isParkedStatus(s.status) ? s.status : live.status,
           plan: live.plan,
           changed: live.changes.reduce(
-            (list, c) => applyFileChange(list, c.path, c.change),
+            (list, c) => applyFileChange(list, c.path, c.change, c.from),
             [] as string[],
           ),
         }));
