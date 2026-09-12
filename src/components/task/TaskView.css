@@ -96,9 +96,18 @@
   min-height: 0;
 }
 /* With the rail over the scroll area, the conversation keeps clear of it:
-   nothing to click sits underneath. */
+   nothing to click sits underneath. Under 860 px the rail takes the whole
+   area (RightRail.css) and the conversation waits behind it. */
 .ec-task__scroll.is-peeking {
   padding-right: var(--rail-width);
+}
+@media (max-width: 859px) {
+  .ec-task__scroll.is-peeking {
+    padding-right: 0;
+  }
+  .ec-task__scroll.is-peeking > .ec-task__column {
+    visibility: hidden;
+  }
 }
 
 .ec-task__scroll {

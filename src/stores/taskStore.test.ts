@@ -4042,6 +4042,18 @@ describe("the details rail", () => {
     );
     expect(refused[1].actions).toHaveLength(1);
     expect(isBranchPoint(refused[1])).toBe(false);
+
+    const unresolved = toItems(
+      [
+        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+        planStep("a1", "p1", "Here is my plan."),
+      ],
+      {},
+    );
+    expect(unresolved[1].actions?.map((a) => [a.callId, a.status])).toEqual([
+      ["p1", undefined],
+    ]);
+    expect(isBranchPoint(unresolved[1])).toBe(false);
   });
 
   it("shows the plan live, keeps it over a read that predates its result, and reads it back on reopen", async () => {

@@ -239,6 +239,16 @@
   box-shadow: var(--shadow-popover);
 }
 
+/* Under this width the conversation cannot keep a readable measure
+   beside the rail, so the peek takes the whole conversation area instead
+   of squeezing it; the composer stays clear either way. */
+@media (max-width: 859px) {
+  .ec-rail--over {
+    width: 100%;
+    border-left: none;
+  }
+}
+
 /* A listing whose re-read failed: still there to be seen, not to be used. */
 .ec-rail__tree.is-stale {
   opacity: 0.45;

@@ -85,6 +85,8 @@ export function RightRail({
                 path={path}
                 name={folderName(path)}
                 depth={0}
+                chain={[]}
+                frozen={false}
                 tick={filesTick}
                 onError={report}
               />
@@ -151,16 +153,27 @@ function PlanRow({ step }: { step: PlanStep }) {
   );
 }
 
+/** Which folders are open, by task and path: the tree's state outlives
+    its nodes, so a rail drawn afresh (the window crossing the narrow
+    breakpoint) opens where it was. */
+const openFolders = new Set<string>();
+
 /**
  * A folder in the tree, listed one level at a time when opened, and
  * listed again whenever the task's actions may have changed it (the
- * store's tick). A listing the host refuses shows its reason in place.
+ * store's tick). A listing the host refuses shows its reason in place,
+ * with the last listing kept beneath it but frozen: nothing under a
+ * failed folder is re-read or responds until the folder reads again. A
+ * folder whose real path is already open above it is a loop, drawn as
+ * such and never opened further.
  */
 function FolderNode({
   sessionId,
   path,
   name,
   depth,
+  chain,
+  frozen,
   tick,
   onError,
 }: {
@@ -168,15 +181,26 @@ function FolderNode({
   path: string;
   name: string;
   depth: number;
+  /** The real paths of the folders open above this one. */
+  chain: readonly string[];
+  /** Under a folder whose listing failed: shown, not read or used. */
+  frozen: boolean;
   tick: number;
   onError: (e: unknown) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const key = `${sessionId}\n${path}`;
+  const [open, setOpenState] = useState(() => openFolders.has(key));
+  const setOpen = (next: boolean) => {
+    if (next) openFolders.add(key);
+    else openFolders.delete(key);
+    setOpenState(next);
+  };
   const [listing, setListing] = useState<FolderListing | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const loop = listing !== null && chain.includes(listing.path);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || frozen) return;
     let stale = false;
     api
       .listFolder(sessionId, path)
@@ -191,7 +215,7 @@ function FolderNode({
     return () => {
       stale = true;
     };
-  }, [open, sessionId, path, tick]);
+  }, [open, frozen, sessionId, path, tick]);
 
   return (
     <li className="ec-rail__node" style={{ "--depth": depth } as CSSProperties}>
@@ -215,7 +239,12 @@ function FolderNode({
       {open && failure ? (
         <p className="ec-rail__empty ec-rail__empty--nested">{failure}</p>
       ) : null}
-      {open && listing ? (
+      {open && loop ? (
+        <p className="ec-rail__empty ec-rail__empty--nested">
+          A link back to a folder already open above.
+        </p>
+      ) : null}
+      {open && listing && !loop ? (
         <ul
           className={`ec-rail__tree${failure ? " is-stale" : ""}`}
           inert={failure !== null}
@@ -228,6 +257,8 @@ function FolderNode({
                 path={`${listing.path}/${entry.name}`}
                 name={entry.name}
                 depth={depth + 1}
+                chain={[...chain, listing.path]}
+                frozen={frozen || failure !== null}
                 tick={tick}
                 onError={onError}
               />
@@ -241,7 +272,7 @@ function FolderNode({
               />
             ),
           )}
-          {listing.entries.length === 0 ? (
+          {listing.entries.length === 0 && listing.unreadable === 0 ? (
             <li className="ec-rail__empty ec-rail__empty--nested">Empty</li>
           ) : null}
           {listing.moreDirs > 0 ? (
@@ -283,7 +314,7 @@ function FileRow({
       <li className="ec-rail__row">
         <span
           className="ec-rail__leaf ec-rail__leaf--link"
-          title={`${path} — a link that leads outside the task's folders, or nowhere`}
+          title={`${path} — a link that leads outside the task's folders, back into this folder, or nowhere`}
         >
           <Link size={13} strokeWidth={1.75} />
           <span className="ec-rail__name">{entry.name}</span>

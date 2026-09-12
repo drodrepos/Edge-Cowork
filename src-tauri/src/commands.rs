@@ -67,24 +67,18 @@ fn validate_working_folder(state: &State<'_, AppState>, path: &str) -> AppResult
 /// grant time: the boundary this sandbox is made of must never be inside
 /// it.
 fn task_guard(state: &State<'_, AppState>, meta: &SessionMeta) -> AppResult<PathGuard> {
+    let data_root = canonical_data_root(state)?;
     for folder in &meta.session_grants {
-        if !std::path::Path::new(folder).is_dir() {
-            return Err(AppError::Message(format!(
-                "A working folder for this task no longer exists: {folder}. \
-                 Restore it, or remove it from the task's folders."
-            )));
-        }
-        let canonical = std::fs::canonicalize(folder)
-            .map_err(|e| AppError::Message(format!("“{folder}” can't be used: {e}")))?;
-        if overlaps_data_root(state, &canonical)? {
-            return Err(AppError::Message(format!(
-                "A working folder for this task contains Edge Cowork's own data: {folder}. \
-                 Remove it from the task's folders — and from its project, if it came from one."
-            )));
+        if let Some(problem) = folder_problem(&meta.session_grants, &data_root, folder) {
+            return Err(AppError::Message(problem));
         }
     }
     PathGuard::new(meta.session_grants.iter().map(std::path::PathBuf::from))
         .map_err(|e| AppError::Message(e.to_string()))
+}
+
+fn canonical_data_root(state: &State<'_, AppState>) -> AppResult<std::path::PathBuf> {
+    std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))
 }
 
 /// Whether `canonical` contains, or is inside, the app's own data root.
@@ -93,9 +87,7 @@ fn task_guard(state: &State<'_, AppState>, meta: &SessionMeta) -> AppResult<Path
 /// later — the dev data dir moved under a granted repo, say — and nothing
 /// else re-checks stored grants (fix-round review).
 fn overlaps_data_root(state: &State<'_, AppState>, canonical: &std::path::Path) -> AppResult<bool> {
-    let data_root =
-        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
-    Ok(overlaps(canonical, &data_root))
+    Ok(overlaps(canonical, &canonical_data_root(state)?))
 }
 
 /// The rule behind [`overlaps_data_root`], on paths already resolved.
@@ -1185,12 +1177,18 @@ pub enum EntryKind {
 /// entries of a kind it says how many more there are.
 pub const LISTING_CAP: usize = 200;
 
-/// Why one of the task's stored folders cannot be shown, when `raw` names
-/// one that cannot: it has vanished, or it contains the app's own data. The
-/// messages are the run's ([`task_guard`]). None for anything else — a path
-/// inside a folder is judged by the guard.
+/// Why one of the task's stored folders cannot be shown, when `raw` is that
+/// folder or a path beneath it as stored: it has vanished, or it contains
+/// the app's own data. One set of messages for the run and the rail. None
+/// for anything else — a path the stored folders do not name is judged by
+/// the guard, whose roots are the folders' real paths.
 fn folder_problem(grants: &[String], data_root: &std::path::Path, raw: &str) -> Option<String> {
-    let folder = grants.iter().find(|g| g.as_str() == raw)?;
+    let folder = grants.iter().find(|g| {
+        raw == g.as_str()
+            || raw
+                .strip_prefix(g.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })?;
     if !std::path::Path::new(folder).is_dir() {
         return Some(format!(
             "A working folder for this task no longer exists: {folder}. \
@@ -1221,14 +1219,15 @@ fn usable_roots(grants: &[String], data_root: &std::path::Path) -> Vec<std::path
         .collect()
 }
 
-fn rail_guard(state: &State<'_, AppState>, meta: &SessionMeta, raw: &str) -> AppResult<PathGuard> {
-    let data_root =
-        std::fs::canonicalize(state.root.root()).map_err(|e| AppError::Message(e.to_string()))?;
-    if let Some(problem) = folder_problem(&meta.session_grants, &data_root, raw) {
+/// The rail's guard for one request: the stored folder `raw` sits in must
+/// be showable, and the guard spans every usable folder. Pure, and run on
+/// the blocking task with the listing: every path resolution here is disk
+/// work that must not sit on the command runtime's thread.
+fn rail_guard(grants: &[String], data_root: &std::path::Path, raw: &str) -> AppResult<PathGuard> {
+    if let Some(problem) = folder_problem(grants, data_root, raw) {
         return Err(AppError::Message(problem));
     }
-    PathGuard::new(usable_roots(&meta.session_grants, &data_root))
-        .map_err(|e| AppError::Message(e.to_string()))
+    PathGuard::new(usable_roots(grants, data_root)).map_err(|e| AppError::Message(e.to_string()))
 }
 
 /// What a link stands for in the tree: the folder or file it leads to when
@@ -1338,10 +1337,13 @@ pub async fn list_folder(
     path: String,
 ) -> AppResult<FolderListing> {
     let meta = state.sessions.load_meta(&session_id)?;
-    let guard = rail_guard(&state, &meta, &path)?;
-    tokio::task::spawn_blocking(move || list_within(&guard, &path))
-        .await
-        .map_err(join_err)?
+    let data_root = canonical_data_root(&state)?;
+    tokio::task::spawn_blocking(move || {
+        let guard = rail_guard(&meta.session_grants, &data_root, &path)?;
+        list_within(&guard, &path)
+    })
+    .await
+    .map_err(join_err)?
 }
 
 /// What Reveal selects: the entry as the guard resolves it — a link is
@@ -1359,11 +1361,31 @@ fn reveal_target(guard: &PathGuard, raw: &str) -> AppResult<std::path::PathBuf> 
 /// listing: nothing outside the task's folders can be reached from here,
 /// through a link included.
 #[tauri::command]
-pub fn reveal_path(state: State<'_, AppState>, session_id: String, path: String) -> AppResult<()> {
+pub async fn reveal_path(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> AppResult<()> {
     let meta = state.sessions.load_meta(&session_id)?;
-    let guard = rail_guard(&state, &meta, &path)?;
-    let target = reveal_target(&guard, &path)?;
-    tauri_plugin_opener::reveal_item_in_dir(&target).map_err(|e| AppError::Message(e.to_string()))
+    let data_root = canonical_data_root(&state)?;
+    let target = tokio::task::spawn_blocking(move || {
+        let guard = rail_guard(&meta.session_grants, &data_root, &path)?;
+        reveal_target(&guard, &path)
+    })
+    .await
+    .map_err(join_err)??;
+    // The reveal itself is an AppKit call, made where AppKit expects it.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(
+            tauri_plugin_opener::reveal_item_in_dir(&target)
+                .map_err(|e| AppError::Message(e.to_string())),
+        );
+    })
+    .map_err(|e| AppError::Message(e.to_string()))?;
+    rx.await
+        .map_err(|_| AppError::Message("the reveal was dropped before it ran".into()))?
 }
 
 /// Open one of the task's sources in the browser. Only web addresses:
@@ -1798,6 +1820,31 @@ mod tests {
             folder_problem(&grants, &data_root, &grants[1])
                 .unwrap()
                 .contains("no longer exists")
+        );
+        let nested = format!("{}/2026/q3.md", grants[1]);
+        assert!(
+            folder_problem(&grants, &data_root, &nested)
+                .unwrap()
+                .contains(&grants[1]),
+            "a path beneath a vanished folder names that folder"
+        );
+        let lookalike = format!("{}x/y", grants[1]);
+        assert!(folder_problem(&grants, &data_root, &lookalike).is_none());
+        assert!(folder_problem(&grants, &data_root, &format!("{}/sub", grants[0])).is_none());
+
+        let guard = rail_guard(&grants, &data_root, &grants[0]).unwrap();
+        assert!(list_within(&guard, &grants[0]).is_ok());
+        assert!(
+            rail_guard(&grants, &data_root, &nested)
+                .unwrap_err()
+                .to_string()
+                .contains("no longer exists")
+        );
+        assert!(
+            rail_guard(&grants, &data_root, &grants[2])
+                .unwrap_err()
+                .to_string()
+                .contains("own data")
         );
         assert!(
             folder_problem(&grants, &data_root, &grants[2])

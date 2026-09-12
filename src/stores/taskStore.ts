@@ -1668,8 +1668,7 @@ export function toItems(
           .filter(
             (_, i) =>
               calls[i].name !== UPDATE_PLAN ||
-              (paired[i].outcome !== undefined &&
-                paired[i].outcome?.status !== "ok"),
+              paired[i].outcome?.status !== "ok",
           );
         const text = entry.content ?? "";
         const thinking = entry.thinking ?? "";
