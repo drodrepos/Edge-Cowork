@@ -1,24 +1,23 @@
 /**
- * What the details rail shows of a task's log: the plan as the last
- * accepted plan call left it, and the pages the model read. Both are
- * read from the log the way the engine wrote them; nothing here guesses.
+ * What the details rail shows of a task: the plan as the last accepted
+ * plan call left it, read from the log the way the engine wrote it, and
+ * the list of files the task changed, kept by one rule whether it is read
+ * back from the log or grown by the engine's events. Nothing here guesses.
  */
 
-import type { PlanStep, SessionEntry, StepStatus } from "@/ipc/types";
+import type {
+  FileChangeKind,
+  PlanStep,
+  SessionEntry,
+  StepStatus,
+} from "@/ipc/types";
 
 /** The plan tool the engine intercepts; mirrors UPDATE_PLAN in Rust. */
 export const UPDATE_PLAN = "update_plan";
-/** The page reader; mirrors WEB_FETCH in Rust. */
-const WEB_FETCH = "web_fetch";
 
 export interface Plan {
   steps: PlanStep[];
   note: string | null;
-}
-
-export interface Source {
-  url: string;
-  title: string;
 }
 
 const STATUSES: readonly StepStatus[] = ["pending", "active", "done"];
@@ -77,46 +76,20 @@ export function planFromLog(entries: SessionEntry[]): Plan | null {
   return plan;
 }
 
-/** Add a page to the list unless its address is already there. Returns
-    the same array when nothing changed. */
-export function addSource(sources: Source[], source: Source): Source[] {
-  return sources.some((s) => s.url === source.url)
-    ? sources
-    : [...sources, source];
-}
-
 /**
- * The pages the log says the model read: every page read that
- * succeeded, by the address and title the page reported, first read
- * first, each address once.
+ * Apply one of the engine's file changes to the list, by the engine's own
+ * rule (`agent::changes::apply`): a written path joins once, in the order
+ * first touched; a removed path leaves, with anything beneath it. Returns
+ * the same array when nothing changed.
  */
-export function sourcesFromLog(entries: SessionEntry[]): Source[] {
-  let sources: Source[] = [];
-  for (const entry of entries) {
-    if (entry.t !== "tool" || entry.name !== WEB_FETCH || entry.status !== "ok")
-      continue;
-    const result = entry.result as { url?: unknown; title?: unknown } | null;
-    if (typeof result?.url !== "string") continue;
-    sources = addSource(sources, {
-      url: result.url,
-      title: typeof result.title === "string" ? result.title : "",
-    });
+export function applyFileChange(
+  list: readonly string[],
+  path: string,
+  change: FileChangeKind,
+): string[] {
+  if (change === "written") {
+    return list.includes(path) ? [...list] : [...list, path];
   }
-  return sources;
-}
-
-/** The site a source came from, or null when the address has no host. */
-export function sourceHost(source: Source): string | null {
-  try {
-    return new URL(source.url).host || null;
-  } catch {
-    return null;
-  }
-}
-
-/** What a source row says: the page's title, or its host when the page
-    reported none, or the address as written when it has no host. */
-export function sourceLabel(source: Source): string {
-  const title = source.title.trim();
-  return title || sourceHost(source) || source.url;
+  const under = `${path}/`;
+  return list.filter((p) => p !== path && !p.startsWith(under));
 }

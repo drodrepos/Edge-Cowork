@@ -21,7 +21,7 @@ use edge_core::storage::sessions::{
 use edge_core::storage::settings::Thinking;
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::trash::{TrashDetail, TrashItemKind};
-use edge_core::tools::{ToolCtx, ToolRegistry};
+use edge_core::tools::{FileChangeKind, ToolCtx, ToolRegistry};
 use edge_mockoai::{MockServer, MockTurn, SseChunk};
 use serde_json::json;
 use tempfile::TempDir;
@@ -2288,46 +2288,141 @@ async fn crash_window_denied_completes_the_record() {
 }
 
 #[tokio::test]
-async fn a_page_the_model_read_is_named_as_a_source_after_its_row_settles() {
-    let mut h = Harness::start(
+async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_the_log() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let notes = g.join("notes.md").to_string_lossy().into_owned();
+        let renamed = g.join("renamed.md").to_string_lossy().into_owned();
         vec![
-            MockTurn::tool_call("s1", "web_search", &json!({"query": "cocoa"})),
-            MockTurn::tool_call("f1", "web_fetch", &json!({"url": "https://example.com/a"})),
+            MockTurn::tool_call("w1", "write_file", &json!({"path": notes, "content": "v1"})),
+            MockTurn::tool_call(
+                "m1",
+                "move_path",
+                &json!({"source": notes, "destination": renamed}),
+            ),
+            MockTurn::tool_call(
+                "d1",
+                "delete_path",
+                &json!({"paths": [renamed], "reason": "done with it"}),
+            ),
             MockTurn::text("Done."),
-        ],
-        PermissionMode::AskToMakeChanges,
-    )
+        ]
+    })
     .await;
-    h.reload_full(PermissionMode::AskToMakeChanges, "", web_registry(), false);
+    let notes = h
+        .grant
+        .path()
+        .join("notes.md")
+        .to_string_lossy()
+        .into_owned();
+    let renamed = h
+        .grant
+        .path()
+        .join("renamed.md")
+        .to_string_lossy()
+        .into_owned();
+    let registry = ToolRegistry::standard();
+    let changed = |events: &[AgentEvent]| -> Vec<(String, FileChangeKind)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::FileChanged { path, change } => Some((path.clone(), *change)),
+                _ => None,
+            })
+            .collect()
+    };
 
-    h.rt.send_message("read that").unwrap();
-    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
-
-    let events = h.drain_events();
-    let sources: Vec<(&str, &str)> = events
-        .iter()
-        .filter_map(|e| match e {
-            AgentEvent::Source { url, title } => Some((url.as_str(), title.as_str())),
-            _ => None,
-        })
-        .collect();
+    h.rt.send_message("write, rename, delete").unwrap();
     assert_eq!(
-        sources,
-        vec![("https://example.com/a", "Cocoa report")],
-        "a search is not a source; the page read is, once"
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the write parks on its card"
+    );
+    assert!(
+        changed(&h.drain_events()).is_empty(),
+        "nothing changed before the approval"
+    );
+    assert!(edge_core::agent::changes::from_log(&h.entries(), &registry).is_empty());
+
+    h.reload_full(
+        PermissionMode::AskToMakeChanges,
+        "",
+        Arc::new(ToolRegistry::standard()),
+        false,
+    );
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "parked on the move"
+    );
+    let events = h.drain_events();
+    assert_eq!(
+        changed(&events),
+        vec![(notes.clone(), FileChangeKind::Written)]
     );
     let finished = events
         .iter()
-        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, tier, .. } if call_id == "f1" && *tier == Some(RiskTier::Network)))
-        .expect("the page read's finish names its tier");
-    let named = events
+        .position(|e| matches!(e, AgentEvent::ToolFinished { call_id, .. } if call_id == "w1"))
+        .unwrap();
+    let announced = events
         .iter()
-        .position(|e| matches!(e, AgentEvent::Source { .. }))
+        .position(|e| matches!(e, AgentEvent::FileChanged { .. }))
         .unwrap();
     assert!(
-        finished < named,
-        "the row settles before the source is named"
+        finished < announced,
+        "the row settles before the change is named"
     );
+    assert_eq!(
+        edge_core::agent::changes::from_log(&h.entries(), &registry),
+        vec![notes.clone()]
+    );
+
+    h.reload_full(
+        PermissionMode::AskToMakeChanges,
+        "",
+        Arc::new(ToolRegistry::standard()),
+        false,
+    );
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(
+        status,
+        SessionStatus::AwaitingApproval,
+        "parked on the deletion"
+    );
+    assert_eq!(
+        changed(&h.drain_events()),
+        vec![
+            (notes.clone(), FileChangeKind::Removed),
+            (renamed.clone(), FileChangeKind::Written)
+        ]
+    );
+    assert_eq!(
+        edge_core::agent::changes::from_log(&h.entries(), &registry),
+        vec![renamed.clone()]
+    );
+
+    h.reload_full(
+        PermissionMode::AskToMakeChanges,
+        "",
+        Arc::new(ToolRegistry::standard()),
+        false,
+    );
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    assert_eq!(
+        changed(&h.drain_events()),
+        vec![(renamed.clone(), FileChangeKind::Removed)]
+    );
+    assert!(edge_core::agent::changes::from_log(&h.entries(), &registry).is_empty());
     h.assert_no_rejections().await;
 }
 

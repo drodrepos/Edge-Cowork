@@ -1,13 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "@/ipc/types";
-import {
-  addSource,
-  planFromLog,
-  sourceHost,
-  sourceLabel,
-  sourcesFromLog,
-  validPlan,
-} from "./railState";
+import { applyFileChange, planFromLog, validPlan } from "./railState";
 
 const step = (
   id: string,
@@ -138,65 +131,18 @@ describe("validPlan", () => {
   });
 });
 
-describe("sourcesFromLog", () => {
-  it("lists successful page reads once each, in reading order, and nothing else", () => {
-    const entries = [
-      step("a1", [{ id: "s1", name: "web_search", arguments: {} }]),
-      result("s1", "web_search", "ok", {
-        results: [{ url: "https://x.test/1", title: "X" }],
-      }),
-      step("a2", [{ id: "f1", name: "web_fetch", arguments: {} }]),
-      result("f1", "web_fetch", "ok", {
-        url: "https://a.test/one",
-        title: "One",
-      }),
-      step("a3", [{ id: "f2", name: "web_fetch", arguments: {} }]),
-      result("f2", "web_fetch", "error", {
-        url: "https://a.test/two",
-        title: "Two",
-      }),
-      step("a4", [{ id: "f3", name: "web_fetch", arguments: {} }]),
-      result("f3", "web_fetch", "ok", {
-        url: "https://a.test/one",
-        title: "One again",
-      }),
-      step("a5", [{ id: "f4", name: "web_fetch", arguments: {} }]),
-      result("f4", "web_fetch", "ok", { url: "https://b.test/", title: null }),
-    ];
-    expect(sourcesFromLog(entries)).toEqual([
-      { url: "https://a.test/one", title: "One" },
-      { url: "https://b.test/", title: "" },
-    ]);
-  });
-
-  it("returns the same list when a page is already there", () => {
-    const list = [{ url: "https://a.test/", title: "A" }];
-    expect(addSource(list, { url: "https://a.test/", title: "Again" })).toBe(
-      list,
-    );
-    expect(
-      addSource(list, { url: "https://b.test/", title: "B" }),
-    ).toHaveLength(2);
-  });
-});
-
-describe("sourceHost", () => {
-  it("names the site, and nothing for an address without one", () => {
-    expect(sourceHost({ url: "https://evil.test/phish", title: "bank" })).toBe(
-      "evil.test",
-    );
-    expect(sourceHost({ url: "not a url", title: "" })).toBeNull();
-  });
-});
-
-describe("sourceLabel", () => {
-  it("prefers the title, then the host, then the address as written", () => {
-    expect(sourceLabel({ url: "https://a.test/x", title: " A page " })).toBe(
-      "A page",
-    );
-    expect(sourceLabel({ url: "https://a.test/x?y=1", title: "" })).toBe(
-      "a.test",
-    );
-    expect(sourceLabel({ url: "not a url", title: "" })).toBe("not a url");
+describe("applyFileChange", () => {
+  it("adds a written path once in first-touched order and removes a path with its children", () => {
+    let list = applyFileChange([], "/g/b.md", "written");
+    list = applyFileChange(list, "/g/a.md", "written");
+    list = applyFileChange(list, "/g/b.md", "written");
+    list = applyFileChange(list, "/g/sub/c.md", "written");
+    list = applyFileChange(list, "/g/subway.md", "written");
+    expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/sub/c.md", "/g/subway.md"]);
+    list = applyFileChange(list, "/g/sub", "removed");
+    expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/subway.md"]);
+    list = applyFileChange(list, "/g/b.md", "removed");
+    expect(list).toEqual(["/g/a.md", "/g/subway.md"]);
+    expect(applyFileChange(list, "/g/none.md", "removed")).toEqual(list);
   });
 });

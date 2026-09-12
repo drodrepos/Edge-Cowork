@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::permission::RiskTier;
 use crate::storage::sessions::{SessionStatus, ToolResultStatus};
+use crate::tools::FileChangeKind;
 use crate::tools::interaction::{AskUserArgs, PlanStep};
 use crate::tools::trash::TrashDetail;
 
@@ -62,11 +63,12 @@ pub enum AgentEvent {
         #[ts(optional)]
         tier: Option<RiskTier>,
     },
-    /// A web page the model read in full, as the page reported itself:
-    /// the rail's sources list grows by these while the run works.
-    Source {
-        url: String,
-        title: String,
+    /// A file the task changed, as the tool that changed it names it:
+    /// the rail's list of files this task changed grows or shrinks by
+    /// these while the run works, and is read back from the log on open.
+    FileChanged {
+        path: String,
+        change: FileChangeKind,
     },
     PermissionRequest {
         request_id: String,
@@ -176,11 +178,18 @@ mod tests {
                 r#"{"type":"toolFinished","callId":"c1","status":"ok","summary":"Read a.txt","tier":"read"}"#,
             ),
             (
-                AgentEvent::Source {
-                    url: "https://example.com/a".into(),
-                    title: "A page".into(),
+                AgentEvent::FileChanged {
+                    path: "/g/notes.md".into(),
+                    change: FileChangeKind::Written,
                 },
-                r#"{"type":"source","url":"https://example.com/a","title":"A page"}"#,
+                r#"{"type":"fileChanged","path":"/g/notes.md","change":"written"}"#,
+            ),
+            (
+                AgentEvent::FileChanged {
+                    path: "/g/old.md".into(),
+                    change: FileChangeKind::Removed,
+                },
+                r#"{"type":"fileChanged","path":"/g/old.md","change":"removed"}"#,
             ),
             (
                 AgentEvent::TaskState {

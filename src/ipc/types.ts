@@ -20,6 +20,7 @@ export type { AskOption } from "./generated/AskOption";
 export type { AskQuestion } from "./generated/AskQuestion";
 export type { AskUserArgs } from "./generated/AskUserArgs";
 export type { DiscoveredEndpoint } from "./generated/DiscoveredEndpoint";
+export type { FileChangeKind } from "./generated/FileChangeKind";
 export type { GrantRecord } from "./generated/GrantRecord";
 export type { ModelConfig } from "./generated/ModelConfig";
 export type { ModelKind } from "./generated/ModelKind";
@@ -95,26 +96,9 @@ export interface Transcript {
       behind it — the engine's own reading, the same one the send
       decision uses. */
   waiting: boolean;
-}
-
-/** One level of a working folder, as the host lists it for the rail:
-    dotfiles left out, folders first, each kind capped on its own with a
-    count of the rest. */
-export interface FolderListing {
-  path: string;
-  entries: FolderEntry[];
-  moreDirs: number;
-  moreFiles: number;
-  /** Entries that could not be read at all. */
-  unreadable: number;
-}
-
-/** A link is listed as what it points to when that is inside the task's
-    folders; `symlink` is a link that leads out of them, or nowhere. */
-export interface FolderEntry {
-  name: string;
-  kind: "dir" | "file" | "symlink";
-  size?: number;
+  /** The files this task has changed, as the engine reads them from the
+      log: first touched first, each once, at its latest path. */
+  changed: string[];
 }
 
 /** What a send hands back: the entry's id, and whether the message is

@@ -16,6 +16,7 @@ use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::changes;
 use crate::agent::events::AgentEvent;
 use crate::agent::prompt::{self, PromptEnv};
 use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
@@ -31,8 +32,7 @@ use crate::storage::settings::Thinking;
 use crate::storage::{new_id, now_ms};
 use crate::tools::interaction::{ASK_USER, AskUserArgs, PlanArgs, UPDATE_PLAN};
 use crate::tools::trash::{self, TrashDetail};
-use crate::tools::web::WEB_FETCH;
-use crate::tools::{ExecOpts, Tool, ToolCtx, ToolRegistry};
+use crate::tools::{ExecOpts, FileChange, Tool, ToolCtx, ToolRegistry};
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
@@ -315,19 +315,6 @@ fn common_ancestor(a: &Path, b: &Path) -> PathBuf {
         shared.push(x);
     }
     shared
-}
-
-/// A completed page read names its source: the page's own address and
-/// title, as the fetch result carries them — a page that reports no
-/// title is named by its address alone. Any other call, a failed read,
-/// or a result without an address names none.
-fn source_of(name: &str, status: ToolResultStatus, result: &Value) -> Option<(String, String)> {
-    if name != WEB_FETCH || status != ToolResultStatus::Ok {
-        return None;
-    }
-    let url = result.get("url")?.as_str()?;
-    let title = result.get("title").and_then(Value::as_str).unwrap_or("");
-    Some((url.to_string(), title.to_string()))
 }
 
 impl SessionRuntime {
@@ -1166,7 +1153,11 @@ impl SessionRuntime {
             Err(e) => (ToolResultStatus::Error, e.to_result_value()),
         };
         self.run_actions += 1;
-        let source = source_of(&call.name, status, &result);
+        let changes = if status == ToolResultStatus::Ok {
+            tool.file_changes(&call.arguments)
+        } else {
+            Vec::new()
+        };
         self.record_tool_result(&call.id, &call.name, status, result)?;
         self.emit(AgentEvent::ToolFinished {
             call_id: call.id.clone(),
@@ -1174,8 +1165,14 @@ impl SessionRuntime {
             summary: tool.summarize(&call.arguments),
             tier: Some(tool.tier()),
         });
-        if let Some((url, title)) = source {
-            self.emit(AgentEvent::Source { url, title });
+        for change in changes {
+            if matches!(change, FileChange::Written(_)) && changes::is_folder(change.path()) {
+                continue;
+            }
+            self.emit(AgentEvent::FileChanged {
+                path: change.path().to_string(),
+                change: change.kind(),
+            });
         }
         Ok(())
     }

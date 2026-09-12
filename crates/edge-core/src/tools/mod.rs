@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -72,6 +73,38 @@ pub struct ExecOpts {
     pub unconfined: bool,
 }
 
+/// What a successful call leaves behind, for the list of files a task
+/// changed: a path now holding content the task wrote (a file created
+/// or edited, a move's destination), or a path the task took away (a
+/// deletion, a move's source). Raw paths, as the model gave them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileChange {
+    Written(String),
+    Removed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub enum FileChangeKind {
+    Written,
+    Removed,
+}
+
+impl FileChange {
+    pub fn path(&self) -> &str {
+        match self {
+            FileChange::Written(p) | FileChange::Removed(p) => p,
+        }
+    }
+    pub fn kind(&self) -> FileChangeKind {
+        match self {
+            FileChange::Written(_) => FileChangeKind::Written,
+            FileChange::Removed(_) => FileChangeKind::Removed,
+        }
+    }
+}
+
 #[async_trait]
 pub trait Tool: Send + Sync {
     fn name(&self) -> &'static str;
@@ -97,6 +130,13 @@ pub trait Tool: Send + Sync {
     /// (Deletion is absent by design — `delete_path` goes to the Trash,
     /// which is already the recovery copy.)
     fn mutation_targets(&self, _args: &Value) -> Vec<String> {
+        Vec::new()
+    }
+    /// The files a successful call of this tool leaves changed, in the
+    /// order they change, for the list of files the task changed. Tools
+    /// that cannot say which files they touched — the shell — name none:
+    /// the list holds only what the engine can vouch for.
+    fn file_changes(&self, _args: &Value) -> Vec<FileChange> {
         Vec::new()
     }
     /// What this call would send to the Trash — raw paths plus the model's

@@ -13,7 +13,6 @@ import type {
   AttachOutcome,
   BackupStats,
   Bootstrap,
-  FolderListing,
   DiscoveredEndpoint,
   GrantRecord,
   ModelConfig,
@@ -198,17 +197,9 @@ export const revealBackups = (sessionId: string) =>
 export const setRailOpen = (open: boolean) =>
   invoke<void>("set_rail_open", { open });
 
-/** One level of a task's working folder; refused outside the task's folders. */
-export const listFolder = (sessionId: string, path: string) =>
-  invoke<FolderListing>("list_folder", { sessionId, path });
-
 /** Select an entry of the task's folders in Finder. */
 export const revealPath = (sessionId: string, path: string) =>
   invoke<void>("reveal_path", { sessionId, path });
-
-/** Open a web address in the browser. */
-export const openWebPage = (url: string) =>
-  invoke<void>("open_web_page", { url });
 
 // -- folder grants
 

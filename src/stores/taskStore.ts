@@ -12,15 +12,13 @@ import { create } from "zustand";
 import * as api from "@/ipc/commands";
 import {
   UPDATE_PLAN,
-  addSource,
+  applyFileChange,
   planFromLog,
-  sourcesFromLog,
   type Plan,
-  type Source,
 } from "@/lib/railState";
 import type {
   AgentEvent,
-  RiskTier,
+  FileChangeKind,
   AskUserArgs,
   PendingApproval,
   SentMessage,
@@ -32,18 +30,9 @@ import type {
 /** The interaction tool the loop intercepts; mirrors ASK_USER_TOOL in Rust. */
 const ASK_USER = "ask_user";
 
-/** Whether a finished call of this tier could have changed the task's
-    folders: writes, deletions, and commands can; reads, searches, and the
-    interaction tools cannot. A call whose tier the engine could not name
-    counts as one that could. */
-export function mayChangeFiles(tier: RiskTier | undefined): boolean {
-  return (
-    tier === undefined ||
-    tier === "write" ||
-    tier === "delete" ||
-    tier === "shell"
-  );
-}
+/** What a plan call's row says while the engine has not yet answered it,
+    or refused it: the rail's checklist takes over once it is accepted. */
+export const PLAN_ROW_LABEL = "Updating the plan";
 
 /**
  * Accept an ask_user payload only if `AskUserArgs::parse` in the engine
@@ -191,11 +180,9 @@ interface TaskStore {
   /** The model's plan for this task, as the last accepted plan call
       left it — live from the engine, or read back from the log. */
   plan: Plan | null;
-  /** The pages the model read this task, first read first. */
-  sources: Source[];
-  /** Bumped when an action finishes or a run ends: the rail re-reads
-      the folders it shows. */
-  filesTick: number;
+  /** The files this task has changed, first touched first, as the
+      engine names them: read back from the log, grown by its events. */
+  changed: string[];
 
   open: (sessionId: string) => Promise<void>;
   /** Clear the view — used when the open session is deleted. */
@@ -273,8 +260,8 @@ interface LiveRun {
   answersThrough: string | null;
   /** The plan the engine announced during this run, if any. */
   plan: Plan | null;
-  /** The pages read during this run, in order. */
-  sources: Source[];
+  /** The file changes the engine announced during this run, in order. */
+  changes: { path: string; change: FileChangeKind }[];
   /** The drive that made this record; only it removes it. */
   owner: object;
 }
@@ -385,46 +372,6 @@ function noteEnding(sessionId: string, patch: Ending): void {
   afterglow.set(sessionId, { ...afterglow.get(sessionId), ...patch });
 }
 
-/**
- * Which folders the rail shows open, by task: the tree's state outlives
- * its nodes, so a rail drawn afresh (the window crossing the narrow
- * breakpoint, a task reopened) opens where it was. Kept per task, so two
- * tasks sharing a folder each keep their own tree; forgotten with the
- * task; pruned to the task's current folders when one is detached.
- */
-const openFolders = new Map<string, Set<string>>();
-
-export function isFolderOpen(sessionId: string, path: string): boolean {
-  return openFolders.get(sessionId)?.has(path) ?? false;
-}
-
-export function setFolderOpen(
-  sessionId: string,
-  path: string,
-  open: boolean,
-): void {
-  const set = openFolders.get(sessionId) ?? new Set<string>();
-  if (open) set.add(path);
-  else set.delete(path);
-  if (set.size) openFolders.set(sessionId, set);
-  else openFolders.delete(sessionId);
-}
-
-/** Keep only the open folders that still sit under one of `roots`. */
-export function pruneOpenFolders(
-  sessionId: string,
-  roots: readonly string[],
-): void {
-  const set = openFolders.get(sessionId);
-  if (!set) return;
-  for (const path of [...set]) {
-    if (!roots.some((r) => path === r || path.startsWith(`${r}/`))) {
-      set.delete(path);
-    }
-  }
-  if (!set.size) openFolders.delete(sessionId);
-}
-
 /** Test hook: runs and their leftovers outlive the view on purpose, so
     tests that never resolve their runs would otherwise bleed into the
     next test's "already working" refusal. Not for the app. */
@@ -433,7 +380,6 @@ export function forgetRunsForTests(): void {
   driving.clear();
   afterglow.clear();
   forgotten.clear();
-  openFolders.clear();
   flushScheduled = false;
 }
 
@@ -573,10 +519,14 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           run.plan = { steps: event.steps, note: event.note ?? null };
           if (current) set({ plan: run.plan });
           break;
-        case "source": {
-          const source = { url: event.url, title: event.title };
-          run.sources = addSource(run.sources, source);
-          if (current) set((s) => ({ sources: addSource(s.sources, source) }));
+        case "fileChanged": {
+          const change = { path: event.path, change: event.change };
+          run.changes = [...run.changes, change];
+          if (current) {
+            set((s) => ({
+              changed: applyFileChange(s.changed, change.path, change.change),
+            }));
+          }
           break;
         }
         case "taskState":
@@ -621,9 +571,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           event.status,
         );
         if (stamped !== get().liveActions) set({ liveActions: stamped });
-        if (mayChangeFiles(event.tier)) {
-          set((s) => ({ filesTick: s.filesTick + 1 }));
-        }
         break;
       }
       case "permissionRequest":
@@ -739,7 +686,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     // questions get no such preference — the live and log-rebuilt payloads
     // are render-equivalent (validQuestions mirrors the engine validator),
     // so the log's card simply wins (tenth round).
-    const { entries, answered, waiting } = transcript;
+    const { entries, answered, waiting, changed } = transcript;
     const fromLog = pendingFromLog(entries);
     const live = get().pendingApproval;
     // A card the engine re-presented from the crash window — its request
@@ -758,8 +705,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
       plan: planFromLog(entries),
-      sources: sourcesFromLog(entries),
-      filesTick: get().filesTick + 1,
+      changed,
       // The engine says the log is open; this read drew no card for it.
       interrupted: interruptedFrom(waiting, fromLog),
       ...(live &&
@@ -839,7 +785,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         status: "running",
         answersThrough: null,
         plan: null,
-        sources: [],
+        changes: [],
         owner,
       });
     }
@@ -891,7 +837,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       return false;
     }
     if (token !== openToken || !isCurrent(sessionId)) return false;
-    const { entries, answered, waiting } = transcript;
+    const { entries, answered, waiting, changed } = transcript;
     const pending = pendingFromLog(entries);
     const patch: Partial<TaskStore> = {
       items: withNewerThan(toItems(entries, answered), get().items),
@@ -899,7 +845,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       interrupted: interruptedFrom(waiting, pending),
       error: null,
       plan: planFromLog(entries),
-      sources: sourcesFromLog(entries),
+      changed,
     };
     // A run in flight is reconciled against this very snapshot — on
     // every read, so the card-reload path gets it too, and never by
@@ -920,7 +866,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // turn-start marker says so.
       patch.items = answeredThrough(patch.items ?? [], run.answersThrough);
       patch.plan = run.plan ?? patch.plan;
-      patch.sources = run.sources.reduce(addSource, patch.sources ?? []);
+      patch.changed = run.changes.reduce(
+        (list, c) => applyFileChange(list, c.path, c.change),
+        patch.changed ?? [],
+      );
     }
     set(patch);
     return true;
@@ -967,8 +916,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     interrupted: false,
     error: null,
     plan: null,
-    sources: [],
-    filesTick: 0,
+    changed: [],
 
     open: async (sessionId) => {
       const token = ++openToken;
@@ -985,7 +933,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         interrupted: false,
         error: null,
         plan: null,
-        sources: [],
+        changed: [],
         // A task with a run in flight is working from the first paint: an
         // idle composer here let a send race the transcript read
         // (fix-round review).
@@ -1008,7 +956,10 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           liveActions: live.actions,
           status: isParkedStatus(s.status) ? s.status : live.status,
           plan: live.plan,
-          sources: live.sources,
+          changed: live.changes.reduce(
+            (list, c) => applyFileChange(list, c.path, c.change),
+            [] as string[],
+          ),
         }));
       }
       // How this task's last run ended, shown once — on an open that
@@ -1038,7 +989,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         interrupted: false,
         error: null,
         plan: null,
-        sources: [],
+        changed: [],
         status: "idle",
       });
     },
@@ -1049,7 +1000,6 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       forgotten.add(sessionId);
       liveRuns.delete(sessionId);
       afterglow.delete(sessionId);
-      openFolders.delete(sessionId);
     },
 
     send: async (content) => {
@@ -1659,7 +1609,12 @@ export function toItems(
     }
 
     return calls.map((c, i) => ({
-      summary: reqFor[i] >= 0 ? requests[reqFor[i]].summary : c.name,
+      summary:
+        reqFor[i] >= 0
+          ? requests[reqFor[i]].summary
+          : c.name === UPDATE_PLAN
+            ? PLAN_ROW_LABEL
+            : c.name,
       outcome: resFor[i] >= 0 ? results[resFor[i]] : undefined,
     }));
   };
@@ -1714,8 +1669,7 @@ export function toItems(
           .filter(
             (_, i) =>
               calls[i].name !== UPDATE_PLAN ||
-              (paired[i].outcome !== undefined &&
-                paired[i].outcome?.status !== "ok"),
+              paired[i].outcome?.status !== "ok",
           );
         const unsettled = paired.some((p) => p.outcome === undefined);
         const text = entry.content ?? "";

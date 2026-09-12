@@ -28,10 +28,8 @@ vi.mock("@/ipc/commands", () => ({
 import * as api from "@/ipc/commands";
 import { isBranchPoint } from "@/components/task/branching";
 import {
+  PLAN_ROW_LABEL,
   UNKNOWN_STATUS,
-  isFolderOpen,
-  pruneOpenFolders,
-  setFolderOpen,
   isParkedStatus,
   mergeLiveActions,
   needsCardReload,
@@ -55,10 +53,12 @@ type Entry = SessionEntry | Record<string, unknown>;
 const transcript = (
   entries: Entry[],
   answered: Record<string, string> = {},
+  changed: string[] = [],
 ): Transcript => ({
   entries: entries as SessionEntry[],
   answered,
   waiting: waitingIn(entries),
+  changed,
 });
 
 /**
@@ -4001,8 +4001,10 @@ describe("the details rail", () => {
       ],
       {},
     );
-    expect(items[1].actions?.map((a) => [a.callId, a.status, a.note])).toEqual([
-      ["p1", "error", "the model's request was malformed"],
+    expect(
+      items[1].actions?.map((a) => [a.callId, a.summary, a.status, a.note]),
+    ).toEqual([
+      ["p1", PLAN_ROW_LABEL, "error", "the model's request was malformed"],
     ]);
   });
 
@@ -4053,26 +4055,11 @@ describe("the details rail", () => {
       ],
       {},
     );
-    expect(unresolved[1].actions).toBeUndefined();
+    expect(unresolved[1].actions?.map((a) => [a.summary, a.status])).toEqual([
+      [PLAN_ROW_LABEL, undefined],
+    ]);
     expect(unresolved[1].unsettled).toBe(true);
     expect(isBranchPoint(unresolved[1])).toBe(false);
-  });
-
-  it("remembers open folders per task and forgets them with the task", () => {
-    setFolderOpen("A", "/g/work", true);
-    setFolderOpen("A", "/g/work/src", true);
-    setFolderOpen("B", "/g/work", true);
-    expect(isFolderOpen("A", "/g/work/src")).toBe(true);
-    expect(isFolderOpen("B", "/g/work/src")).toBe(false);
-    pruneOpenFolders("A", ["/g/other"]);
-    expect(isFolderOpen("A", "/g/work")).toBe(false);
-    expect(isFolderOpen("B", "/g/work")).toBe(true);
-    setFolderOpen("B", "/g/workshop", true);
-    pruneOpenFolders("B", ["/g/work"]);
-    expect(isFolderOpen("B", "/g/workshop")).toBe(false);
-    expect(isFolderOpen("B", "/g/work")).toBe(true);
-    useTaskStore.getState().forget("B");
-    expect(isFolderOpen("B", "/g/work")).toBe(false);
   });
 
   it("shows the plan live, keeps it over a read that predates its result, and reads it back on reopen", async () => {
@@ -4118,7 +4105,7 @@ describe("the details rail", () => {
     expect(useTaskStore.getState().plan).toEqual(plan);
   });
 
-  it("lists a page read once as it happens, merges the log's reads at the end, and ticks for the folders", async () => {
+  it("grows the changed-file list by the engine's events, and reads the log's list at the end", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
@@ -4128,79 +4115,43 @@ describe("the details rail", () => {
       emit = onEvent;
       return run.promise;
     });
-    const sending = useTaskStore.getState().send("read");
+    const sending = useTaskStore.getState().send("write");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
-    const tick = useTaskStore.getState().filesTick;
 
-    emit({
-      type: "toolStarted",
-      callId: "f1",
-      tool: "web_fetch",
-      summary: "Read a.test",
-    });
-    emit({
-      type: "toolFinished",
-      callId: "f1",
-      status: "ok",
-      summary: "Read a.test",
-      tier: "network",
-    });
-    emit({ type: "source", url: "https://a.test/1", title: "One" });
-    emit({ type: "source", url: "https://a.test/1", title: "One again" });
-    expect(useTaskStore.getState().sources).toEqual([
-      { url: "https://a.test/1", title: "One" },
+    emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
+    emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
+    emit({ type: "fileChanged", path: "/g/draft.md", change: "written" });
+    emit({ type: "fileChanged", path: "/g/notes.md", change: "removed" });
+    emit({ type: "fileChanged", path: "/g/renamed.md", change: "written" });
+    expect(useTaskStore.getState().changed).toEqual([
+      "/g/draft.md",
+      "/g/renamed.md",
     ]);
-    expect(useTaskStore.getState().filesTick).toBe(tick);
-    emit({
-      type: "toolStarted",
-      callId: "w1",
-      tool: "write_file",
-      summary: "Write a.txt",
-    });
-    emit({
-      type: "toolFinished",
-      callId: "w1",
-      status: "ok",
-      summary: "Write a.txt",
-      tier: "write",
-    });
-    expect(useTaskStore.getState().filesTick).toBe(tick + 1);
 
     (api.getTranscript as Mock).mockResolvedValue(
-      transcript([
-        { t: "user", id: "u1", ts: 1, content: "read", queued: false },
-        {
-          t: "assistant",
-          id: "a1",
-          ts: 2,
-          content: null,
-          tool_calls: [
-            { id: "f1", name: "web_fetch", arguments: {} },
-            { id: "f2", name: "web_fetch", arguments: {} },
-          ],
-          model: "m",
-          interrupted: false,
-        },
-        toolResult("f1", "web_fetch", "ok", {
-          url: "https://a.test/1",
-          title: "One",
-        }),
-        toolResult("f2", "web_fetch", "ok", {
-          url: "https://b.test/2",
-          title: "Two",
-        }),
-      ]),
+      transcript(
+        [{ t: "user", id: "u1", ts: 1, content: "write", queued: false }],
+        {},
+        ["/g/draft.md", "/g/renamed.md"],
+      ),
     );
     run.resolve("idle");
     await sending;
-    expect(useTaskStore.getState().sources).toEqual([
-      { url: "https://a.test/1", title: "One" },
-      { url: "https://b.test/2", title: "Two" },
+    expect(useTaskStore.getState().changed).toEqual([
+      "/g/draft.md",
+      "/g/renamed.md",
     ]);
-    expect(useTaskStore.getState().filesTick).toBe(tick + 2);
+
+    useTaskStore.getState().clear();
+    expect(useTaskStore.getState().changed).toEqual([]);
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().changed).toEqual([
+      "/g/draft.md",
+      "/g/renamed.md",
+    ]);
   });
 
-  it("shows a working task's plan and sources from its record when reopened mid-run", async () => {
+  it("shows a working task's plan and changed files from its record when reopened mid-run", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
@@ -4213,21 +4164,24 @@ describe("the details rail", () => {
     const sending = useTaskStore.getState().send("go");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "progress", steps: plan.steps as never, note: "starting" });
-    emit({ type: "source", url: "https://a.test/1", title: "One" });
+    emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
 
     await useTaskStore.getState().open("B");
     expect(useTaskStore.getState().plan).toBeNull();
-    expect(useTaskStore.getState().sources).toEqual([]);
+    expect(useTaskStore.getState().changed).toEqual([]);
 
     (api.getTranscript as Mock).mockResolvedValue(
-      transcript([
-        { t: "user", id: "u1", ts: 1, content: "go", queued: false },
-      ]),
+      transcript(
+        [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
+        {},
+        ["/g/earlier.md"],
+      ),
     );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().plan).toEqual(plan);
-    expect(useTaskStore.getState().sources).toEqual([
-      { url: "https://a.test/1", title: "One" },
+    expect(useTaskStore.getState().changed).toEqual([
+      "/g/earlier.md",
+      "/g/notes.md",
     ]);
     run.resolve("idle");
     await sending;

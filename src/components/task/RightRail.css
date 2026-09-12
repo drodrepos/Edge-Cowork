@@ -1,7 +1,7 @@
 /* The details rail: a quiet column beside the conversation, divided from
    it by the same hairline the footer uses. It reads; it does not act,
-   apart from opening things elsewhere (Finder, the browser). Like the
-   sidebar it grows with the window, within limits. */
+   apart from opening things in Finder. Like the sidebar it grows with the
+   window, within limits. */
 .ec-rail {
   width: var(--rail-width);
   flex-shrink: 0;
@@ -21,6 +21,13 @@
   font-size: 11px;
   font-weight: 500;
   color: var(--text-secondary);
+}
+.ec-rail__subcaption {
+  margin: var(--s3) 0 var(--s1);
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-tertiary);
 }
 
 /* ------------------------------------------------------------ progress */
@@ -91,15 +98,12 @@
   color: var(--text-secondary);
 }
 
-/* ------------------------------------------------------------- folders */
+/* --------------------------------------------------- folders and files */
 
-.ec-rail__tree {
+.ec-rail__list {
   margin: 0;
   padding: 0;
   list-style: none;
-}
-.ec-rail__tree .ec-rail__tree {
-  padding-left: 14px;
 }
 .ec-rail__row {
   display: flex;
@@ -111,7 +115,6 @@
 .ec-rail__row:hover {
   background: var(--bg-hover);
 }
-.ec-rail__disclosure,
 .ec-rail__leaf {
   display: flex;
   align-items: center;
@@ -122,24 +125,10 @@
   padding: 0 4px;
   font-size: 12.5px;
   color: var(--text-primary);
-  text-align: left;
-}
-/* A file's name lines up with a folder's, past where the chevron sits. */
-.ec-rail__leaf {
-  padding-left: 21px;
 }
 /* Icons keep their size; only the name beside them gives way. */
-.ec-rail__disclosure > svg,
-.ec-rail__leaf > svg,
-.ec-rail__source > svg {
+.ec-rail__leaf > svg {
   flex-shrink: 0;
-}
-.ec-rail__chevron {
-  color: var(--text-tertiary);
-  transition: transform 120ms ease;
-}
-.ec-rail__chevron.is-open {
-  transform: rotate(90deg);
 }
 .ec-rail__name {
   min-width: 0;
@@ -147,14 +136,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.ec-rail__size {
-  flex-shrink: 0;
-  margin-left: auto;
-  padding-left: 6px;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-/* Shown on the row's hover and on focus, so the tree stays quiet. */
+/* Shown on the row's hover and on focus, so the list stays quiet. */
 .ec-rail__reveal {
   flex-shrink: 0;
   width: 22px;
@@ -172,9 +154,6 @@
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
 }
-.ec-rail__empty--nested {
-  padding-left: 25px;
-}
 .ec-rail__link {
   margin-top: var(--s2);
   padding: 0 4px;
@@ -184,45 +163,6 @@
 }
 .ec-rail__link:hover {
   color: var(--text-primary);
-}
-
-/* ------------------------------------------------------------- sources */
-
-.ec-rail__sources {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.ec-rail__source {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  min-width: 0;
-  height: 24px;
-  padding: 0 4px;
-  border-radius: 4px;
-  font-size: 12.5px;
-  color: var(--text-primary);
-  text-align: left;
-}
-.ec-rail__source:hover {
-  background: var(--bg-hover);
-}
-.ec-rail__host {
-  flex-shrink: 0;
-  max-width: 40%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 11px;
-  color: var(--text-tertiary);
-}
-.ec-rail__leaf--link {
-  color: var(--text-tertiary);
 }
 
 /* When the window is too narrow for the rail beside the conversation, it
@@ -247,9 +187,4 @@
     width: 100%;
     border-left: none;
   }
-}
-
-/* A listing whose re-read failed: still there to be seen, not to be used. */
-.ec-rail__tree.is-stale {
-  opacity: 0.45;
 }
