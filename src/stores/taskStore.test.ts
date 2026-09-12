@@ -54,11 +54,13 @@ const transcript = (
   entries: Entry[],
   answered: Record<string, string> = {},
   changed: string[] = [],
+  changedVersion = 0,
 ): Transcript => ({
   entries: entries as SessionEntry[],
   answered,
   waiting: waitingIn(entries),
   changed,
+  changedVersion,
 });
 
 /**
@@ -4105,7 +4107,7 @@ describe("the details rail", () => {
     expect(useTaskStore.getState().plan).toEqual(plan);
   });
 
-  it("grows the changed-file list by the engine's events, and reads the log's list at the end", async () => {
+  it("shows the engine's changed list as announced, and the read's list when the read is at least as new", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
@@ -4118,14 +4120,16 @@ describe("the details rail", () => {
     const sending = useTaskStore.getState().send("write");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
 
-    emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
-    emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
-    emit({ type: "fileChanged", path: "/g/draft.md", change: "written" });
+    emit({ type: "fileChanged", changed: ["/g/notes.md"], version: 1 });
     emit({
       type: "fileChanged",
-      path: "/g/renamed.md",
-      change: "moved",
-      from: "/g/notes.md",
+      changed: ["/g/notes.md", "/g/draft.md"],
+      version: 2,
+    });
+    emit({
+      type: "fileChanged",
+      changed: ["/g/renamed.md", "/g/draft.md"],
+      version: 3,
     });
     expect(useTaskStore.getState().changed).toEqual([
       "/g/renamed.md",
@@ -4137,6 +4141,7 @@ describe("the details rail", () => {
         [{ t: "user", id: "u1", ts: 1, content: "write", queued: false }],
         {},
         ["/g/renamed.md", "/g/draft.md"],
+        3,
       ),
     );
     run.resolve("idle");
@@ -4155,7 +4160,7 @@ describe("the details rail", () => {
     ]);
   });
 
-  it("keeps a change announced while a read is in flight, over the read's older list", async () => {
+  it("never lets a read that snapshotted the log before an announcement undo it", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
@@ -4167,33 +4172,28 @@ describe("the details rail", () => {
     });
     const sending = useTaskStore.getState().send("go");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
-    emit({ type: "fileChanged", path: "/g/early.md", change: "written" });
+    emit({ type: "fileChanged", changed: ["/g/early.md"], version: 1 });
 
     const read = deferred<Transcript>();
     (api.getTranscript as Mock).mockReturnValueOnce(read.promise);
     const reloading = useTaskStore.getState().reloadCard();
-    emit({ type: "fileChanged", path: "/g/late.md", change: "written" });
     emit({
       type: "fileChanged",
-      path: "/g/final.md",
-      change: "moved",
-      from: "/g/late.md",
+      changed: ["/g/early.md", "/g/final.md"],
+      version: 3,
     });
-    expect(useTaskStore.getState().changed).toEqual([
-      "/g/early.md",
-      "/g/final.md",
-    ]);
     read.resolve(
       transcript(
         [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
         {},
         ["/g/early.md"],
+        1,
       ),
     );
     await reloading;
     expect(
       useTaskStore.getState().changed,
-      "the read's list predates the two changes; they are folded over it",
+      "the read's list is older than the announcement it raced",
     ).toEqual(["/g/early.md", "/g/final.md"]);
 
     (api.getTranscript as Mock).mockResolvedValue(
@@ -4201,6 +4201,7 @@ describe("the details rail", () => {
         [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
         {},
         ["/g/early.md", "/g/final.md"],
+        3,
       ),
     );
     run.resolve("idle");
@@ -4211,7 +4212,7 @@ describe("the details rail", () => {
     ]);
   });
 
-  it("shows a working task's plan from its record when reopened mid-run, and the changed files from the log", async () => {
+  it("shows a working task's plan from its record when reopened mid-run, and the changed files from the read", async () => {
     (api.getTranscript as Mock).mockResolvedValue(transcript([]));
     await useTaskStore.getState().open("A");
     let emit: (event: AgentEvent) => void = () => {};
@@ -4224,7 +4225,7 @@ describe("the details rail", () => {
     const sending = useTaskStore.getState().send("go");
     await vi.waitFor(() => expect(api.runTurn).toHaveBeenCalled());
     emit({ type: "progress", steps: plan.steps as never, note: "starting" });
-    emit({ type: "fileChanged", path: "/g/notes.md", change: "written" });
+    emit({ type: "fileChanged", changed: ["/g/notes.md"], version: 1 });
 
     await useTaskStore.getState().open("B");
     expect(useTaskStore.getState().plan).toBeNull();
@@ -4235,20 +4236,13 @@ describe("the details rail", () => {
         [{ t: "user", id: "u1", ts: 1, content: "go", queued: false }],
         {},
         ["/g/notes.md"],
+        1,
       ),
     );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().plan).toEqual(plan);
-    expect(
-      useTaskStore.getState().changed,
-      "a change announced before the read was recorded first, so the read has it",
-    ).toEqual(["/g/notes.md"]);
-    emit({
-      type: "fileChanged",
-      path: "/g/renamed.md",
-      change: "moved",
-      from: "/g/notes.md",
-    });
+    expect(useTaskStore.getState().changed).toEqual(["/g/notes.md"]);
+    emit({ type: "fileChanged", changed: ["/g/renamed.md"], version: 2 });
     expect(useTaskStore.getState().changed).toEqual(["/g/renamed.md"]);
     run.resolve("idle");
     await sending;

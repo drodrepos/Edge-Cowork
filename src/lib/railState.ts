@@ -1,16 +1,11 @@
 /**
  * What the details rail shows of a task: the plan as the last accepted
  * plan call left it, read from the log the way the engine wrote it, and
- * the list of files the task changed, kept by one rule whether it is read
- * back from the log or grown by the engine's events. Nothing here guesses.
+ * the label a changed file's row carries. The list of changed files
+ * itself comes whole from the engine. Nothing here guesses.
  */
 
-import type {
-  FileChangeKind,
-  PlanStep,
-  SessionEntry,
-  StepStatus,
-} from "@/ipc/types";
+import type { PlanStep, SessionEntry, StepStatus } from "@/ipc/types";
 import { folderName } from "@/lib/folderName";
 
 /** The plan tool the engine intercepts; mirrors UPDATE_PLAN in Rust. */
@@ -75,53 +70,6 @@ export function planFromLog(entries: SessionEntry[]): Plan | null {
     }
   }
   return plan;
-}
-
-/**
- * Apply one of the engine's file changes to the list, by the engine's own
- * rule (`agent::changes::apply`): a written path joins once, in the order
- * first touched; a removed path leaves, with anything beneath it; a
- * rename or move re-addresses what the list held at or under the old
- * path, and lists the new path when nothing was; paths meet without
- * their trailing slashes. Returns the same array when nothing changed.
- */
-export function applyFileChange(
-  list: string[],
-  rawPath: string,
-  change: FileChangeKind,
-  rawFrom?: string,
-): string[] {
-  const path = trimmed(rawPath);
-  if (change === "written") {
-    return list.includes(path) ? list : [...list, path];
-  }
-  if (change === "moved") {
-    const from = trimmed(rawFrom ?? "");
-    const under = `${from}/`;
-    let moved = false;
-    const next = list.map((p) => {
-      if (p === from) {
-        moved = true;
-        return path;
-      }
-      if (p.startsWith(under)) {
-        moved = true;
-        return `${path}/${p.slice(under.length)}`;
-      }
-      return p;
-    });
-    if (moved) return [...new Set(next)];
-    return list.includes(path) ? list : [...list, path];
-  }
-  const under = `${path}/`;
-  const kept = list.filter((p) => p !== path && !p.startsWith(under));
-  return kept.length === list.length ? list : kept;
-}
-
-/** A path without its trailing slashes; the root alone keeps its one. */
-function trimmed(path: string): string {
-  const t = path.replace(/\/+$/, "");
-  return t === "" ? "/" : t;
 }
 
 /**

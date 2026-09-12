@@ -20,7 +20,6 @@ export type { AskOption } from "./generated/AskOption";
 export type { AskQuestion } from "./generated/AskQuestion";
 export type { AskUserArgs } from "./generated/AskUserArgs";
 export type { DiscoveredEndpoint } from "./generated/DiscoveredEndpoint";
-export type { FileChangeKind } from "./generated/FileChangeKind";
 export type { GrantRecord } from "./generated/GrantRecord";
 export type { ModelConfig } from "./generated/ModelConfig";
 export type { ModelKind } from "./generated/ModelKind";
@@ -97,8 +96,11 @@ export interface Transcript {
       decision uses. */
   waiting: boolean;
   /** The files this task has changed, as the engine reads them from the
-      log: first touched first, each once, at its latest path. */
+      log: first touched first, each once, at its latest path — and the
+      count of tool results that produced the list, so the view keeps the
+      newer of this and the engine's live announcement. */
   changed: string[];
+  changedVersion: number;
 }
 
 /** What a send hands back: the entry's id, and whether the message is

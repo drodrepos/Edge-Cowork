@@ -6,7 +6,6 @@ use serde_json::Value;
 
 use crate::permission::RiskTier;
 use crate::storage::sessions::{SessionStatus, ToolResultStatus};
-use crate::tools::FileChangeKind;
 use crate::tools::interaction::{AskUserArgs, PlanStep};
 use crate::tools::trash::TrashDetail;
 
@@ -63,16 +62,15 @@ pub enum AgentEvent {
         #[ts(optional)]
         tier: Option<RiskTier>,
     },
-    /// A file the task changed, as the tool that changed it names it:
-    /// the rail's list of files this task changed grows or shrinks by
-    /// these while the run works, and is read back from the log on open.
+    /// The files this task has changed, as the engine keeps the list, sent
+    /// whole whenever it changes. `version` is the count of tool results
+    /// in the log at that point; the transcript reply carries the same list
+    /// with the same count, so the view keeps whichever it saw with the
+    /// higher one and never merges.
     FileChanged {
-        path: String,
-        change: FileChangeKind,
-        /// The path a rename or move left; absent for the other kinds.
-        #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        from: Option<String>,
+        changed: Vec<String>,
+        #[ts(type = "number")]
+        version: u64,
     },
     PermissionRequest {
         request_id: String,
@@ -183,27 +181,10 @@ mod tests {
             ),
             (
                 AgentEvent::FileChanged {
-                    path: "/g/notes.md".into(),
-                    change: FileChangeKind::Written,
-                    from: None,
+                    changed: vec!["/g/notes.md".into(), "/g/drafts/idea.md".into()],
+                    version: 3,
                 },
-                r#"{"type":"fileChanged","path":"/g/notes.md","change":"written"}"#,
-            ),
-            (
-                AgentEvent::FileChanged {
-                    path: "/g/old.md".into(),
-                    change: FileChangeKind::Removed,
-                    from: None,
-                },
-                r#"{"type":"fileChanged","path":"/g/old.md","change":"removed"}"#,
-            ),
-            (
-                AgentEvent::FileChanged {
-                    path: "/g/notes".into(),
-                    change: FileChangeKind::Moved,
-                    from: Some("/g/drafts".into()),
-                },
-                r#"{"type":"fileChanged","path":"/g/notes","change":"moved","from":"/g/drafts"}"#,
+                r#"{"type":"fileChanged","changed":["/g/notes.md","/g/drafts/idea.md"],"version":3}"#,
             ),
             (
                 AgentEvent::TaskState {

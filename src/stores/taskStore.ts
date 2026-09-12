@@ -10,15 +10,9 @@
 
 import { create } from "zustand";
 import * as api from "@/ipc/commands";
-import {
-  UPDATE_PLAN,
-  applyFileChange,
-  planFromLog,
-  type Plan,
-} from "@/lib/railState";
+import { UPDATE_PLAN, planFromLog, type Plan } from "@/lib/railState";
 import type {
   AgentEvent,
-  FileChangeKind,
   AskUserArgs,
   PendingApproval,
   SentMessage,
@@ -181,8 +175,10 @@ interface TaskStore {
       left it — live from the engine, or read back from the log. */
   plan: Plan | null;
   /** The files this task has changed, first touched first, as the
-      engine names them: read back from the log, grown by its events. */
+      engine keeps the list: the newer of the log's read and the engine's
+      announcement, by the count of tool results that produced it. */
   changed: string[];
+  changedVersion: number;
 
   open: (sessionId: string) => Promise<void>;
   /** Clear the view — used when the open session is deleted. */
@@ -363,35 +359,6 @@ const afterglow = new Map<string, Ending>();
     dropped rather than kept under an id nothing will ever open. */
 const forgotten = new Set<string>();
 
-/**
- * File changes announced while a read of the log is in flight for the
- * open task, by task. The engine records a change before announcing it,
- * but a read may have snapshotted the log before the record and resolve
- * after the announcement; each such change is applied live as it arrives
- * and folded over the read's list when the read lands. Only that window,
- * never the whole run: folding a change the list already took is a no-op
- * by the rule (a written path joins once, a removed one is gone, a moved
- * one finds nothing to move and its destination present).
- */
-type Announced = { path: string; change: FileChangeKind; from?: string };
-const readWindows = new Map<string, Announced[]>();
-
-/** Open a window for a read about to start. */
-function openReadWindow(sessionId: string): void {
-  readWindows.set(sessionId, []);
-}
-
-/** Close the read's window and fold what arrived during it over the
-    read's list. */
-function foldReadWindow(sessionId: string, changed: string[]): string[] {
-  const late = readWindows.get(sessionId) ?? [];
-  readWindows.delete(sessionId);
-  return late.reduce(
-    (list, c) => applyFileChange(list, c.path, c.change, c.from),
-    changed,
-  );
-}
-
 /** One definition of the read-merge-write: an ending is a pair, and a
     hand copy that forgot the spread discarded the other half. */
 function noteEnding(sessionId: string, patch: Ending): void {
@@ -407,7 +374,6 @@ export function forgetRunsForTests(): void {
   driving.clear();
   afterglow.clear();
   forgotten.clear();
-  readWindows.clear();
   flushScheduled = false;
 }
 
@@ -479,6 +445,19 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       if (run) set({ streaming: run.text.slice(run.persisted) });
     });
   };
+
+  /** A read's changed list, when it is at least as new as what the view
+      holds. The engine stamps its announcements and the transcript reply
+      with the count of tool results behind the list; the view keeps the
+      higher and never merges, so a read that snapshotted the log before
+      an announcement cannot undo it. */
+  const newerChanged = (transcript: Transcript) =>
+    transcript.changedVersion >= get().changedVersion
+      ? {
+          changed: transcript.changed,
+          changedVersion: transcript.changedVersion,
+        }
+      : {};
 
   /** The live step's run of thought is over: at the engine's word, or
       when the step lands. */
@@ -611,19 +590,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         });
         break;
       case "fileChanged":
-        readWindows.get(sessionId)?.push({
-          path: event.path,
-          change: event.change,
-          from: event.from,
-        });
-        set((s) => ({
-          changed: applyFileChange(
-            s.changed,
-            event.path,
-            event.change,
-            event.from,
-          ),
-        }));
+        if (event.version >= get().changedVersion) {
+          set({ changed: event.changed, changedVersion: event.version });
+        }
         break;
       case "askUser":
         set({
@@ -678,14 +647,12 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     if (!isCurrent(sessionId)) return true;
 
     let transcript: Transcript | null = null;
-    openReadWindow(sessionId);
     try {
       transcript = await api.getTranscript(sessionId);
     } catch {
       // The session can vanish mid-run (deleted from the sidebar). Keep
       // whatever is on screen rather than leaving the view stuck mid-stream.
     }
-    const changed = foldReadWindow(sessionId, transcript?.changed ?? []);
     if (!isCurrent(sessionId)) return true;
 
     if (!transcript) {
@@ -740,7 +707,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       items: withNewerThan(toItems(entries, answered), get().items),
       ...fromLog,
       plan: planFromLog(entries),
-      changed,
+      ...newerChanged(transcript),
       // The engine says the log is open; this read drew no card for it.
       interrupted: interruptedFrom(waiting, fromLog),
       ...(live &&
@@ -863,16 +830,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     token: number,
   ): Promise<boolean> => {
     let transcript: Transcript;
-    openReadWindow(sessionId);
     try {
       transcript = await api.getTranscript(sessionId);
     } catch (e) {
-      readWindows.delete(sessionId);
       if (token === openToken && isCurrent(sessionId))
         set({ error: String(e) });
       return false;
     }
-    const changed = foldReadWindow(sessionId, transcript.changed);
     if (token !== openToken || !isCurrent(sessionId)) return false;
     const { entries, answered, waiting } = transcript;
     const pending = pendingFromLog(entries);
@@ -882,7 +846,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       interrupted: interruptedFrom(waiting, pending),
       error: null,
       plan: planFromLog(entries),
-      changed,
+      ...newerChanged(transcript),
     };
     // A run in flight is reconciled against this very snapshot — on
     // every read, so the card-reload path gets it too, and never by
@@ -950,6 +914,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     error: null,
     plan: null,
     changed: [],
+    changedVersion: 0,
 
     open: async (sessionId) => {
       const token = ++openToken;
@@ -967,6 +932,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         error: null,
         plan: null,
         changed: [],
+        changedVersion: 0,
         // A task with a run in flight is working from the first paint: an
         // idle composer here let a send race the transcript read
         // (fix-round review).
@@ -1019,6 +985,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         error: null,
         plan: null,
         changed: [],
+        changedVersion: 0,
         status: "idle",
       });
     },

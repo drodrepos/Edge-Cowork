@@ -16,6 +16,7 @@ use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent::changes;
 use crate::agent::events::AgentEvent;
 use crate::agent::prompt::{self, PromptEnv};
 use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
@@ -289,6 +290,11 @@ pub struct SessionRuntime {
     /// up on resume so their tool_call_ids do not stay unanswered.
     orphaned_calls: Vec<ToolCall>,
     plan: Option<PlanArgs>,
+    /// The files this task has changed, as the log's accepted calls name
+    /// them — read from the log at load, kept current as calls run.
+    changed: Vec<String>,
+    /// How many tool results the log holds: the changed list's version.
+    tool_entries: u64,
     run_start: Option<Instant>,
     run_actions: u32,
     /// Model turns this run has started: with none, and no action, the
@@ -342,6 +348,8 @@ impl SessionRuntime {
             pending: None,
             orphaned_calls: Vec::new(),
             plan: None,
+            changed: Vec::new(),
+            tool_entries: 0,
             run_start: None,
             run_actions: 0,
             run_turns: 0,
@@ -415,6 +423,11 @@ impl SessionRuntime {
         };
 
         let mut rt = Self::new(meta, store, provider, registry, ctx, gate, config, events);
+        rt.changed = changes::from_log(&entries, &rt.registry);
+        rt.tool_entries = entries
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
+            .count() as u64;
         rt.status = status;
         rt.pending = pending;
         // Calls dispatched but never executed before a crash. When something
@@ -1152,7 +1165,7 @@ impl SessionRuntime {
             Err(e) => (ToolResultStatus::Error, e.to_result_value()),
         };
         self.run_actions += 1;
-        let changes = if status == ToolResultStatus::Ok {
+        let named = if status == ToolResultStatus::Ok {
             tool.file_changes(&call.arguments)
         } else {
             Vec::new()
@@ -1164,11 +1177,13 @@ impl SessionRuntime {
             summary: tool.summarize(&call.arguments),
             tier: Some(tool.tier()),
         });
-        for change in changes {
+        if !named.is_empty() {
+            for change in &named {
+                changes::apply(&mut self.changed, change);
+            }
             self.emit(AgentEvent::FileChanged {
-                path: change.path().to_string(),
-                change: change.kind(),
-                from: change.from().map(str::to_string),
+                changed: self.changed.clone(),
+                version: self.tool_entries,
             });
         }
         Ok(())
@@ -1226,6 +1241,7 @@ impl SessionRuntime {
                 result,
             },
         )?;
+        self.tool_entries += 1;
         Ok(())
     }
 

@@ -14,7 +14,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -87,39 +86,6 @@ pub enum FileChange {
         from: String,
         to: String,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
-#[serde(rename_all = "snake_case")]
-#[ts(export, export_to = "../../../src/ipc/generated/")]
-pub enum FileChangeKind {
-    Written,
-    Removed,
-    Moved,
-}
-
-impl FileChange {
-    /// The path the change leaves behind: the destination, for a move.
-    pub fn path(&self) -> &str {
-        match self {
-            FileChange::Written(p) | FileChange::Removed(p) => p,
-            FileChange::Moved { to, .. } => to,
-        }
-    }
-    /// The path a move left, for a move alone.
-    pub fn from(&self) -> Option<&str> {
-        match self {
-            FileChange::Moved { from, .. } => Some(from),
-            _ => None,
-        }
-    }
-    pub fn kind(&self) -> FileChangeKind {
-        match self {
-            FileChange::Written(_) => FileChangeKind::Written,
-            FileChange::Removed(_) => FileChangeKind::Removed,
-            FileChange::Moved { .. } => FileChangeKind::Moved,
-        }
-    }
 }
 
 #[async_trait]

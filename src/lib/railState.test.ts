@@ -1,11 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SessionEntry } from "@/ipc/types";
-import {
-  applyFileChange,
-  changedLabel,
-  planFromLog,
-  validPlan,
-} from "./railState";
+import { changedLabel, planFromLog, validPlan } from "./railState";
 
 const step = (
   id: string,
@@ -133,40 +128,6 @@ describe("validPlan", () => {
     ).toBeNull();
     expect(validPlan({ ...plan(["A", "B"]), note: 3 })?.note).toBeNull();
     expect(validPlan(null)).toBeNull();
-  });
-});
-
-describe("applyFileChange", () => {
-  it("adds a written path once in first-touched order and removes a path with its children", () => {
-    let list = applyFileChange([], "/g/b.md", "written");
-    list = applyFileChange(list, "/g/a.md", "written");
-    list = applyFileChange(list, "/g/b.md", "written");
-    list = applyFileChange(list, "/g/sub/c.md", "written");
-    list = applyFileChange(list, "/g/subway.md", "written");
-    expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/sub/c.md", "/g/subway.md"]);
-    list = applyFileChange(list, "/g/sub/", "removed");
-    expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/subway.md"]);
-    list = applyFileChange(list, "/g/sub/d.md", "written");
-    list = applyFileChange(list, "/g/sub", "removed");
-    expect(list).toEqual(["/g/b.md", "/g/a.md", "/g/subway.md"]);
-    list = applyFileChange(list, "/g/b.md", "removed");
-    expect(list).toEqual(["/g/a.md", "/g/subway.md"]);
-    expect(applyFileChange(list, "/g/none.md", "removed")).toBe(list);
-    expect(applyFileChange(list, "/g/a.md", "written")).toBe(list);
-    expect(applyFileChange(list, "/g/a.md/", "written")).toBe(list);
-  });
-
-  it("re-addresses what a rename or move carried, and lists a moved thing it had not written", () => {
-    let list = applyFileChange([], "/g/drafts/idea.md", "written");
-    list = applyFileChange(list, "/g/other.md", "written");
-    list = applyFileChange(list, "/g/notes", "moved", "/g/drafts");
-    expect(list).toEqual(["/g/notes/idea.md", "/g/other.md"]);
-    list = applyFileChange(list, "/g/final.md", "moved", "/g/notes/idea.md");
-    expect(list).toEqual(["/g/final.md", "/g/other.md"]);
-    list = applyFileChange(list, "/g/new-folder", "moved", "/g/old-folder/");
-    expect(list).toEqual(["/g/final.md", "/g/other.md", "/g/new-folder"]);
-    list = applyFileChange(list, "/g/other.md", "moved", "/g/final.md");
-    expect(list).toEqual(["/g/other.md", "/g/new-folder"]);
   });
 });
 

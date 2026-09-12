@@ -303,6 +303,7 @@ pub async fn branch_session(
 /// model met it without re-deriving replay's placement rule (queueing
 /// unit review: two definitions of one rule, in two languages).
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Transcript {
     pub entries: Vec<SessionEntry>,
     /// User entry id → the assistant entry that answered it. A queued
@@ -316,9 +317,11 @@ pub struct Transcript {
     /// composer over a queue nothing will drain.
     pub waiting: bool,
     /// The files this task has changed, as the log's accepted calls name
-    /// them: the rail lists these, and grows the list by the engine's
-    /// file-changed events while a run works.
+    /// them, and the count of tool results in the log that produced the
+    /// list: the engine's file-changed events carry the same pair, and the
+    /// view keeps whichever it saw with the higher count.
     pub changed: Vec<String>,
+    pub changed_version: u64,
 }
 
 /// Read a session's full log. On a blocking thread because transcripts grow
@@ -334,11 +337,16 @@ pub async fn get_transcript(
         let entries = sessions.entries(&session_id)?;
         let replayed = edge_core::storage::replay::replay(&entries);
         let changed = edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
+        let changed_version = entries
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
+            .count() as u64;
         Ok(Transcript {
             entries,
             waiting: replayed.pending.is_some(),
             answered: replayed.answered,
             changed,
+            changed_version,
         })
     })
     .await
@@ -1179,10 +1187,11 @@ fn folder_states(grants: &[String], data_root: &std::path::Path) -> Vec<FolderSt
         .collect()
 }
 
-/// The stored folder `raw` is, or sits beneath as stored — the longest such
-/// folder, so a folder attached inside another is judged as itself and not
-/// as its parent. None for a path no stored folder names: the guard, whose
-/// roots are the folders' real paths, judges it.
+/// The stored folder `raw` is or sits beneath, by the folder's stored path
+/// or its real one — the model is given the real one — ranked by the length
+/// of the path that matched, so a folder attached inside another is judged
+/// as itself and a long alias for a parent cannot outrank it. None for a
+/// path no folder holds.
 fn folder_of<'a>(states: &'a [FolderState], raw: &str) -> Option<&'a FolderState> {
     let under = |root: &str| {
         raw == root
@@ -1536,6 +1545,57 @@ mod tests {
         assert!(reveal_target(&guard, outside.to_str().unwrap()).is_err());
     }
 
+    /// Reviewers' cases: the model is given a folder's real path, so a file
+    /// it wrote is found by the stored spelling or the real one, and Reveal
+    /// resolves it either way; and the match is ranked by the path that
+    /// matched, so a long alias for a parent cannot outrank the nested
+    /// folder that owns a path — a vanished nested folder still names
+    /// itself.
+    #[test]
+    fn a_path_is_found_by_its_folder_s_stored_or_real_path_and_the_longest_match_wins() {
+        let tmp = TempDir::new().unwrap();
+        let data_root = tmp.path().join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let data_root = std::fs::canonicalize(&data_root).unwrap();
+        let ok = tmp.path().join("ok");
+        std::fs::create_dir_all(&ok).unwrap();
+        let alias = tmp.path().join("a-long-alias-name-for-the-same-folder");
+        std::os::unix::fs::symlink(&ok, &alias).unwrap();
+        std::fs::write(ok.join("notes.md"), "n").unwrap();
+        let aliased: Vec<String> = vec![alias.to_string_lossy().into_owned()];
+        let real = std::fs::canonicalize(&ok).unwrap();
+        let by_real = format!("{}/notes.md", real.display());
+        let by_alias = format!("{}/notes.md", alias.display());
+        let guard = rail_guard(&aliased, &data_root, &by_real).unwrap();
+        assert_eq!(
+            reveal_target(&guard, &by_real).unwrap(),
+            real.join("notes.md")
+        );
+        let guard = rail_guard(&aliased, &data_root, &by_alias).unwrap();
+        assert_eq!(
+            reveal_target(&guard, &by_alias).unwrap(),
+            real.join("notes.md")
+        );
+
+        let vanished = real.join("app");
+        let both: Vec<String> = vec![
+            alias.to_string_lossy().into_owned(),
+            vanished.to_string_lossy().into_owned(),
+        ];
+        let message = rail_guard(
+            &both,
+            &data_root,
+            &format!("{}/notes.md", vanished.display()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            message.contains("no longer exists")
+                && message.contains(vanished.to_string_lossy().as_ref()),
+            "{message}"
+        );
+    }
+
     /// Reviewers' cases across two rounds: the rail's guard is built from
     /// the folders that are there and clear of the app's data; a stored
     /// folder that is not names its own problem for itself and for every
@@ -1609,43 +1669,6 @@ mod tests {
                 .contains("“/elsewhere/notes.md” isn't in this task's folders"),
             "a path no folder holds is named"
         );
-        // A folder stored by one path and reached by its real one: the model
-        // is given the real path, so a file it wrote is found by either.
-        let alias = tmp.path().join("a-long-alias-name-for-the-same-folder");
-        std::os::unix::fs::symlink(&ok, &alias).unwrap();
-        std::fs::write(ok.join("notes.md"), "n").unwrap();
-        let aliased: Vec<String> = vec![alias.to_string_lossy().into_owned()];
-        let real = std::fs::canonicalize(&ok).unwrap();
-        let by_real = format!("{}/notes.md", real.display());
-        let by_alias = format!("{}/notes.md", alias.display());
-        let guard = rail_guard(&aliased, &data_root, &by_real).unwrap();
-        assert_eq!(
-            reveal_target(&guard, &by_real).unwrap(),
-            real.join("notes.md")
-        );
-        let guard = rail_guard(&aliased, &data_root, &by_alias).unwrap();
-        assert_eq!(
-            reveal_target(&guard, &by_alias).unwrap(),
-            real.join("notes.md")
-        );
-
-        // The alias is a long stored path over a short real one; a nested
-        // folder stored by its real path, now vanished, still owns the
-        // paths beneath it: the match is ranked by the path that matched.
-        let nested = real.join("app");
-        let both: Vec<String> = vec![
-            alias.to_string_lossy().into_owned(),
-            nested.to_string_lossy().into_owned(),
-        ];
-        let message = rail_guard(&both, &data_root, &format!("{}/notes.md", nested.display()))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            message.contains("no longer exists")
-                && message.contains(nested.to_string_lossy().as_ref()),
-            "{message}"
-        );
-
         // A folder attached inside another: the nested one has vanished,
         // the parent is fine. The nested folder and its paths name the
         // nested folder; the parent's other paths are fine; and the run's
@@ -1676,5 +1699,23 @@ mod tests {
                 .unwrap()
                 .contains(&nested_grants[1])
         );
+    }
+
+    /// The transcript reply spells its fields the way the view reads them.
+    /// The version arrived as `changed_version` once, and the view, reading
+    /// `changedVersion`, never took a list from a reopened task.
+    #[test]
+    fn the_transcript_reply_spells_its_fields_as_the_view_reads_them() {
+        let reply = Transcript {
+            entries: Vec::new(),
+            answered: std::collections::HashMap::new(),
+            waiting: false,
+            changed: vec!["/g/check.txt".into()],
+            changed_version: 3,
+        };
+        let json = serde_json::to_value(&reply).unwrap();
+        assert_eq!(json["changedVersion"], 3);
+        assert_eq!(json["changed"][0], "/g/check.txt");
+        assert!(json.get("changed_version").is_none());
     }
 }

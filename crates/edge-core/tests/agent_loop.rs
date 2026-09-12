@@ -21,7 +21,7 @@ use edge_core::storage::sessions::{
 use edge_core::storage::settings::Thinking;
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::trash::{TrashDetail, TrashItemKind};
-use edge_core::tools::{FileChangeKind, ToolCtx, ToolRegistry};
+use edge_core::tools::{ToolCtx, ToolRegistry};
 use edge_mockoai::{MockServer, MockTurn, SseChunk};
 use serde_json::json;
 use tempfile::TempDir;
@@ -2321,16 +2321,20 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         .to_string_lossy()
         .into_owned();
     let registry = ToolRegistry::standard();
-    let changed = |events: &[AgentEvent]| -> Vec<(String, FileChangeKind, Option<String>)> {
+    let changed = |events: &[AgentEvent]| -> Vec<(Vec<String>, u64)> {
         events
             .iter()
             .filter_map(|e| match e {
-                AgentEvent::FileChanged { path, change, from } => {
-                    Some((path.clone(), *change, from.clone()))
-                }
+                AgentEvent::FileChanged { changed, version } => Some((changed.clone(), *version)),
                 _ => None,
             })
             .collect()
+    };
+    let tool_entries = |h: &Harness| -> u64 {
+        h.entries()
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
+            .count() as u64
     };
 
     h.rt.send_message("write, rename, delete").unwrap();
@@ -2363,7 +2367,8 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     let events = h.drain_events();
     assert_eq!(
         changed(&events),
-        vec![(notes.clone(), FileChangeKind::Written, None)]
+        vec![(vec![notes.clone()], tool_entries(&h))],
+        "the whole list, stamped with the log's tool-result count"
     );
     let finished = events
         .iter()
@@ -2399,8 +2404,8 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     );
     assert_eq!(
         changed(&h.drain_events()),
-        vec![(renamed.clone(), FileChangeKind::Moved, Some(notes.clone()))],
-        "the rename names what it left"
+        vec![(vec![renamed.clone()], tool_entries(&h))],
+        "the rename re-addresses the file in the list"
     );
     assert_eq!(
         edge_core::agent::changes::from_log(&h.entries(), &registry),
@@ -2420,7 +2425,7 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
     assert_eq!(status, SessionStatus::Idle);
     assert_eq!(
         changed(&h.drain_events()),
-        vec![(renamed.clone(), FileChangeKind::Removed, None)]
+        vec![(Vec::<String>::new(), tool_entries(&h))]
     );
     assert!(edge_core::agent::changes::from_log(&h.entries(), &registry).is_empty());
     h.assert_no_rejections().await;
