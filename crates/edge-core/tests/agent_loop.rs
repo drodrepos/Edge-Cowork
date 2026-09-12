@@ -2399,10 +2399,18 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
         changed(&h.drain_events()).is_empty(),
         "a repeat write of the same file is not announced"
     );
+    assert!(
+        h.entries().iter().any(|e| matches!(
+            e,
+            SessionEntry::Tool { call_id, status: ToolResultStatus::Ok, .. } if call_id == "w2"
+        )),
+        "though the write itself went through"
+    );
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "v2");
     assert_eq!(
         log(&h),
         (vec![notes.clone()], 2),
-        "though the log counts its result"
+        "and the log counts its result"
     );
 
     h.reload_full(

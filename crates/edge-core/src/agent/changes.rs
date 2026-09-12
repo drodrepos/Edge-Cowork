@@ -183,13 +183,13 @@ mod tests {
         apply(&mut list, &FileChange::Removed("/g/b.md".into()));
         assert_eq!(list, vec!["/g/a.md", "/g/subway.md"]);
         apply(&mut list, &FileChange::Written("/g/drafts/idea.md".into()));
-        apply(
+        assert!(apply(
             &mut list,
             &FileChange::Moved {
                 from: "/g/drafts".into(),
                 to: "/g/notes".into(),
             },
-        );
+        ));
         assert_eq!(
             list,
             vec!["/g/a.md", "/g/subway.md", "/g/notes/idea.md"],
@@ -203,25 +203,36 @@ mod tests {
             },
         );
         assert_eq!(list, vec!["/g/a.md", "/g/subway.md", "/g/final.md"]);
-        apply(
+        assert!(
+            !apply(
+                &mut list,
+                &FileChange::Moved {
+                    from: "/g/unlisted.md".into(),
+                    to: "/g/final.md".into(),
+                },
+            ),
+            "moving something unlisted onto a listed file changes nothing"
+        );
+        assert_eq!(list, vec!["/g/a.md", "/g/subway.md", "/g/final.md"]);
+        assert!(apply(
             &mut list,
             &FileChange::Moved {
                 from: "/g/old-folder/".into(),
                 to: "/g/new-folder".into(),
             },
-        );
+        ));
         assert_eq!(
             list.last().map(String::as_str),
             Some("/g/new-folder"),
             "moving something the task had not written lists the destination"
         );
-        apply(
+        assert!(apply(
             &mut list,
             &FileChange::Moved {
                 from: "/g/a.md".into(),
                 to: "/g/subway.md".into(),
             },
-        );
+        ));
         assert_eq!(
             list,
             vec!["/g/subway.md", "/g/final.md", "/g/new-folder"],
