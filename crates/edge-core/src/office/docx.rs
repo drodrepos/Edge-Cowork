@@ -402,23 +402,49 @@ impl Reader {
         }
     }
 
-    /// Parts the body does not show, noted when they hold anything.
+    /// Parts the body does not show, noted when they hold anything. A
+    /// side part that cannot be read or parsed is not the body's
+    /// problem and is passed over; only the deadline stops the read.
+    /// The work is bounded by the bytes actually inflated.
     fn note_side_parts(&mut self, pkg: &mut Package, dir: &str) -> Result<(), OfficeError> {
+        let mut left = MAX_SIDE_BYTES;
+        let side_part = |pkg: &mut Package,
+                         name: &str,
+                         left: &mut u64|
+         -> Result<Option<String>, OfficeError> {
+            if pkg
+                .declared_size(name)
+                .is_none_or(|size| size > MAX_SIDE_PART_BYTES)
+            {
+                return Ok(None);
+            }
+            let text = match pkg.part(name) {
+                Ok(Some(text)) => text,
+                Ok(None) => return Ok(None),
+                Err(OfficeError::TimedOut(secs)) => return Err(OfficeError::TimedOut(secs)),
+                Err(_) => return Ok(None),
+            };
+            let inflated = text.len() as u64;
+            if inflated > *left {
+                *left = 0;
+                return Ok(None);
+            }
+            *left -= inflated;
+            Ok(Some(text))
+        };
         for name in ["footnotes.xml", "endnotes.xml"] {
-            if let Some(text) = pkg.part(&format!("{dir}/{name}"))? {
-                let doc = parse_xml(&text)?;
-                let real =
-                    elements(doc.root_element()).any(|n| attr(n, "type").is_none() && has_text(n));
-                if real {
-                    self.warnings.note(NOTES);
-                }
+            if let Some(text) = side_part(pkg, &format!("{dir}/{name}"), &mut left)?
+                && let Ok(doc) = parse_xml(&text)
+                && elements(doc.root_element()).any(|n| attr(n, "type").is_none() && has_text(n))
+            {
+                self.warnings.note(NOTES);
             }
         }
-        if let Some(text) = pkg.part(&format!("{dir}/comments.xml"))? {
-            let doc = parse_xml(&text)?;
-            if elements(doc.root_element()).any(|n| n.tag_name().name() == "comment") {
-                self.warnings.note(COMMENTS);
-            }
+        if let Some(text) = side_part(pkg, &format!("{dir}/comments.xml"), &mut left)?
+            && let Ok(doc) = parse_xml(&text)
+            && elements(doc.root_element()).any(|n| n.tag_name().name() == "comment")
+        {
+            self.warnings.note(COMMENTS);
         }
         let side: Vec<String> = pkg
             .names_under(&format!("{dir}/"))
@@ -428,28 +454,13 @@ impl Reader {
                 (file.starts_with("header") || file.starts_with("footer")) && file.ends_with(".xml")
             })
             .collect();
-        let mut left = MAX_SIDE_BYTES;
         for name in side {
-            let Some(size) = pkg.declared_size(&name) else {
-                continue;
-            };
-            if size > MAX_SIDE_PART_BYTES || size > left {
-                continue;
+            if left == 0 {
+                break;
             }
-            left -= size;
-            // A side part that cannot be read is not the body's problem;
-            // only the deadline is.
-            let text = match pkg.part(&name) {
-                Ok(Some(text)) => text,
-                Ok(None) => continue,
-                Err(OfficeError::TimedOut(secs)) => return Err(OfficeError::TimedOut(secs)),
-                // One that inflates past the part cap has lied about its
-                // size and ends the scan: the bound is on bytes inflated,
-                // and it just spent them.
-                Err(OfficeError::TooLarge(_)) => break,
-                Err(_) => continue,
-            };
-            if parse_xml(&text).is_ok_and(|doc| has_text(doc.root_element())) {
+            if let Some(text) = side_part(pkg, &name, &mut left)?
+                && parse_xml(&text).is_ok_and(|doc| has_text(doc.root_element()))
+            {
                 self.warnings.note(HEADERS);
                 break;
             }
@@ -688,22 +699,44 @@ mod tests {
         assert_eq!(d.blocks.len(), 1);
         assert!(d.warnings.as_slice().is_empty());
 
-        // A side part that declares a hundred bytes and inflates past
-        // the part cap ends the scan at once instead of costing the
-        // whole deadline part after part (fourth review): the part
-        // after it, which holds text, is never opened.
-        let liar = " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize);
-        let mut bytes = testkit::docx(
-            "<w:p><w:r><w:t>body</w:t></w:r></w:p>",
-            &[("word/header1.xml", &liar), ("word/header2.xml", text)],
-        );
-        lie_about_size(&mut bytes, "word/header1.xml", 100);
+        // Side parts that declare a hundred bytes and inflate to a few
+        // megabytes each: the bound is on the bytes actually inflated,
+        // so the scan stops after a few of them instead of running to
+        // the deadline (fifth review). The text in the last part is
+        // never reached; the body reads at once.
+        let big = " ".repeat(4 * 1024 * 1024);
+        let names: Vec<String> = (1..=20).map(|i| format!("word/header{i:03}.xml")).collect();
+        let mut parts: Vec<(&str, &str)> =
+            names.iter().map(|n| (n.as_str(), big.as_str())).collect();
+        parts.last_mut().unwrap().1 = text;
+        let mut bytes = testkit::docx("<w:p><w:r><w:t>body</w:t></w:r></w:p>", &parts);
+        for name in &names {
+            lie_about_size(&mut bytes, name, 100);
+        }
         let dir = tempfile::TempDir::new().unwrap();
-        let path = testkit::write(dir.path(), "liar.docx", &bytes);
+        let path = testkit::write(dir.path(), "sidebomb.docx", &bytes);
+        let started = std::time::Instant::now();
         let mut pkg = Package::open(&path, Deadline::none()).unwrap();
-        assert_eq!(pkg.declared_size("word/header1.xml"), Some(100));
         let (_, main) = pkg.office_kind().unwrap().unwrap();
         let d = read(&mut pkg, &main).unwrap();
+        assert_eq!(d.blocks.len(), 1);
+        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+
+        // A footnotes part too large to read is not the body's problem
+        // either (fifth review: it refused the whole document).
+        let huge_notes = format!(
+            r#"<?xml version="1.0"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{}</w:footnotes>"#,
+            " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize)
+        );
+        let d = read_docx(
+            "<w:p><w:r><w:t>body</w:t></w:r></w:p>",
+            &[("word/footnotes.xml", &huge_notes)],
+        );
         assert_eq!(d.blocks.len(), 1);
         assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
 

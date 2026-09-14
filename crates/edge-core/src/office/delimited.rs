@@ -2,11 +2,12 @@
 //! the file rather than assumed from its name. Rows stream one at a
 //! time, so a large export costs the reader one row of memory, not the
 //! whole file. The encoding is settled first by one pass over every
-//! byte that counts the evidence on both sides: a sample cannot tell
+//! byte that weighs the evidence on both sides: a sample cannot tell
 //! UTF-8 from a file that turns Windows-1252 on row nine hundred, one
 //! stray byte must not turn a UTF-8 file into Windows-1252, and one
 //! accidental byte pair that happens to be UTF-8 must not turn a
-//! Windows-1252 file into UTF-8. The majority decides.
+//! Windows-1252 file into UTF-8. The reading that explains more of the
+//! file's non-ASCII bytes wins.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -47,25 +48,27 @@ enum Decoder {
     Windows1252,
 }
 
-/// What one pass over the file's bytes found.
+/// What one pass over the file's bytes found: how many non-ASCII bytes
+/// each reading explains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Utf8Scan {
-    /// Byte sequences that are not UTF-8.
-    invalid: usize,
-    /// Valid multibyte UTF-8 characters.
-    multibyte: usize,
+    /// Bytes in sequences that are not UTF-8.
+    invalid_bytes: usize,
+    /// Bytes in valid multibyte UTF-8 characters.
+    utf8_bytes: usize,
 }
 
 impl Utf8Scan {
-    /// The majority decides. No bad bytes is UTF-8. Otherwise a UTF-8
-    /// file with strays has far more real characters than bad
-    /// sequences, and a Windows-1252 file has far more bad sequences
-    /// (every accent) than accidental characters (an accent beside a
-    /// non-breaking space now and then). A tie is read as UTF-8.
+    /// The reading that explains more of the non-ASCII bytes wins. No
+    /// bad bytes is UTF-8. An accented character is two or three bytes
+    /// of evidence for UTF-8; a stray is one byte against it. A UTF-8
+    /// file with strays has far more of the first; a Windows-1252 file
+    /// has an accent (one bad byte) in every name and an accidental
+    /// UTF-8 character only now and then. A tie is read as UTF-8.
     fn decoder(self) -> Decoder {
-        if self.invalid == 0 {
+        if self.invalid_bytes == 0 {
             Decoder::Utf8
-        } else if self.multibyte >= self.invalid {
+        } else if self.utf8_bytes >= self.invalid_bytes {
             Decoder::Utf8Lossy
         } else {
             Decoder::Windows1252
@@ -168,11 +171,7 @@ impl Reader {
 
     /// The next row, or `None` at the end of the file.
     pub fn next_row(&mut self) -> Result<Option<Vec<String>>, OfficeError> {
-        let more = self
-            .csv
-            .read_byte_record(&mut self.record)
-            .map_err(|e| OfficeError::Unreadable(format!("malformed rows ({e})")))?;
-        if !more {
+        if !self.skip_row()? {
             return Ok(None);
         }
         let row = self
@@ -213,28 +212,24 @@ fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
-/// One pass over every byte, in chunks: counts the sequences that are
-/// not UTF-8 and the real multibyte characters. A character cut by a
-/// chunk boundary is carried into the next chunk; one cut by the end of
-/// the file counts as invalid. A cursor moves through each chunk, so a
-/// chunk full of bad bytes costs one pass, not one pass per byte.
+/// One pass over every byte, in chunks: counts the bytes in sequences
+/// that are not UTF-8 and the bytes in real multibyte characters. A
+/// character cut by a chunk boundary is carried into the next chunk;
+/// one cut by the end of the file counts as invalid. A cursor moves
+/// through each chunk, so a chunk full of bad bytes costs one pass.
 fn scan_utf8(r: &mut impl Read) -> std::io::Result<Utf8Scan> {
     let mut buf = vec![0u8; SAMPLE_BYTES];
     let mut carry: Vec<u8> = Vec::new();
     let mut scan = Utf8Scan::default();
     let count = |scan: &mut Utf8Scan, valid: &[u8]| {
         if !valid.is_ascii() {
-            scan.multibyte += std::str::from_utf8(valid)
-                .map(|t| t.chars().filter(|c| !c.is_ascii()).count())
-                .unwrap_or(0);
+            scan.utf8_bytes += valid.iter().filter(|b| !b.is_ascii()).count();
         }
     };
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
-            if !carry.is_empty() {
-                scan.invalid += 1;
-            }
+            scan.invalid_bytes += carry.len();
             return Ok(scan);
         }
         carry.extend_from_slice(&buf[..n]);
@@ -251,7 +246,7 @@ fn scan_utf8(r: &mut impl Read) -> std::io::Result<Utf8Scan> {
                     count(&mut scan, &carry[pos..pos + valid]);
                     match e.error_len() {
                         Some(bad) => {
-                            scan.invalid += 1;
+                            scan.invalid_bytes += bad;
                             pos += valid + bad;
                         }
                         None => {
@@ -383,22 +378,39 @@ mod tests {
         let french: Vec<u8> =
             b"Soci\xE9t\xE9 G\xE9n\xE9rale;1\xA0234,56;\xAB\xA0caf\xE9\xA0\xBB\n".to_vec();
         let scan = scan_utf8(&mut &french[..]).unwrap();
-        assert_eq!((scan.invalid, scan.multibyte), (7, 1));
+        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (7, 3));
         let d = parse(&french).unwrap();
         assert_eq!(d.rows[0][0], "Société Générale");
         assert_eq!(d.rows[0][2], "«\u{A0}café\u{A0}»");
         assert_eq!(d.warnings.as_slice(), &[NOT_UTF8]);
 
+        // The fifth reviewer's export: six accented names in UTF-8 and
+        // seven rows carrying a stray byte. Counted one for one the
+        // strays won; counted by bytes the accents do, as they should.
+        let mut mixed: Vec<u8> = b"name,city\n".to_vec();
+        for name in ["José,Zürich\n", "René,Genève\n", "Noël,Liège\n"] {
+            mixed.extend_from_slice(name.as_bytes());
+        }
+        for _ in 0..7 {
+            mixed.extend_from_slice(b"legacy\xE9,x\n");
+        }
+        let scan = scan_utf8(&mut &mixed[..]).unwrap();
+        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (7, 12));
+        let d = parse(&mixed).unwrap();
+        assert_eq!(d.rows[1], vec!["José", "Zürich"]);
+        assert_eq!(d.rows[4], vec!["legacy\u{FFFD}", "x"]);
+        assert_eq!(d.warnings.as_slice(), &[REPLACED]);
+
         // The counts themselves, and a run of bad bytes that is neither
         // a loop nor slow.
         let scan = scan_utf8(&mut &b"a\xE9b\xE9c\xC3"[..]).unwrap();
-        assert_eq!((scan.invalid, scan.multibyte), (3, 0));
+        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (3, 0));
         let scan = scan_utf8(&mut "é".as_bytes()).unwrap();
-        assert_eq!((scan.invalid, scan.multibyte), (0, 1));
+        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (0, 2));
         let junk = vec![0xE9u8; 4 * 1024 * 1024];
         let started = std::time::Instant::now();
         let scan = scan_utf8(&mut &junk[..]).unwrap();
-        assert_eq!(scan.invalid, junk.len());
+        assert_eq!(scan.invalid_bytes, junk.len());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "{:?}",

@@ -349,19 +349,22 @@ impl<'r> Reply<'r> {
         let reserved = self.used + chars(sep) + piece.entry_cost + CUT_FIELD_CHARS;
         let mut room = self.limit.saturating_sub(reserved);
         // The cap a call needs to return this piece whole and as much
-        // again; the largest cap when even that is not enough, unless
-        // this call is at the largest cap already.
+        // again, or the largest cap when even that is not enough. A lead
+        // longer than the largest cap is never asked for again: it shows
+        // its first part so what it leads still follows. Neither is a
+        // piece that would not fit even at the largest cap when this
+        // call is there already.
         let larger_cap = if needed <= MAX_MAX_CHARS {
             Some(((needed * 2).div_ceil(1000) * 1000).min(MAX_MAX_CHARS))
-        } else if self.limit < MAX_MAX_CHARS {
-            Some(MAX_MAX_CHARS)
-        } else {
+        } else if piece.lead || self.limit == MAX_MAX_CHARS {
             None
+        } else {
+            Some(MAX_MAX_CHARS)
         };
+        // Say which it is: the piece alone is too long, or it does not
+        // fit beside what leads it (a sheet list, a header row).
+        let alone = chars(&piece.text) + piece.entry_cost + CUT_FIELD_CHARS;
         if let Some(cap) = larger_cap {
-            // Say which it is: the piece alone is too long, or it does
-            // not fit beside what leads it (a sheet list, a header row).
-            let alone = chars(&piece.text) + piece.entry_cost + CUT_FIELD_CHARS;
             self.warnings.note(if alone > self.limit {
                 format!(
                     "{} is longer than max_chars and was cut; `continue` asks for it again with max_chars {cap}.",
@@ -379,10 +382,17 @@ impl<'r> Reply<'r> {
             if piece.lead {
                 room = room.min(LONG_LEAD_CHARS);
             }
-            self.warnings.note(format!(
-                "{} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned.",
-                piece.label
-            ));
+            self.warnings.note(if alone > MAX_MAX_CHARS {
+                format!(
+                    "{} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned.",
+                    piece.label
+                )
+            } else {
+                format!(
+                    "{} does not fit within the largest max_chars ({MAX_MAX_CHARS}) together with what leads it and was cut; the rest cannot be returned.",
+                    piece.label
+                )
+            });
         }
         let shown = char_prefix(&piece.text, room);
         self.content.push_str(sep);
@@ -392,6 +402,11 @@ impl<'r> Reply<'r> {
         Landed::Cut {
             shown: chars(shown),
         }
+    }
+
+    /// Whether the reply is complete: nothing more will land.
+    fn complete(&self) -> bool {
+        self.done
     }
 
     /// The reply's fixed fields; the format adds its own beside them.
@@ -639,6 +654,12 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
     let mut any_formula = false;
     let mut read_cells = false;
     let mut skipped: Vec<String> = Vec::new();
+    // A reply the sheet list already completed reads no sheet.
+    let selected: Vec<&SheetInfo> = if reply.complete() {
+        Vec::new()
+    } else {
+        selected
+    };
     for (i, info) in selected.iter().enumerate() {
         let from_row = first_row(i);
         let sheet = match book
@@ -876,7 +897,8 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         shown += usize::from(landed(outcome));
     }
     let mut n = 1usize;
-    let mut wider = false;
+    let mut wider = 0usize;
+    let mut data_rows = 0usize;
     let mut reading = true;
     loop {
         if !reading {
@@ -902,7 +924,8 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         if n < start_row {
             continue;
         }
-        wider |= row.len() > width;
+        data_rows += 1;
+        wider += usize::from(row.len() > width);
         let outcome = reply.offer(Piece {
             position: at(&[("from", json!(n))]),
             text: pipe_row(&row, width.max(row.len())),
@@ -914,10 +937,14 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         shown += usize::from(landed(outcome));
         reading = outcome != Landed::Stopped;
     }
-    if wider {
+    if wider > 0 && wider == data_rows {
         reader.warnings.note(
-            "Some rows have more columns than the first row; the first row may be a title rather than the header.",
+            "Every row has more columns than the first row; the first row may be a title rather than the header.",
         );
+    } else if wider > 0 {
+        reader
+            .warnings
+            .note("Some rows have more columns than the first row.");
     }
     reply.warnings.extend(reader.warnings.clone());
     let mut v = reply.finish(Format::Csv);
@@ -1292,17 +1319,17 @@ mod tests {
             "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{clause}</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>first body row</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>second body row</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>after the table</w:t></w:r></w:p>"
         );
         let path = testkit::write(grant.path(), "clause.docx", &testkit::docx(&body, &[]));
-        let tool = ReadDocument::default();
-        let c = ctx(&grant);
-        // At the default cap the reply first points at the largest cap.
-        let first = run(&tool, &c, json!({"path": path.to_string_lossy()}))
-            .await
-            .unwrap();
-        assert_eq!(first["continue"]["max_chars"], MAX_MAX_CHARS);
-        assert_eq!(first["continue"]["from"], 1);
-        // At the largest cap the header is shown in part and the rows
-        // follow.
-        let v = run(&tool, &c, first["continue"].clone()).await.unwrap();
+        // At the default cap: the header shows its first part and the
+        // rows follow in the same reply (fifth review: the clamp had
+        // moved to the largest cap only, and the header filled the
+        // reply).
+        let v = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
         let content = v["content"].as_str().unwrap();
         assert!(
             content.contains("| first body row |"),
@@ -1709,7 +1736,7 @@ mod tests {
         assert_eq!(
             v["warnings"],
             json!([
-                "Some rows have more columns than the first row; the first row may be a title rather than the header."
+                "Every row has more columns than the first row; the first row may be a title rather than the header."
             ])
         );
 
@@ -1721,6 +1748,12 @@ mod tests {
         assert_eq!(
             v["content"],
             "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |  |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |"
+        );
+        // One trailing comma does not cast doubt on the header (fifth
+        // review).
+        assert_eq!(
+            v["warnings"],
+            json!(["Some rows have more columns than the first row."])
         );
 
         let statement = testkit::write(

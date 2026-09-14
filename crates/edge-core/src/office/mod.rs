@@ -357,14 +357,6 @@ fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     file.seek(SeekFrom::Start(len - tail_len))
         .and_then(|_| file.read_exact(&mut tail))
         .map_err(io)?;
-    let pos = tail
-        .windows(SIGNATURE.len())
-        .rposition(|w| w == SIGNATURE)
-        .ok_or_else(|| damaged("no end record"))?;
-    let record = &tail[pos..];
-    if record.len() < RECORD {
-        return Err(damaged("short end record"));
-    }
     let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
     let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
     let u64_at = |b: &[u8], at: usize| {
@@ -383,10 +375,36 @@ fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
             Ok(())
         }
     };
-    let zip64 = u16_at(record, 8) == u16::MAX
-        || u16_at(record, 10) == u16::MAX
-        || u32_at(record, 12) == u32::MAX
-        || u32_at(record, 16) == u32::MAX;
+    // The record the zip crate will use: the last one in the file whose
+    // directory lies before it. A decoy planted in a real record's
+    // comment fails that test and the crate moves on to the real one,
+    // so the count checked must come from the same record.
+    let mut search_end = tail.len();
+    let (pos, zip64) = loop {
+        let Some(pos) = tail[..search_end]
+            .windows(SIGNATURE.len())
+            .rposition(|w| w == SIGNATURE)
+        else {
+            return Err(damaged("no end record"));
+        };
+        let record = &tail[pos..];
+        if record.len() >= RECORD {
+            let record_at = len - tail_len + pos as u64;
+            let zip64 = u16_at(record, 8) == u16::MAX
+                || u16_at(record, 10) == u16::MAX
+                || u32_at(record, 12) == u32::MAX
+                || u32_at(record, 16) == u32::MAX;
+            let directory_end = (u32_at(record, 16) as u64).checked_add(u32_at(record, 12) as u64);
+            if zip64 || directory_end.is_some_and(|end| end <= record_at) {
+                break (pos, zip64);
+            }
+        }
+        if pos == 0 {
+            return Err(damaged("no end record"));
+        }
+        search_end = pos;
+    };
+    let record = &tail[pos..];
     if !zip64 {
         directory_cap(u32_at(record, 12) as u64)?;
         return Ok(u16_at(record, 10) as u64);
@@ -396,30 +414,40 @@ fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     }
     let locator_at = len - tail_len + (pos - LOCATOR_LEN) as u64;
     let at = u64_at(&tail[pos - LOCATOR_LEN..pos], 8);
-    if at
-        .checked_add(ZIP64_RECORD_LEN as u64)
-        .is_none_or(|end| end > len)
-    {
+    if at >= locator_at {
         return Err(damaged("ZIP64 record out of range"));
     }
-    let mut zip64_record = [0u8; ZIP64_RECORD_LEN];
+    // The same record the zip crate will read: from the declared offset
+    // it tries every record whose own size field carries it exactly up
+    // to the locator. The search is bounded; a record further off than
+    // this is not one a writer left.
+    const SEARCH_BYTES: u64 = 64 * 1024;
+    let window_len = (locator_at - at).min(SEARCH_BYTES) as usize;
+    let mut window = vec![0u8; window_len];
     file.seek(SeekFrom::Start(at))
-        .and_then(|_| file.read_exact(&mut zip64_record))
+        .and_then(|_| file.read_exact(&mut window))
         .map_err(io)?;
-    // The same record the zip crate will read: it demands that the
-    // record's own size field carries it exactly up to the locator,
-    // and looks elsewhere otherwise. Anything else is refused here, so
-    // the count checked is the count the archive is built from.
-    let size = u64_at(&zip64_record, 4);
-    if zip64_record[..4] != ZIP64_RECORD
-        || size
+    let mut found = None;
+    for c in 0..window_len.saturating_sub(ZIP64_RECORD_LEN - 1) {
+        if window[c..c + 4] != ZIP64_RECORD {
+            continue;
+        }
+        let candidate = &window[c..c + ZIP64_RECORD_LEN];
+        let size = u64_at(candidate, 4);
+        if size
             .checked_add(12)
-            .is_none_or(|end| at.checked_add(end) != Some(locator_at))
-    {
-        return Err(damaged("ZIP64 record does not lead to its locator"));
+            .and_then(|end| (at + c as u64).checked_add(end))
+            == Some(locator_at)
+        {
+            found = Some(candidate);
+            break;
+        }
     }
-    directory_cap(u64_at(&zip64_record, 40))?;
-    Ok(u64_at(&zip64_record, 32))
+    let Some(zip64_record) = found else {
+        return Err(damaged("no ZIP64 record leads to its locator"));
+    };
+    directory_cap(u64_at(zip64_record, 40))?;
+    Ok(u64_at(zip64_record, 32))
 }
 
 fn part_too_large(name: &str) -> String {
@@ -848,6 +876,52 @@ mod tests {
                 .to_string(),
             "is too large to read: its part directory is 40 MB and the limit is 16 MB"
         );
+        // Stray signature bytes at the declared offset with the real
+        // record a little further on: found by searching forward, as
+        // the zip crate does (fifth review).
+        let mut padded = small.clone();
+        let record = padded
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4B, 0x06, 0x06])
+            .unwrap();
+        let junk = [0x50, 0x4B, 0x06, 0x06, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9];
+        padded.splice(record..record, junk);
+        let mut file = std::fs::File::open(&path).unwrap();
+        drop(file);
+        let path3 = dir.path().join("padded.docx");
+        std::fs::write(&path3, &padded).unwrap();
+        file = std::fs::File::open(&path3).unwrap();
+        assert_eq!(entry_count(&mut file, padded.len() as u64).unwrap(), 5);
+
+        // A decoy classic end record planted in the real record's
+        // comment: the zip crate skips it (its directory does not lie
+        // before it) and builds from the real one, so the cap must be
+        // checked on the real one too (fifth review).
+        let mut planted = ok.clone();
+        let eocd = planted
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
+            .unwrap();
+        planted[eocd + 10..eocd + 12].copy_from_slice(&20_000u16.to_le_bytes());
+        planted[eocd + 20..eocd + 22].copy_from_slice(&22u16.to_le_bytes());
+        let mut decoy = vec![0x50, 0x4B, 0x05, 0x06];
+        decoy.extend_from_slice(&[0u8; 4]);
+        decoy.extend_from_slice(&1u16.to_le_bytes());
+        decoy.extend_from_slice(&1u16.to_le_bytes());
+        decoy.extend_from_slice(&0u32.to_le_bytes());
+        decoy.extend_from_slice(&0x7FFF_FFFFu32.to_le_bytes());
+        decoy.extend_from_slice(&0u16.to_le_bytes());
+        planted.extend_from_slice(&decoy);
+        let path4 = dir.path().join("planted.docx");
+        std::fs::write(&path4, &planted).unwrap();
+        assert_eq!(
+            Package::open(&path4, Deadline::none())
+                .err()
+                .unwrap()
+                .to_string(),
+            "is too large to read: it lists 20000 parts and the limit is 10000"
+        );
+
         // A marker with no ZIP64 record behind it: damaged, not a panic.
         let mut bare = ok.clone();
         let eocd = bare
