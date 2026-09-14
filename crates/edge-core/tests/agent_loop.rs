@@ -89,6 +89,7 @@ impl Harness {
                     vec![grant.path().to_path_buf()],
                 )),
                 tmp_dir: store.data_root().tmp_dir(),
+                pdf: Arc::new(edge_core::office::pdf::NoPdf),
             },
             PermissionGate::new(mode),
             RuntimeConfig {
@@ -188,6 +189,7 @@ impl Harness {
                     vec![self.grant.path().to_path_buf()],
                 )),
                 tmp_dir: self.store.data_root().tmp_dir(),
+                pdf: Arc::new(edge_core::office::pdf::NoPdf),
             },
             PermissionGate::new(mode),
             config,
@@ -2770,6 +2772,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
                 vec![grant.path().to_path_buf()],
             )),
             tmp_dir: store.data_root().tmp_dir(),
+            pdf: Arc::new(edge_core::office::pdf::NoPdf),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
         RuntimeConfig {
@@ -7411,6 +7414,7 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
                 vec![grant.clone()],
             )),
             tmp_dir: store.data_root().tmp_dir(),
+            pdf: Arc::new(edge_core::office::pdf::NoPdf),
         },
         PermissionGate::new(PermissionMode::AskToMakeChanges),
         RuntimeConfig {

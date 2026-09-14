@@ -19,7 +19,9 @@ edge-core = { path = "../crates/edge-core" }
 keyring.workspace = true
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSDictionary", "NSError", "NSObject", "NSString"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSDictionary", "NSError", "NSObject", "NSString", "NSURL"] }
+# PDF reading through Apple's PDFKit; pinned exact like the document crates.
+objc2-pdf-kit = { version = "=0.3.2", features = ["PDFDocument", "PDFPage"] }
 objc2-user-notifications = { version = "0.3", features = [
     "block2",
     "UNNotification",

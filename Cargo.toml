@@ -36,6 +36,17 @@ trash = "5"
 ts-rs = "12"
 ulid = { version = "1", features = ["serde"] }
 walkdir = "2"
+# Document reading (M4). Pinned exact on purpose: these crates sit on the
+# path that opens files the user did not write, so every update is read
+# before it is taken. zip carries only the deflate codec — an Office
+# package uses nothing else, and the other codecs are more code in the
+# way of an untrusted file.
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
+# The inflater under zip, on its pure-Rust backend (miniz_oxide, which the
+# standard library itself uses); named here because zip leaves the choice open.
+flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }
+roxmltree = "=0.21.1"
+csv = "=1.4.0"
 
 # dev/test
 axum = "0.8"

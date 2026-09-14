@@ -349,6 +349,7 @@ mod tests {
                 vec![tmp.path().to_path_buf()],
             )),
             tmp_dir: tmp.path().join("tmp"),
+            pdf: Arc::new(crate::office::pdf::NoPdf),
         };
         (tmp, ctx)
     }

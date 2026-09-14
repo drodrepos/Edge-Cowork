@@ -531,6 +531,7 @@ mod tests {
                 vec![grant.path().to_path_buf()],
             )),
             tmp_dir: tmp.path().to_path_buf(),
+            pdf: Arc::new(crate::office::pdf::NoPdf),
         };
         Fx {
             grant,
@@ -731,6 +732,7 @@ mod tests {
             trasher: Arc::new(MockTrasher::new(grantless.path().join("g"))),
             backup: Arc::new(BackupStore::new(session.path().to_path_buf(), vec![])),
             tmp_dir: grantless.path().to_path_buf(),
+            pdf: Arc::new(crate::office::pdf::NoPdf),
         };
         let err = RunCommand
             .execute(json!({"command": "echo hi"}), &ctx, &ExecOpts::default())

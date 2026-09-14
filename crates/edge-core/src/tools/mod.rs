@@ -4,6 +4,7 @@
 //! [`PathGuard`]; tool failures become structured error results the model
 //! can read — they never abort the run.
 
+pub mod document;
 pub mod fs;
 pub mod interaction;
 pub mod shell;
@@ -17,6 +18,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use thiserror::Error;
 
+use crate::office::pdf::PdfReader;
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
 use crate::sandbox::backup::BackupStore;
@@ -61,6 +63,9 @@ pub struct ToolCtx {
     /// App-owned scratch space; shell commands get it as TMPDIR so their
     /// temp files stay inside the sandbox's writable set.
     pub tmp_dir: std::path::PathBuf,
+    /// The platform's PDF reader, supplied by the shell; the engine has
+    /// no PDF parser of its own.
+    pub pdf: Arc<dyn PdfReader>,
 }
 
 /// Per-execution options the *runtime* decides — never the model.
@@ -222,6 +227,7 @@ impl ToolRegistry {
     pub fn standard() -> Self {
         let mut r = Self::new();
         r.register(Arc::new(fs::ReadFile));
+        r.register(Arc::new(document::ReadDocument::default()));
         r.register(Arc::new(fs::WriteFile));
         r.register(Arc::new(fs::EditFile));
         r.register(Arc::new(fs::ListDir));

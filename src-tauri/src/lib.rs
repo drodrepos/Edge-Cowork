@@ -5,6 +5,7 @@
 mod appearance;
 mod commands;
 mod notify;
+mod pdf;
 mod state;
 
 use state::AppState;

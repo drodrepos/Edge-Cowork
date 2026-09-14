@@ -7,6 +7,7 @@ pub mod agent;
 pub mod digest;
 pub mod http;
 pub mod keychain;
+pub mod office;
 pub mod permission;
 pub mod protocol;
 pub mod provider;

@@ -111,8 +111,13 @@ impl Tool for ReadFile {
     ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
         let path = ctx.guard.resolve(raw)?;
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
+        let text = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::InvalidData => ToolError::Failed(format!(
+                "{} is not a plain-text file; for a Word, Excel, PowerPoint, PDF, or CSV file use read_document",
+                display_name(raw)
+            )),
+            _ => ToolError::Io(format!("{raw}: {e}")),
+        })?;
         let offset = opt_u64(&args, "offset").unwrap_or(1).max(1) as usize;
         let limit = opt_u64(&args, "limit").unwrap_or(DEFAULT_READ_LIMIT) as usize;
         let total = text.lines().count();
@@ -1166,6 +1171,7 @@ mod tests {
                 vec![grant.path().to_path_buf()],
             )),
             tmp_dir: backups.path().join("tmp"),
+            pdf: Arc::new(crate::office::pdf::NoPdf),
         };
         Fx {
             grant,
@@ -2309,6 +2315,36 @@ mod tests {
         assert!(!f.grant.path().join("proj/backup/backup").exists());
     }
 
+    #[tokio::test]
+    async fn a_binary_file_points_read_file_at_read_document() {
+        let grant = TempDir::new().unwrap();
+        let path = grant.path().join("report.docx");
+        std::fs::write(&path, [0x50, 0x4B, 0x03, 0x04, 0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        let ctx = ToolCtx {
+            guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
+            trasher: Arc::new(MockTrasher::new(grant.path().join("graveyard"))),
+            backup: Arc::new(crate::sandbox::backup::BackupStore::new(
+                grant.path().join("backups"),
+                vec![grant.path().to_path_buf()],
+            )),
+            tmp_dir: grant.path().join("tmp"),
+            pdf: Arc::new(crate::office::pdf::NoPdf),
+        };
+        let err = ReadFile
+            .execute(
+                json!({"path": path.to_string_lossy()}),
+                &ctx,
+                &ExecOpts::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "report.docx is not a plain-text file; for a Word, Excel, PowerPoint, PDF, or CSV file use read_document"
+        );
+        assert_eq!(err.to_result_value()["error"]["type"], "failed");
+    }
+
     #[test]
     fn registry_exposes_standard_set_in_stable_order() {
         let r = crate::tools::ToolRegistry::standard();
@@ -2317,6 +2353,7 @@ mod tests {
             names,
             vec![
                 "read_file",
+                "read_document",
                 "write_file",
                 "edit_file",
                 "list_dir",
@@ -2329,7 +2366,7 @@ mod tests {
                 "update_plan"
             ]
         );
-        assert_eq!(r.defs().len(), 11);
+        assert_eq!(r.defs().len(), 12);
         assert!(r.get("read_file").is_some());
         assert!(r.get("nonexistent").is_none());
     }

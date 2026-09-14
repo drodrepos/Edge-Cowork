@@ -1,0 +1,583 @@
+//! Word documents: the body as numbered blocks — paragraphs with the
+//! style they carry, and tables — plus a markdown line for each.
+//!
+//! Numbers count body blocks in order, paragraphs and tables alike, so a
+//! number is an address in the document and stays one when a table sits
+//! between two paragraphs.
+
+use std::collections::HashMap;
+
+use roxmltree::Node;
+
+use super::{OfficeError, Package, Warnings, attr, child, elements, markdown_table, parse_xml};
+
+pub const IMAGES: &str = "Images are not extracted.";
+pub const TRACKED: &str =
+    "The document has tracked changes: deleted text is left out and inserted text is included.";
+pub const EQUATIONS: &str = "Equations are not extracted.";
+pub const NOTES: &str = "Footnotes and endnotes are not included.";
+pub const COMMENTS: &str = "Comments are not included.";
+pub const HEADERS: &str = "Headers and footers are not included.";
+pub const EMBEDDED: &str = "Content embedded from another file is not included.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Docx {
+    pub blocks: Vec<Block>,
+    pub warnings: Warnings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Paragraph(Paragraph),
+    Table(Table),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paragraph {
+    pub n: usize,
+    /// The paragraph style's name as the document names it ("Heading 1",
+    /// "List Paragraph"); `None` for the default style.
+    pub style: Option<String>,
+    /// Outline level 1–9 when the style is a heading, or the Title.
+    pub heading: Option<u8>,
+    pub list: Option<ListItem>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListItem {
+    pub level: usize,
+    pub ordered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table {
+    pub n: usize,
+    pub rows: Vec<Vec<String>>,
+}
+
+impl Block {
+    pub fn n(&self) -> usize {
+        match self {
+            Block::Paragraph(p) => p.n,
+            Block::Table(t) => t.n,
+        }
+    }
+
+    pub fn is_list_item(&self) -> bool {
+        matches!(self, Block::Paragraph(p) if p.list.is_some())
+    }
+
+    /// The block as markdown, without a trailing newline.
+    pub fn markdown(&self) -> String {
+        match self {
+            Block::Table(t) => markdown_table(&t.rows).trim_end().to_string(),
+            Block::Paragraph(p) => {
+                if let Some(level) = p.heading {
+                    format!("{} {}", "#".repeat(level as usize), p.text)
+                } else if let Some(item) = p.list {
+                    format!(
+                        "{}{} {}",
+                        "  ".repeat(item.level),
+                        if item.ordered { "1." } else { "-" },
+                        p.text
+                    )
+                } else {
+                    p.text.clone()
+                }
+            }
+        }
+    }
+}
+
+/// What goes between two rendered blocks: list items sit on adjacent
+/// lines, everything else is its own paragraph.
+pub fn separator(prev: &Block, next: &Block) -> &'static str {
+    if prev.is_list_item() && next.is_list_item() {
+        "\n"
+    } else {
+        "\n\n"
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct Style {
+    name: String,
+    based_on: Option<String>,
+    outline: Option<u8>,
+    num: Option<(String, usize)>,
+}
+
+struct Reader {
+    styles: HashMap<String, Style>,
+    /// numId → abstractNumId
+    nums: HashMap<String, String>,
+    /// abstractNumId → ilvl → numFmt
+    formats: HashMap<String, HashMap<usize, String>>,
+    warnings: Warnings,
+    next: usize,
+}
+
+pub fn read(pkg: &mut Package, main_part: &str) -> Result<Docx, OfficeError> {
+    let dir = main_part.rsplit_once('/').map(|(d, _)| d).unwrap_or("word");
+    let mut reader = Reader {
+        styles: HashMap::new(),
+        nums: HashMap::new(),
+        formats: HashMap::new(),
+        warnings: Warnings::default(),
+        next: 0,
+    };
+    if let Some(text) = pkg.part(&format!("{dir}/styles.xml"))? {
+        reader.load_styles(&text)?;
+    }
+    if let Some(text) = pkg.part(&format!("{dir}/numbering.xml"))? {
+        reader.load_numbering(&text)?;
+    }
+    let text = pkg
+        .part(main_part)?
+        .ok_or_else(|| OfficeError::Unreadable(format!("the part {main_part} is missing")))?;
+    let doc = parse_xml(&text)?;
+    let body = child(doc.root_element(), "body")
+        .ok_or_else(|| OfficeError::Unreadable("the document has no body".into()))?;
+    let mut blocks = Vec::new();
+    reader.walk_body(body, &mut blocks);
+    reader.note_side_parts(pkg, dir)?;
+    Ok(Docx {
+        blocks,
+        warnings: reader.warnings,
+    })
+}
+
+impl Reader {
+    fn load_styles(&mut self, text: &str) -> Result<(), OfficeError> {
+        let doc = parse_xml(text)?;
+        for style in elements(doc.root_element()).filter(|s| s.tag_name().name() == "style") {
+            if attr(style, "type").is_some_and(|t| t != "paragraph") {
+                continue;
+            }
+            let Some(id) = attr(style, "styleId") else {
+                continue;
+            };
+            let name = child(style, "name")
+                .and_then(|n| attr(n, "val"))
+                .unwrap_or(id)
+                .to_string();
+            let based_on = child(style, "basedOn")
+                .and_then(|n| attr(n, "val"))
+                .map(str::to_string);
+            let ppr = child(style, "pPr");
+            let outline = ppr
+                .and_then(|p| child(p, "outlineLvl"))
+                .and_then(|o| attr(o, "val"))
+                .and_then(|v| v.parse::<u8>().ok())
+                .map(|v| v + 1);
+            let num = ppr.and_then(|p| child(p, "numPr")).and_then(num_pr);
+            self.styles.insert(
+                id.to_string(),
+                Style {
+                    name,
+                    based_on,
+                    outline,
+                    num,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn load_numbering(&mut self, text: &str) -> Result<(), OfficeError> {
+        let doc = parse_xml(text)?;
+        for node in elements(doc.root_element()) {
+            match node.tag_name().name() {
+                "abstractNum" => {
+                    let Some(id) = attr(node, "abstractNumId") else {
+                        continue;
+                    };
+                    let mut levels = HashMap::new();
+                    for lvl in elements(node).filter(|l| l.tag_name().name() == "lvl") {
+                        let Some(ilvl) = attr(lvl, "ilvl").and_then(|v| v.parse().ok()) else {
+                            continue;
+                        };
+                        let fmt = child(lvl, "numFmt")
+                            .and_then(|f| attr(f, "val"))
+                            .unwrap_or("decimal");
+                        levels.insert(ilvl, fmt.to_string());
+                    }
+                    self.formats.insert(id.to_string(), levels);
+                }
+                "num" => {
+                    if let (Some(id), Some(abs)) = (
+                        attr(node, "numId"),
+                        child(node, "abstractNumId").and_then(|a| attr(a, "val")),
+                    ) {
+                        self.nums.insert(id.to_string(), abs.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// The style and the styles it is based on, nearest first. A style
+    /// id the styles part does not define is still what the paragraph
+    /// says about itself, so it comes back under its own id.
+    fn style_chain(&self, id: &str) -> Vec<Style> {
+        let mut out: Vec<Style> = Vec::new();
+        let mut cur = Some(id.to_string());
+        while let Some(id) = cur.take() {
+            let Some(style) = self.styles.get(&id) else {
+                if out.is_empty() {
+                    out.push(Style {
+                        name: id,
+                        ..Style::default()
+                    });
+                }
+                break;
+            };
+            if out.iter().any(|s| s.name == style.name) || out.len() > 12 {
+                break;
+            }
+            out.push(style.clone());
+            cur = style.based_on.clone();
+        }
+        out
+    }
+
+    fn list_item(&self, num_id: &str, ilvl: usize) -> Option<ListItem> {
+        if num_id == "0" {
+            return None;
+        }
+        let abs = self.nums.get(num_id)?;
+        let fmt = self.formats.get(abs)?.get(&ilvl)?;
+        match fmt.as_str() {
+            "none" => None,
+            "bullet" => Some(ListItem {
+                level: ilvl,
+                ordered: false,
+            }),
+            _ => Some(ListItem {
+                level: ilvl,
+                ordered: true,
+            }),
+        }
+    }
+
+    fn walk_body(&mut self, node: Node, blocks: &mut Vec<Block>) {
+        for c in elements(node) {
+            match c.tag_name().name() {
+                "p" => {
+                    self.next += 1;
+                    let p = self.paragraph(self.next, c);
+                    blocks.push(Block::Paragraph(p));
+                }
+                "tbl" => {
+                    self.next += 1;
+                    let rows = self.table(c);
+                    blocks.push(Block::Table(Table { n: self.next, rows }));
+                }
+                "sdt" => {
+                    if let Some(content) = child(c, "sdtContent") {
+                        self.walk_body(content, blocks);
+                    }
+                }
+                "customXml" => self.walk_body(c, blocks),
+                "altChunk" => self.warnings.note(EMBEDDED),
+                _ => {}
+            }
+        }
+    }
+
+    fn paragraph(&mut self, n: usize, p: Node) -> Paragraph {
+        let ppr = child(p, "pPr");
+        let style_id = ppr
+            .and_then(|pr| child(pr, "pStyle"))
+            .and_then(|s| attr(s, "val"));
+        let chain = style_id.map(|id| self.style_chain(id)).unwrap_or_default();
+        let style = chain.first().map(|s| s.name.clone());
+        let heading = chain
+            .iter()
+            .find_map(|s| heading_level(&s.name))
+            .or_else(|| {
+                chain
+                    .iter()
+                    .find_map(|s| s.outline)
+                    .filter(|l| (1..=9).contains(l))
+            });
+        let num = ppr
+            .and_then(|pr| child(pr, "numPr"))
+            .and_then(num_pr)
+            .or_else(|| chain.iter().find_map(|s| s.num.clone()));
+        let list = num.and_then(|(id, ilvl)| self.list_item(&id, ilvl));
+        let mut text = String::new();
+        self.runs(p, &mut text);
+        Paragraph {
+            n,
+            style,
+            heading,
+            list,
+            text,
+        }
+    }
+
+    fn runs(&mut self, node: Node, out: &mut String) {
+        for c in elements(node) {
+            match c.tag_name().name() {
+                "r" => self.run(c, out),
+                "del" | "moveFrom" => self.warnings.note(TRACKED),
+                "ins" | "moveTo" => {
+                    self.warnings.note(TRACKED);
+                    self.runs(c, out);
+                }
+                "hyperlink" | "smartTag" | "fldSimple" | "customXml" | "sdt" | "sdtContent"
+                | "dir" | "bdo" => self.runs(c, out),
+                "oMath" | "oMathPara" => self.warnings.note(EQUATIONS),
+                _ => {}
+            }
+        }
+    }
+
+    fn run(&mut self, run: Node, out: &mut String) {
+        for c in elements(run) {
+            match c.tag_name().name() {
+                "t" => out.push_str(c.text().unwrap_or("")),
+                "tab" => out.push('\t'),
+                "br" | "cr" => out.push('\n'),
+                "noBreakHyphen" => out.push('-'),
+                "drawing" | "pict" | "object" => self.warnings.note(IMAGES),
+                _ => {}
+            }
+        }
+    }
+
+    fn table(&mut self, tbl: Node) -> Vec<Vec<String>> {
+        elements(tbl)
+            .filter(|r| r.tag_name().name() == "tr")
+            .map(|row| {
+                elements(row)
+                    .filter(|c| c.tag_name().name() == "tc")
+                    .map(|cell| self.cell_text(cell))
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn cell_text(&mut self, cell: Node) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        self.cell_lines(cell, &mut lines);
+        lines.join("\n")
+    }
+
+    fn cell_lines(&mut self, node: Node, lines: &mut Vec<String>) {
+        for c in elements(node) {
+            match c.tag_name().name() {
+                "p" => {
+                    let mut text = String::new();
+                    self.runs(c, &mut text);
+                    lines.push(text);
+                }
+                "tbl" => {
+                    for row in self.table(c) {
+                        lines.push(row.join(" "));
+                    }
+                }
+                "sdt" => {
+                    if let Some(content) = child(c, "sdtContent") {
+                        self.cell_lines(content, lines);
+                    }
+                }
+                "customXml" => self.cell_lines(c, lines),
+                _ => {}
+            }
+        }
+    }
+
+    /// Parts the body does not show, noted when they hold anything.
+    fn note_side_parts(&mut self, pkg: &mut Package, dir: &str) -> Result<(), OfficeError> {
+        for name in ["footnotes.xml", "endnotes.xml"] {
+            if let Some(text) = pkg.part(&format!("{dir}/{name}"))? {
+                let doc = parse_xml(&text)?;
+                let real =
+                    elements(doc.root_element()).any(|n| attr(n, "type").is_none() && has_text(n));
+                if real {
+                    self.warnings.note(NOTES);
+                }
+            }
+        }
+        if let Some(text) = pkg.part(&format!("{dir}/comments.xml"))? {
+            let doc = parse_xml(&text)?;
+            if elements(doc.root_element()).any(|n| n.tag_name().name() == "comment") {
+                self.warnings.note(COMMENTS);
+            }
+        }
+        let side: Vec<String> = pkg
+            .names_under(&format!("{dir}/"))
+            .into_iter()
+            .filter(|n| {
+                let file = n.rsplit('/').next().unwrap_or(n);
+                (file.starts_with("header") || file.starts_with("footer")) && file.ends_with(".xml")
+            })
+            .collect();
+        for name in side {
+            if let Some(text) = pkg.part(&name)?
+                && has_text(parse_xml(&text)?.root_element())
+            {
+                self.warnings.note(HEADERS);
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn num_pr(num_pr: Node) -> Option<(String, usize)> {
+    let id = child(num_pr, "numId").and_then(|n| attr(n, "val"))?;
+    let ilvl = child(num_pr, "ilvl")
+        .and_then(|n| attr(n, "val"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    Some((id.to_string(), ilvl))
+}
+
+/// Any non-blank `t` under the node.
+fn has_text(node: Node) -> bool {
+    node.descendants()
+        .filter(|d| d.is_element() && d.tag_name().name() == "t")
+        .any(|t| t.text().is_some_and(|s| !s.trim().is_empty()))
+}
+
+/// "heading 3" and "Heading3" → 3; "Title" → 1. Word names the built-in
+/// styles this way in every language, whatever id the language gave them.
+fn heading_level(name: &str) -> Option<u8> {
+    let compact: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if compact == "title" {
+        return Some(1);
+    }
+    let level: u8 = compact.strip_prefix("heading")?.parse().ok()?;
+    (1..=9).contains(&level).then_some(level)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::office::testkit;
+
+    fn read_docx(body: &str, extra: &[(&str, &str)]) -> Docx {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = testkit::write(dir.path(), "t.docx", &testkit::docx(body, extra));
+        let mut pkg = Package::open(&path).unwrap();
+        let (format, main) = pkg.office_kind().unwrap().unwrap();
+        assert_eq!(format, super::super::Format::Docx);
+        read(&mut pkg, &main).unwrap()
+    }
+
+    #[test]
+    fn headings_lists_and_tables_come_back_numbered_in_body_order() {
+        let body = r#"
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Plan</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">First </w:t></w:r><w:r><w:t>sentence.</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>one</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>two</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>step</w:t></w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Item</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cost</w:t></w:r></w:p></w:tc></w:tr>
+<w:tr><w:tc><w:p><w:r><w:t>Rent</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>1200</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+<w:p><w:r><w:t>After.</w:t></w:r></w:p>
+<w:sectPr/>"#;
+        let d = read_docx(body, &[]);
+        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
+        assert_eq!(d.blocks.len(), 7);
+        let Block::Paragraph(h) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(
+            (h.n, h.heading, h.style.as_deref()),
+            (1, Some(1), Some("heading 1"))
+        );
+        assert_eq!(d.blocks[0].markdown(), "# Plan");
+        assert_eq!(d.blocks[1].markdown(), "First sentence.");
+        assert_eq!(d.blocks[2].markdown(), "- one");
+        assert_eq!(d.blocks[3].markdown(), "  - two");
+        assert_eq!(d.blocks[4].markdown(), "1. step");
+        let Block::Table(t) = &d.blocks[5] else {
+            panic!()
+        };
+        assert_eq!(t.n, 6);
+        assert_eq!(t.rows, vec![vec!["Item", "Cost"], vec!["Rent", "1200"]]);
+        assert_eq!(
+            d.blocks[5].markdown(),
+            "| Item | Cost |\n| --- | --- |\n| Rent | 1200 |"
+        );
+        assert_eq!(d.blocks[6].n(), 7);
+        assert_eq!(separator(&d.blocks[2], &d.blocks[3]), "\n");
+        assert_eq!(separator(&d.blocks[4], &d.blocks[5]), "\n\n");
+    }
+
+    #[test]
+    fn tracked_changes_images_and_side_parts_are_said_once() {
+        let body = r#"
+<w:p><w:r><w:t>Keep </w:t></w:r><w:del><w:r><w:delText>gone</w:delText></w:r></w:del><w:ins><w:r><w:t>added</w:t></w:r></w:ins></w:p>
+<w:p><w:r><w:drawing/></w:r><w:r><w:drawing/></w:r></w:p>
+<w:p><w:hyperlink><w:r><w:t>link text</w:t></w:r></w:hyperlink><w:r><w:tab/><w:t>tabbed</w:t><w:br/><w:t>broken</w:t></w:r></w:p>"#;
+        let footnotes = r#"<?xml version="1.0"?><w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:id="1"><w:p><w:r><w:t>A real note</w:t></w:r></w:p></w:footnote></w:footnotes>"#;
+        let header = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Confidential</w:t></w:r></w:p></w:hdr>"#;
+        let d = read_docx(
+            body,
+            &[
+                ("word/footnotes.xml", footnotes),
+                ("word/header1.xml", header),
+            ],
+        );
+        assert_eq!(d.blocks[0].markdown(), "Keep added");
+        assert_eq!(d.blocks[2].markdown(), "link text\ttabbed\nbroken");
+        assert_eq!(d.warnings.as_slice(), &[TRACKED, IMAGES, NOTES, HEADERS]);
+    }
+
+    #[test]
+    fn a_style_inherits_its_heading_and_list_from_the_style_it_is_based_on() {
+        let styles = r#"<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="MyHead"><w:name w:val="My Head"/><w:basedOn w:val="Heading2"/></w:style>
+<w:style w:type="paragraph" w:styleId="Outlined"><w:name w:val="Outlined"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>
+<w:style w:type="paragraph" w:styleId="ListBullet"><w:name w:val="List Bullet"/><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>
+<w:style w:type="character" w:styleId="Strong"><w:name w:val="Strong"/></w:style>
+</w:styles>"#;
+        let body = r#"
+<w:p><w:pPr><w:pStyle w:val="MyHead"/></w:pPr><w:r><w:t>Inherited</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Outlined"/></w:pPr><w:r><w:t>By level</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="ListBullet"/></w:pPr><w:r><w:t>styled bullet</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Missing"/></w:pPr><w:r><w:t>unknown style</w:t></w:r></w:p>"#;
+        let d = read_docx(body, &[("word/styles.xml", styles)]);
+        assert_eq!(d.blocks[0].markdown(), "## Inherited");
+        let Block::Paragraph(p) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(p.style.as_deref(), Some("My Head"));
+        assert_eq!(d.blocks[1].markdown(), "### By level");
+        assert_eq!(d.blocks[2].markdown(), "- styled bullet");
+        let Block::Paragraph(p) = &d.blocks[3] else {
+            panic!()
+        };
+        assert_eq!(
+            (p.style.as_deref(), p.heading, p.list),
+            (Some("Missing"), None, None)
+        );
+    }
+
+    #[test]
+    fn content_controls_are_walked_and_nested_tables_flatten_into_the_cell() {
+        let body = r#"
+<w:sdt><w:sdtContent><w:p><w:r><w:t>Inside control</w:t></w:r></w:p></w:sdtContent></w:sdt>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>in</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>ner</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>"#;
+        let d = read_docx(body, &[]);
+        assert_eq!(d.blocks[0].markdown(), "Inside control");
+        let Block::Table(t) = &d.blocks[1] else {
+            panic!()
+        };
+        assert_eq!(t.rows, vec![vec!["Outer\nin ner"]]);
+        assert_eq!(d.blocks[1].markdown(), "| Outer in ner |\n| --- |");
+    }
+}

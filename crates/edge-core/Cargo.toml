@@ -26,6 +26,10 @@ ts-rs.workspace = true
 ulid.workspace = true
 libc.workspace = true
 walkdir.workspace = true
+zip.workspace = true
+flate2.workspace = true
+roxmltree.workspace = true
+csv.workspace = true
 
 [dev-dependencies]
 edge-mockoai = { path = "../edge-mockoai" }
