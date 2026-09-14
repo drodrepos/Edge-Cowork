@@ -1,9 +1,11 @@
 //! Delimited text: CSV and its relatives, with the delimiter found from
 //! the file rather than assumed from its name. Rows stream one at a
 //! time, so a large export costs the reader one row of memory, not the
-//! whole file; the encoding is settled first by one pass over every
-//! byte, because a sample cannot tell UTF-8 from a file that turns
-//! Windows-1252 on row nine hundred.
+//! whole file. The encoding is settled first by one pass over every
+//! byte: a sample cannot tell UTF-8 from a file that turns Windows-1252
+//! on row nine hundred, and one stray byte must not turn a UTF-8 file
+//! into Windows-1252 either — a file that holds any valid multibyte
+//! UTF-8 is UTF-8, with its stray bytes replaced and said.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -16,6 +18,7 @@ pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 const SAMPLE_BYTES: usize = 64 * 1024;
 
 pub const NOT_UTF8: &str = "The file is not UTF-8 text; it was read as Windows-1252.";
+pub const REPLACED: &str = "Some characters could not be decoded and were replaced.";
 
 /// A whole delimited file, for callers that want every row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +41,31 @@ pub struct Reader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decoder {
     Utf8,
+    /// UTF-8 with stray bytes, each replaced by U+FFFD.
+    Utf8Lossy,
     Windows1252,
+}
+
+/// What one pass over the file's bytes found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Utf8Scan {
+    /// Byte sequences that are not UTF-8.
+    invalid: usize,
+    /// Whether any valid multibyte UTF-8 character appeared.
+    multibyte: bool,
+}
+
+impl Utf8Scan {
+    /// The evidence decides: no bad bytes is UTF-8; bad bytes beside
+    /// real UTF-8 characters is UTF-8 with strays; bad bytes and no
+    /// UTF-8 character at all is Windows-1252.
+    fn decoder(self) -> Decoder {
+        match (self.invalid, self.multibyte) {
+            (0, _) => Decoder::Utf8,
+            (_, true) => Decoder::Utf8Lossy,
+            (_, false) => Decoder::Windows1252,
+        }
+    }
 }
 
 impl Reader {
@@ -68,16 +95,13 @@ impl Reader {
             0
         };
         file.seek(SeekFrom::Start(skip)).map_err(unreadable)?;
-        let decoder = if is_utf8(&mut file).map_err(unreadable)? {
-            Decoder::Utf8
-        } else {
-            Decoder::Windows1252
-        };
+        let decoder = scan_utf8(&mut file).map_err(unreadable)?.decoder();
         file.seek(SeekFrom::Start(skip)).map_err(unreadable)?;
         let mut sample = vec![0u8; SAMPLE_BYTES.min((len - skip) as usize)];
         file.read_exact(&mut sample).map_err(unreadable)?;
+        let complete = sample.len() as u64 == len - skip;
         let stream: Box<dyn Read + Send> = Box::new(Cursor::new(sample.clone()).chain(file));
-        Ok(Self::build(sample, stream, decoder))
+        Ok(Self::build(sample, complete, stream, decoder))
     }
 
     /// A reader over bytes already in memory: a UTF-16 file decoded
@@ -99,24 +123,35 @@ impl Reader {
                 (Decoder::Utf8, String::from_utf16_lossy(&units).into_bytes())
             } else {
                 let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-                let decoder = if std::str::from_utf8(body).is_ok() {
-                    Decoder::Utf8
-                } else {
-                    Decoder::Windows1252
-                };
+                let decoder = scan_utf8(&mut &body[..])
+                    .expect("reading from memory cannot fail")
+                    .decoder();
                 (decoder, body.to_vec())
             };
         let sample = bytes[..SAMPLE_BYTES.min(bytes.len())].to_vec();
-        Ok(Self::build(sample, Box::new(Cursor::new(bytes)), decoder))
+        let complete = sample.len() == bytes.len();
+        Ok(Self::build(
+            sample,
+            complete,
+            Box::new(Cursor::new(bytes)),
+            decoder,
+        ))
     }
 
-    fn build(sample: Vec<u8>, stream: Box<dyn Read + Send>, decoder: Decoder) -> Self {
+    fn build(
+        sample: Vec<u8>,
+        complete: bool,
+        stream: Box<dyn Read + Send>,
+        decoder: Decoder,
+    ) -> Self {
         let mut warnings = Warnings::default();
-        if decoder == Decoder::Windows1252 {
-            warnings.note(NOT_UTF8);
+        match decoder {
+            Decoder::Utf8 => {}
+            Decoder::Utf8Lossy => warnings.note(REPLACED),
+            Decoder::Windows1252 => warnings.note(NOT_UTF8),
         }
         let delimiter = detect_delimiter(&String::from_utf8_lossy(&sample));
-        let width_hint = width_of_sample(&sample, delimiter);
+        let width_hint = width_of_sample(&sample, delimiter, complete);
         let csv = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
@@ -132,8 +167,8 @@ impl Reader {
         }
     }
 
-    /// The widest row among the first rows of the file, so a table can
-    /// be laid out before every row has been read.
+    /// The width most rows in the first part of the file have, so a
+    /// table can be laid out before every row has been read.
     pub fn width_hint(&self) -> usize {
         self.width_hint
     }
@@ -151,7 +186,7 @@ impl Reader {
             .record
             .iter()
             .map(|field| match self.decoder {
-                Decoder::Utf8 => String::from_utf8_lossy(field).into_owned(),
+                Decoder::Utf8 | Decoder::Utf8Lossy => String::from_utf8_lossy(field).into_owned(),
                 Decoder::Windows1252 => field.iter().map(|&b| windows_1252(b)).collect(),
             })
             .collect();
@@ -185,50 +220,75 @@ fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
-/// Whether every byte is UTF-8, read in chunks: a character cut by a
-/// chunk boundary is carried into the next one, and one cut by the end
-/// of the file is not UTF-8.
-fn is_utf8(r: &mut impl Read) -> std::io::Result<bool> {
+/// One pass over every byte, in chunks: counts the sequences that are
+/// not UTF-8 and notes whether any real multibyte character appeared. A
+/// character cut by a chunk boundary is carried into the next chunk;
+/// one cut by the end of the file counts as invalid.
+fn scan_utf8(r: &mut impl Read) -> std::io::Result<Utf8Scan> {
     let mut buf = vec![0u8; SAMPLE_BYTES];
     let mut carry: Vec<u8> = Vec::new();
+    let mut scan = Utf8Scan::default();
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
-            return Ok(carry.is_empty());
+            if !carry.is_empty() {
+                scan.invalid += 1;
+            }
+            return Ok(scan);
         }
         carry.extend_from_slice(&buf[..n]);
-        match std::str::from_utf8(&carry) {
-            Ok(_) => carry.clear(),
-            Err(e) => {
-                if e.error_len().is_some() {
-                    return Ok(false);
+        loop {
+            match std::str::from_utf8(&carry) {
+                Ok(text) => {
+                    scan.multibyte |= !text.is_ascii();
+                    carry.clear();
+                    break;
                 }
-                let valid = e.valid_up_to();
-                carry.drain(..valid);
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    scan.multibyte |= !carry[..valid].is_ascii();
+                    match e.error_len() {
+                        Some(bad) => {
+                            scan.invalid += 1;
+                            carry.drain(..valid + bad);
+                        }
+                        None => {
+                            carry.drain(..valid);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-/// The most fields in any complete row of the sample. The sample's last
-/// row may be cut off, so it counts only when it is the only one.
-fn width_of_sample(sample: &[u8], delimiter: u8) -> usize {
+/// The width most rows of the sample have, the wider of two equally
+/// common widths. The sample's last row may be cut off, so it counts
+/// only when the sample holds the whole file.
+fn width_of_sample(sample: &[u8], delimiter: u8, complete: bool) -> usize {
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
         .flexible(true)
         .from_reader(sample);
-    let widths: Vec<usize> = reader
+    let mut widths: Vec<usize> = reader
         .byte_records()
         .map_while(Result::ok)
         .map(|r| r.len())
         .collect();
-    let complete = if widths.len() > 1 {
-        &widths[..widths.len() - 1]
-    } else {
-        &widths[..]
-    };
-    complete.iter().copied().max().unwrap_or(0)
+    if !complete && widths.len() > 1 {
+        widths.pop();
+    }
+    let mut counts: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for w in widths {
+        *counts.entry(w).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(width, count)| (*count, *width))
+        .map(|(width, _)| width)
+        .unwrap_or(0)
 }
 
 /// Windows-1252: Latin-1 with the 0x80–0x9F row filled in.
@@ -320,6 +380,33 @@ mod tests {
     }
 
     #[test]
+    fn a_utf8_file_with_a_stray_byte_stays_utf8() {
+        // The third reviewer's export: 5,000 rows of "José,Zürich" in
+        // UTF-8 and one stray byte on the last line. The strays are
+        // replaced and said; the names are not turned into mojibake.
+        let mut text: Vec<u8> = b"name,city\n".to_vec();
+        for _ in 0..5_000 {
+            text.extend_from_slice("José,Zürich\n".as_bytes());
+        }
+        text.extend_from_slice(b"last,\xE9\n");
+        let d = parse(&text).unwrap();
+        assert_eq!(d.rows[1], vec!["José", "Zürich"]);
+        assert_eq!(d.rows[5_001], vec!["last", "\u{FFFD}"]);
+        assert_eq!(d.warnings.as_slice(), &[REPLACED]);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("stray.csv");
+        std::fs::write(&path, &text).unwrap();
+        let reader = Reader::open(&path).unwrap();
+        assert_eq!(reader.warnings.as_slice(), &[REPLACED]);
+        // Two strays in one chunk are both counted, and a run of them
+        // does not become a loop.
+        let scan = scan_utf8(&mut &b"a\xE9b\xE9c\xC3"[..]).unwrap();
+        assert_eq!((scan.invalid, scan.multibyte), (3, false));
+        let scan = scan_utf8(&mut "é".as_bytes()).unwrap();
+        assert_eq!((scan.invalid, scan.multibyte), (0, true));
+    }
+
+    #[test]
     fn encodings_are_settled_over_the_whole_file() {
         let bom_utf8 = b"\xEF\xBB\xBFname,city\nJos\xC3\xA9,Z\xC3\xBCrich\n";
         assert_eq!(parse(bom_utf8).unwrap().rows[1], vec!["José", "Zürich"]);
@@ -373,14 +460,23 @@ mod tests {
     }
 
     #[test]
-    fn the_width_comes_from_the_widest_sampled_row() {
-        // The reviewer's file: a title line above the real header.
+    fn the_width_is_the_one_most_sampled_rows_have() {
+        // A title line above the real header (second review), one
+        // ragged row and a wide totals row at the end of a small file
+        // (third review): the usual width wins, and the last row of a
+        // sample that holds the whole file counts like any other.
         let reader =
             Reader::from_bytes(b"Quarterly report\nRegion,Q1,Q2,Q3\nEast,1,2,3\n").unwrap();
         assert_eq!(reader.width_hint(), 4);
-        let reader = Reader::from_bytes(b"a,b\n1,2\n").unwrap();
+        let reader = Reader::from_bytes(b"a,b,c\n1,2,3,\n4,5,6\n7,8,9\n").unwrap();
+        assert_eq!(reader.width_hint(), 3);
+        let reader =
+            Reader::from_bytes(b"Region,Amount\nEast,10\nWest,20\nTotal,30,notes,extra\n").unwrap();
         assert_eq!(reader.width_hint(), 2);
-        // The sample's last row may be cut off, so it does not count.
+        let reader = Reader::from_bytes(b"a,b\n1,2,3\n").unwrap();
+        assert_eq!(reader.width_hint(), 3, "a tie goes to the wider");
+        // A sample that does not hold the whole file may end mid-row,
+        // so its last row does not count.
         let mut long = b"a,b,c\n".to_vec();
         for _ in 0..8000 {
             long.extend_from_slice(b"1,2,3\n");

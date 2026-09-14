@@ -3,6 +3,11 @@
 //! paragraph numbers and their opening words, table shapes, sheet
 //! names, slide titles, page numbers. The text lives once, in
 //! `content`; the index only points into it.
+//!
+//! Every format hands the same [`Reply`] its pieces of text, each
+//! labeled with the position a follow-up call would start from. The
+//! reply owns the cap, the cut, the stop, and the `continue` object;
+//! the formats own only what a piece is.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,6 +36,11 @@ const MAX_MAX_CHARS: usize = 200_000;
 const OPENING_CHARS: usize = 60;
 /// What a cut piece's index entry grows by: the `"cut": true` field.
 const CUT_FIELD_CHARS: usize = 11;
+/// How much of a lead (a header row, a heading) is shown when the lead
+/// alone is longer than the largest cap: enough to see what it is,
+/// little enough that what it leads still follows.
+const LONG_LEAD_CHARS: usize = 2_000;
+const CUT_MARK: &str = " […]";
 
 /// How long one read may take. The readers check the deadline between
 /// parts, rows, and pages and return on their own thread; the same
@@ -64,24 +74,6 @@ struct Request {
     from_row: Option<usize>,
     max_chars: usize,
     max_chars_given: bool,
-}
-
-impl Request {
-    /// The arguments of the call that returns what this one did not:
-    /// the path, the position, and the cap when one was given or a cut
-    /// piece needs a larger one.
-    fn next_call(&self, position: &[(&str, Value)], max_chars: Option<usize>) -> Value {
-        let mut next = json!({"path": self.raw});
-        for (key, value) in position {
-            next[*key] = value.clone();
-        }
-        if let Some(cap) = max_chars {
-            next["max_chars"] = json!(cap);
-        } else if self.max_chars_given {
-            next["max_chars"] = json!(self.max_chars);
-        }
-        next
-    }
 }
 
 #[async_trait]
@@ -238,149 +230,168 @@ fn opening(text: &str) -> String {
     char_prefix(text, OPENING_CHARS).to_string()
 }
 
-/// What happened to a piece offered to the budget.
+/// Where a follow-up call starts: the arguments that put it there.
+#[derive(Debug, Clone, PartialEq)]
+struct Position(Vec<(&'static str, Value)>);
+
+fn at(fields: &[(&'static str, Value)]) -> Position {
+    Position(fields.to_vec())
+}
+
+/// One piece of a document offered to the reply: its text, the index
+/// entry's cost, the position it stands at, and its name for a warning.
+struct Piece {
+    position: Position,
+    text: String,
+    sep: &'static str,
+    entry_cost: usize,
+    label: String,
+    /// A header row, a heading, the sheet list: something that leads
+    /// what follows and stands at its position.
+    lead: bool,
+}
+
+/// What happened to a piece offered to the reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Take {
+enum Landed {
     /// Landed whole.
     Whole,
-    /// Longer than what was left with nothing else to show yet, so this
-    /// much of it landed and the rest did not.
+    /// Landed in part: this many characters of it, then a cut mark. An
+    /// index entry rides only with text; a cut that showed nothing
+    /// carries none, so the reply stays within the cap.
     Cut { shown: usize },
-    /// Did not fit; nothing landed. The walk stops here.
-    Stop,
+    /// Did not land; the reply is complete. The caller stops offering.
+    Stopped,
 }
 
-/// Counts every character sent to the model — content and index alike
-/// — and says when a piece did not fit.
+/// One reply to the model: counts every character it carries, content
+/// and index alike, and decides where the reply ends.
 ///
-/// A heading or header line is a preamble: it lands, but it does not
-/// count as the body having started. The first body piece after it
-/// always lands, cut to what is left if it alone is longer, so a read
-/// always moves; and a preamble that is itself longer than the cap is
-/// cut the same way, named as itself.
-struct Budget {
+/// The one rule: a piece that does not fit is cut only when it stands
+/// at the position the call started from — refusing it would hand the
+/// same position back and the model would loop. Any other piece that
+/// does not fit ends the reply, and `continue` points at it. A piece
+/// longer than the largest cap is cut once, said so, and the reply
+/// moves on; a lead that long shows its first part so what it leads
+/// still follows.
+struct Reply<'r> {
+    request: &'r Request,
+    start: Position,
     limit: usize,
     used: usize,
-    body_started: bool,
+    content: String,
+    warnings: Warnings,
     truncated: bool,
-    /// After a cut: the cap a call would need to return that piece
-    /// whole and as much again, or `None` when even the largest cap
-    /// could not hold the piece.
-    cut_needs: Option<Option<usize>>,
+    cont: Option<Value>,
+    done: bool,
 }
 
-impl Budget {
-    fn new(limit: usize) -> Self {
+impl<'r> Reply<'r> {
+    fn new(request: &'r Request, start: Position, warnings: Warnings) -> Self {
         Self {
-            limit,
+            request,
+            start,
+            limit: request.max_chars,
             used: 0,
-            body_started: false,
+            content: String::new(),
+            warnings,
             truncated: false,
-            cut_needs: None,
+            cont: None,
+            done: false,
         }
     }
 
-    /// A cost with no text of its own, such as the list of sheet names.
-    fn charge(&mut self, extra: usize) {
-        self.used += extra;
+    /// The arguments of the call that returns what this one did not.
+    fn next_call(&self, position: &Position, max_chars: Option<usize>) -> Value {
+        let mut next = json!({"path": self.request.raw});
+        for (key, value) in &position.0 {
+            next[*key] = value.clone();
+        }
+        if let Some(cap) = max_chars {
+            next["max_chars"] = json!(cap);
+        } else if self.request.max_chars_given {
+            next["max_chars"] = json!(self.request.max_chars);
+        }
+        next
     }
 
-    fn preamble(&mut self, out: &mut String, piece: &str, sep: &str, extra: usize) -> Take {
-        self.offer(out, piece, sep, extra, false)
-    }
-
-    fn take(&mut self, out: &mut String, piece: &str, sep: &str, extra: usize) -> Take {
-        self.offer(out, piece, sep, extra, true)
-    }
-
-    fn offer(
-        &mut self,
-        out: &mut String,
-        piece: &str,
-        sep: &str,
-        extra: usize,
-        body: bool,
-    ) -> Take {
-        let cost = chars(sep) + chars(piece) + extra;
+    fn offer(&mut self, piece: Piece) -> Landed {
+        if self.done {
+            return Landed::Stopped;
+        }
+        let sep = if self.content.is_empty() {
+            ""
+        } else {
+            piece.sep
+        };
+        let cost = chars(sep) + chars(&piece.text) + piece.entry_cost;
         if self.used + cost <= self.limit {
-            out.push_str(sep);
-            out.push_str(piece);
+            self.content.push_str(sep);
+            self.content.push_str(&piece.text);
             self.used += cost;
-            self.body_started |= body;
-            return Take::Whole;
+            return Landed::Whole;
         }
-        if self.body_started {
-            self.truncated = true;
-            return Take::Stop;
-        }
-        let needed = self.used + cost;
-        // The piece's index entry, marked cut, still has to fit beside
-        // the cut text.
-        let room = self
-            .limit
-            .saturating_sub(self.used + chars(sep) + extra + CUT_FIELD_CHARS);
-        let shown = char_prefix(piece, room);
-        out.push_str(sep);
-        out.push_str(shown);
-        out.push_str(" […]");
-        self.used = self.limit;
         self.truncated = true;
-        self.body_started = true;
-        self.cut_needs = Some(
-            (needed <= MAX_MAX_CHARS)
-                .then(|| (needed * 2).div_ceil(1000) * 1000)
-                .map(|cap| cap.min(MAX_MAX_CHARS)),
-        );
-        Take::Cut {
+        if piece.position != self.start {
+            self.cont = Some(self.next_call(&piece.position, None));
+            self.done = true;
+            return Landed::Stopped;
+        }
+        // At the start: this piece lands, at least in part.
+        let needed = self.used + cost;
+        let reserved = self.used + chars(sep) + piece.entry_cost + CUT_FIELD_CHARS;
+        let mut room = self.limit.saturating_sub(reserved);
+        if needed > MAX_MAX_CHARS {
+            if piece.lead {
+                room = room.min(LONG_LEAD_CHARS);
+            }
+            self.warnings.note(format!(
+                "{} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned.",
+                piece.label
+            ));
+        } else {
+            let cap = ((needed * 2).div_ceil(1000) * 1000).min(MAX_MAX_CHARS);
+            // Say which it is: the piece alone is too long, or it does
+            // not fit beside what leads it (a sheet list, a header row).
+            let alone = chars(&piece.text) + piece.entry_cost + CUT_FIELD_CHARS;
+            self.warnings.note(if alone > self.limit {
+                format!(
+                    "{} is longer than max_chars and was cut; `continue` asks for it again with max_chars {cap}.",
+                    piece.label
+                )
+            } else {
+                format!(
+                    "{} does not fit within max_chars together with what leads it; `continue` asks for them again with max_chars {cap}.",
+                    piece.label
+                )
+            });
+            self.cont = Some(self.next_call(&piece.position, Some(cap)));
+            self.done = true;
+        }
+        let shown = char_prefix(&piece.text, room);
+        self.content.push_str(sep);
+        self.content.push_str(shown);
+        self.content.push_str(CUT_MARK);
+        self.used = (reserved + chars(shown)).min(self.limit);
+        Landed::Cut {
             shown: chars(shown),
         }
     }
-}
 
-/// The note and the follow-up for a piece that was cut. Returns the
-/// `continue` object when a larger cap would return the piece whole;
-/// otherwise notes that it cannot be and returns `None` so the walk
-/// goes on to the next piece.
-fn after_cut(
-    request: &Request,
-    budget: &Budget,
-    warnings: &mut Warnings,
-    unit: &str,
-    position: &[(&str, Value)],
-) -> Option<Value> {
-    match budget.cut_needs.flatten() {
-        Some(needed) => {
-            warnings.note(format!(
-                "{unit} is longer than max_chars and was cut; `continue` asks for it again with max_chars {needed}."
-            ));
-            Some(request.next_call(position, Some(needed)))
+    /// The reply's fixed fields; the format adds its own beside them.
+    fn finish(self, format: Format) -> Value {
+        let mut v = json!({
+            "path": self.request.path.to_string_lossy(),
+            "format": format.label(),
+            "warnings": self.warnings.into_vec(),
+            "truncated": self.truncated,
+            "content": self.content,
+        });
+        if let Some(next) = self.cont {
+            v["continue"] = next;
         }
-        None => {
-            warnings.note(format!(
-                "{unit} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned."
-            ));
-            None
-        }
+        v
     }
-}
-
-fn base(
-    request: &Request,
-    format: Format,
-    warnings: Warnings,
-    budget: &Budget,
-    cont: Option<Value>,
-) -> Value {
-    let mut v = json!({
-        "path": request.path.to_string_lossy(),
-        "format": format.label(),
-        "warnings": warnings.into_vec(),
-        "truncated": budget.truncated,
-    });
-    if let Some(next) = cont {
-        v["continue"] = next;
-    }
-    v
 }
 
 fn read_office(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
@@ -421,7 +432,6 @@ fn table_entry(t: &docx::Table, cut: bool) -> Value {
         "n": t.n,
         "rows": t.rows.len(),
         "cols": t.rows.iter().map(Vec::len).max().unwrap_or(0),
-        "header": t.rows.first().cloned().unwrap_or_default(),
     });
     if cut {
         item["cut"] = json!(true);
@@ -429,23 +439,36 @@ fn table_entry(t: &docx::Table, cut: bool) -> Value {
     item
 }
 
+/// The first body row a table shows: its second row, or the row the
+/// call asked to continue from when the table is where it starts.
+fn table_start_row(request: &Request, t: &docx::Table) -> usize {
+    match (t.n == request.from, request.from_row) {
+        (true, Some(row)) => row.max(2),
+        _ => 2,
+    }
+}
+
 fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, ToolError> {
     let name = &request.name;
     let doc = docx::read(pkg, main).map_err(|e| failed(name, e))?;
-    let mut warnings = doc.warnings.clone();
-    let mut budget = Budget::new(request.max_chars);
-    let mut content = String::new();
-    let mut paragraphs = Vec::new();
-    let mut tables = Vec::new();
-    let mut prev: Option<&Block> = None;
-    let mut cont = None;
-    let deadline = pkg.deadline();
-    'blocks: for (i, block) in doc
+    let blocks: Vec<&Block> = doc
         .blocks
         .iter()
         .filter(|b| b.n() >= request.from)
-        .enumerate()
-    {
+        .collect();
+    let start = match blocks.first() {
+        Some(Block::Table(t)) if t.n == request.from => at(&[
+            ("from", json!(t.n)),
+            ("from_row", json!(table_start_row(request, t))),
+        ]),
+        _ => at(&[("from", json!(request.from))]),
+    };
+    let mut reply = Reply::new(request, start, doc.warnings.clone());
+    let mut paragraphs = Vec::new();
+    let mut tables = Vec::new();
+    let mut prev: Option<&Block> = None;
+    let deadline = pkg.deadline();
+    for (i, block) in blocks.iter().enumerate() {
         if i.is_multiple_of(CHECK_EVERY) {
             deadline.check().map_err(|e| failed(name, e))?;
         }
@@ -456,84 +479,71 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                     continue;
                 }
                 let entry = paragraph_entry(p, false);
-                let position = [("from", json!(p.n))];
-                match budget.take(&mut content, &block.markdown(), sep, json_chars(&entry) + 1) {
-                    Take::Whole => paragraphs.push(entry),
-                    Take::Stop => {
-                        cont = Some(request.next_call(&position, None));
-                        break;
-                    }
-                    Take::Cut { .. } => {
-                        paragraphs.push(paragraph_entry(p, true));
-                        let unit = format!("Paragraph {}", p.n);
-                        cont = after_cut(request, &budget, &mut warnings, &unit, &position);
-                        if cont.is_some() {
-                            break;
-                        }
-                    }
+                match reply.offer(Piece {
+                    position: at(&[("from", json!(p.n))]),
+                    text: block.markdown(),
+                    sep,
+                    entry_cost: json_chars(&entry) + 1,
+                    label: format!("Paragraph {}", p.n),
+                    lead: false,
+                }) {
+                    Landed::Whole => paragraphs.push(entry),
+                    Landed::Cut { shown } if shown > 0 => paragraphs.push(paragraph_entry(p, true)),
+                    Landed::Cut { .. } => {}
+                    Landed::Stopped => break,
                 }
             }
             Block::Table(t) => {
-                // The header row and its rule come first, always; the
-                // body rows follow one by one, so a long table is read
-                // in pieces like anything else.
+                // The header row and its rule lead; the body rows follow
+                // one by one, so a long table is read in pieces.
                 let entry = table_entry(t, false);
                 let width = t.rows.iter().map(Vec::len).max().unwrap_or(0);
                 let head = match t.rows.first() {
                     Some(h) => format!("{}\n{}", pipe_row(h, width), pipe_rule(width)),
                     None => String::new(),
                 };
-                let start_row = match (t.n == request.from, request.from_row) {
-                    (true, Some(row)) => row.max(2),
-                    _ => 2,
-                };
-                let at = |row: usize| [("from", json!(t.n)), ("from_row", json!(row))];
-                match budget.preamble(&mut content, &head, sep, json_chars(&entry) + 1) {
-                    Take::Whole => {}
-                    Take::Stop => {
-                        cont = Some(request.next_call(&[("from", json!(t.n))], None));
-                        break;
-                    }
-                    Take::Cut { .. } => {
-                        tables.push(table_entry(t, true));
-                        let unit = format!("The header row of table {}", t.n);
-                        cont = after_cut(request, &budget, &mut warnings, &unit, &at(start_row));
-                        if cont.is_some() {
-                            break;
-                        }
-                        prev = Some(block);
-                        continue;
-                    }
+                let start_row = table_start_row(request, t);
+                let position = |row: usize| at(&[("from", json!(t.n)), ("from_row", json!(row))]);
+                match reply.offer(Piece {
+                    position: position(start_row),
+                    text: head,
+                    sep,
+                    entry_cost: json_chars(&entry) + 1,
+                    label: format!("The header row of table {}", t.n),
+                    lead: true,
+                }) {
+                    Landed::Whole => tables.push(entry),
+                    Landed::Cut { shown } if shown > 0 => tables.push(table_entry(t, true)),
+                    Landed::Cut { .. } => {}
+                    Landed::Stopped => break,
                 }
+                let mut stopped = false;
                 for (idx, row) in t.rows.iter().enumerate().skip(start_row - 1) {
                     let row_n = idx + 1;
-                    match budget.take(&mut content, &pipe_row(row, width), "\n", 0) {
-                        Take::Whole => {}
-                        Take::Stop => {
-                            cont = Some(request.next_call(&at(row_n), None));
-                            tables.push(entry);
-                            break 'blocks;
-                        }
-                        Take::Cut { .. } => {
-                            let unit = format!("Row {row_n} of table {}", t.n);
-                            cont = after_cut(request, &budget, &mut warnings, &unit, &at(row_n));
-                            if cont.is_some() {
-                                tables.push(entry);
-                                break 'blocks;
-                            }
-                        }
+                    if reply.offer(Piece {
+                        position: position(row_n),
+                        text: pipe_row(row, width),
+                        sep: "\n",
+                        entry_cost: 0,
+                        label: format!("Row {row_n} of table {}", t.n),
+                        lead: false,
+                    }) == Landed::Stopped
+                    {
+                        stopped = true;
+                        break;
                     }
                 }
-                tables.push(entry);
+                if stopped {
+                    break;
+                }
             }
         }
         prev = Some(block);
     }
-    let mut v = base(request, Format::Docx, warnings, &budget, cont);
+    let mut v = reply.finish(Format::Docx);
     v["blocks"] = json!(doc.blocks.len());
     v["paragraphs"] = json!(paragraphs);
     v["tables"] = json!(tables);
-    v["content"] = json!(content);
     Ok(v)
 }
 
@@ -562,11 +572,6 @@ fn sheet_json(info: &SheetInfo, sheet: &Sheet, formulas: Vec<Value>) -> Value {
 fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, ToolError> {
     let name = &request.name;
     let book = Workbook::open(pkg, main).map_err(|e| failed(name, e))?;
-    let all: Vec<Value> = book
-        .sheets
-        .iter()
-        .map(|s| json!({"n": s.n, "name": s.name, "hidden": s.hidden}))
-        .collect();
     let selected: Vec<&SheetInfo> = match &request.sheet {
         Some(sel) => vec![book.find(sel).ok_or_else(|| {
             let names: Vec<&str> = book.sheets.iter().map(|s| s.name.as_str()).collect();
@@ -577,43 +582,74 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         })?],
         None => {
             let first = request.from_sheet.unwrap_or(1);
+            if first > book.sheets.len() {
+                return Err(ToolError::Failed(format!(
+                    "{name} has {} sheets; there is no sheet {first}",
+                    book.sheets.len()
+                )));
+            }
             book.sheets.iter().filter(|s| s.n >= first).collect()
         }
     };
     // Where a follow-up call starts: the one sheet asked for, or this
     // sheet and every sheet after it.
-    let position = |info: &SheetInfo, row: u32| -> Vec<(&'static str, Value)> {
+    let position = |info: &SheetInfo, row: u32| -> Position {
         match &request.sheet {
-            Some(_) => vec![("sheet", json!(info.name)), ("from", json!(row))],
-            None => vec![("from_sheet", json!(info.n)), ("from", json!(row))],
+            Some(_) => at(&[("sheet", json!(info.name)), ("from", json!(row))]),
+            None => at(&[("from_sheet", json!(info.n)), ("from", json!(row))]),
         }
     };
-    let mut warnings = book.warnings.clone();
-    let mut budget = Budget::new(request.max_chars);
-    budget.charge(json_chars(&json!(all)) + 1);
-    let mut content = String::new();
-    let mut sheets = Vec::new();
-    let mut cont = None;
+    let first_row = |i: usize| if i == 0 { request.from as u32 } else { 1 };
+    let start = selected
+        .first()
+        .map(|info| position(info, first_row(0)))
+        .unwrap_or_else(|| at(&[("from", json!(request.from))]));
+    let mut reply = Reply::new(request, start.clone(), book.warnings.clone());
+    // The sheet list leads the workbook, as text like everything else.
+    let names: Vec<String> = book
+        .sheets
+        .iter()
+        .map(|s| {
+            if s.hidden {
+                format!("{} (hidden)", s.name)
+            } else {
+                s.name.clone()
+            }
+        })
+        .collect();
+    if reply.offer(Piece {
+        position: start,
+        text: format!("Sheets: {}", names.join(", ")),
+        sep: "",
+        entry_cost: 0,
+        label: "The list of sheets".into(),
+        lead: true,
+    }) == Landed::Stopped
+    {
+        unreachable!("the first piece stands at the start");
+    }
     let deadline = pkg.deadline();
+    let mut sheets = Vec::new();
     let mut any_formula = false;
     let mut read_cells = false;
     let mut skipped: Vec<String> = Vec::new();
-    'sheets: for (i, info) in selected.iter().enumerate() {
-        let from_row = if i == 0 { request.from as u32 } else { 1 };
+    for (i, info) in selected.iter().enumerate() {
+        let from_row = first_row(i);
         let sheet = match book
-            .sheet(pkg, info, &mut warnings)
+            .sheet(pkg, info, &mut reply.warnings)
             .map_err(|e| failed(name, e))?
         {
             SheetRead::Cells(sheet) => sheet,
             SheetRead::NoCells => continue,
             SheetRead::Skipped(detail) => {
-                warnings.note(format!("Sheet '{}' was skipped: {detail}.", info.name));
+                reply
+                    .warnings
+                    .note(format!("Sheet '{}' was skipped: {detail}.", info.name));
                 skipped.push(detail);
                 continue;
             }
         };
         read_cells = true;
-        let sep = if content.is_empty() { "" } else { "\n\n" };
         let heading = format!(
             "### Sheet: {}{}\n\n{}",
             sheet.name,
@@ -624,65 +660,52 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 sheet.header_line()
             }
         );
-        // The sheet's own entry in `sheets`, formulas aside, rides with
-        // its heading.
         let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new())) + 1;
-        match budget.preamble(&mut content, &heading, sep, wrapper) {
-            Take::Whole => {}
-            Take::Stop => {
-                cont = Some(request.next_call(&position(info, from_row), None));
-                break;
-            }
-            Take::Cut { .. } => {
-                let unit = format!("The heading of sheet '{}'", sheet.name);
-                cont = after_cut(
-                    request,
-                    &budget,
-                    &mut warnings,
-                    &unit,
-                    &position(info, from_row),
-                );
-                sheets.push(sheet_json(info, &sheet, Vec::new()));
-                if cont.is_some() {
-                    break;
-                }
-                continue;
-            }
-        }
+        let heading_landed = match reply.offer(Piece {
+            position: position(info, from_row),
+            text: heading,
+            sep: "\n\n",
+            entry_cost: wrapper,
+            label: format!("The heading of sheet '{}'", sheet.name),
+            lead: true,
+        }) {
+            Landed::Whole => true,
+            Landed::Cut { shown } => shown > 0,
+            Landed::Stopped => break,
+        };
         let mut formulas = Vec::new();
+        let mut stopped = false;
         for (j, row) in sheet.rows.iter().filter(|r| r.r >= from_row).enumerate() {
             if j.is_multiple_of(CHECK_EVERY) {
                 deadline.check().map_err(|e| failed(name, e))?;
             }
             let row_formulas: Vec<Value> = row.formulas.iter().map(formula_json).collect();
             let extra: usize = row_formulas.iter().map(|f| json_chars(f) + 1).sum();
-            match budget.take(&mut content, &sheet.row_line(row), "\n", extra) {
-                Take::Whole => {
+            match reply.offer(Piece {
+                position: position(info, row.r),
+                text: sheet.row_line(row),
+                sep: "\n",
+                entry_cost: extra,
+                label: format!("Row {} of sheet '{}'", row.r, sheet.name),
+                lead: false,
+            }) {
+                Landed::Whole => {
                     any_formula |= !row_formulas.is_empty();
                     formulas.extend(row_formulas);
                 }
-                Take::Stop => {
-                    cont = Some(request.next_call(&position(info, row.r), None));
-                    sheets.push(sheet_json(info, &sheet, formulas));
-                    break 'sheets;
-                }
-                Take::Cut { .. } => {
-                    let unit = format!("Row {} of sheet '{}'", row.r, sheet.name);
-                    cont = after_cut(
-                        request,
-                        &budget,
-                        &mut warnings,
-                        &unit,
-                        &position(info, row.r),
-                    );
-                    if cont.is_some() {
-                        sheets.push(sheet_json(info, &sheet, formulas));
-                        break 'sheets;
-                    }
+                Landed::Cut { .. } => {}
+                Landed::Stopped => {
+                    stopped = true;
+                    break;
                 }
             }
         }
-        sheets.push(sheet_json(info, &sheet, formulas));
+        if heading_landed {
+            sheets.push(sheet_json(info, &sheet, formulas));
+        }
+        if stopped {
+            break;
+        }
     }
     if !read_cells && let Some(detail) = skipped.first() {
         // Every sheet asked for was too large: that is a refusal, not
@@ -690,14 +713,13 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         return Err(failed(name, OfficeError::TooLarge(detail.clone())));
     }
     if any_formula {
-        warnings.note(
+        reply.warnings.note(
             "Formula values are what the file holds from its last save, not a recalculation.",
         );
     }
-    let mut v = base(request, Format::Xlsx, warnings, &budget, cont);
-    v["all_sheets"] = json!(all);
+    let mut v = reply.finish(Format::Xlsx);
+    v["sheet_count"] = json!(book.sheets.len());
     v["sheets"] = json!(sheets);
-    v["content"] = json!(content);
     Ok(v)
 }
 
@@ -727,42 +749,39 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             .cloned()
             .collect(),
     };
-    let position = |n: usize| -> Vec<(&'static str, Value)> {
+    let position = |n: usize| -> Position {
         match request.slide {
-            Some(_) => vec![("slide", json!(n))],
-            None => vec![("from", json!(n))],
+            Some(_) => at(&[("slide", json!(n))]),
+            None => at(&[("from", json!(n))]),
         }
     };
-    let mut warnings = Warnings::default();
-    let mut budget = Budget::new(request.max_chars);
-    let mut content = String::new();
+    let start = infos
+        .first()
+        .map(|s| position(s.n))
+        .unwrap_or_else(|| position(request.from));
+    let mut reply = Reply::new(request, start, Warnings::default());
     let mut slides = Vec::new();
-    let mut cont = None;
     for info in &infos {
         let slide = deck.slide(pkg, info).map_err(|e| failed(name, e))?;
         let entry = slide_entry(&slide, false);
-        let sep = if content.is_empty() { "" } else { "\n\n" };
-        match budget.take(&mut content, &slide.markdown(), sep, json_chars(&entry) + 1) {
-            Take::Whole => slides.push(entry),
-            Take::Stop => {
-                cont = Some(request.next_call(&position(slide.n), None));
-                break;
-            }
-            Take::Cut { .. } => {
-                slides.push(slide_entry(&slide, true));
-                let unit = format!("Slide {}", slide.n);
-                cont = after_cut(request, &budget, &mut warnings, &unit, &position(slide.n));
-                if cont.is_some() {
-                    break;
-                }
-            }
+        match reply.offer(Piece {
+            position: position(slide.n),
+            text: slide.markdown(),
+            sep: "\n\n",
+            entry_cost: json_chars(&entry) + 1,
+            label: format!("Slide {}", slide.n),
+            lead: false,
+        }) {
+            Landed::Whole => slides.push(entry),
+            Landed::Cut { shown } if shown > 0 => slides.push(slide_entry(&slide, true)),
+            Landed::Cut { .. } => {}
+            Landed::Stopped => break,
         }
     }
-    warnings.extend(deck.warnings);
-    let mut v = base(request, Format::Pptx, warnings, &budget, cont);
+    reply.warnings.extend(deck.warnings);
+    let mut v = reply.finish(Format::Pptx);
     v["slide_count"] = json!(count);
     v["slides"] = json!(slides);
-    v["content"] = json!(content);
     Ok(v)
 }
 
@@ -785,53 +804,46 @@ fn read_pdf(
         }
         None => (request.from..=count).collect(),
     };
-    let position = |p: usize| -> Vec<(&'static str, Value)> {
+    let position = |p: usize| -> Position {
         match request.page {
-            Some(_) => vec![("page", json!(p))],
-            None => vec![("from", json!(p))],
+            Some(_) => at(&[("page", json!(p))]),
+            None => at(&[("from", json!(p))]),
         }
     };
-    let mut warnings = Warnings::default();
-    let mut budget = Budget::new(request.max_chars);
-    let mut content = String::new();
+    let start = pages
+        .first()
+        .map(|p| position(*p))
+        .unwrap_or_else(|| position(request.from));
+    let mut reply = Reply::new(request, start, Warnings::default());
     let mut shown = Vec::new();
-    let mut cont = None;
     let mut any_text = false;
     for p in pages {
         deadline.check().map_err(|e| failed(name, e))?;
         let text = doc.page_text(p - 1);
         any_text |= !text.trim().is_empty();
-        let piece = format!("## Page {p}\n\n{}", text.trim());
-        let sep = if content.is_empty() { "" } else { "\n\n" };
         let entry = json!({"n": p, "chars": chars(&text)});
-        match budget.take(&mut content, &piece, sep, json_chars(&entry) + 1) {
-            Take::Whole => shown.push(entry),
-            Take::Stop => {
-                cont = Some(request.next_call(&position(p), None));
-                break;
+        match reply.offer(Piece {
+            position: position(p),
+            text: format!("## Page {p}\n\n{}", text.trim()),
+            sep: "\n\n",
+            entry_cost: json_chars(&entry) + 1,
+            label: format!("Page {p}"),
+            lead: false,
+        }) {
+            Landed::Whole => shown.push(entry),
+            Landed::Cut { shown: n } if n > 0 => {
+                shown.push(json!({"n": p, "chars": chars(&text), "cut": true}))
             }
-            Take::Cut { .. } => {
-                shown.push(json!({"n": p, "chars": chars(&text), "cut": true}));
-                cont = after_cut(
-                    request,
-                    &budget,
-                    &mut warnings,
-                    &format!("Page {p}"),
-                    &position(p),
-                );
-                if cont.is_some() {
-                    break;
-                }
-            }
+            Landed::Cut { .. } => {}
+            Landed::Stopped => break,
         }
     }
     if !shown.is_empty() && !any_text {
-        warnings.note("No text was found on these pages; the PDF may be a scan, and the app does not read images.");
+        reply.warnings.note("No text was found on these pages; the PDF may be a scan, and the app does not read images.");
     }
-    let mut v = base(request, Format::Pdf, warnings, &budget, cont);
+    let mut v = reply.finish(Format::Pdf);
     v["page_count"] = json!(count);
     v["pages"] = json!(shown);
-    v["content"] = json!(content);
     Ok(v)
 }
 
@@ -843,59 +855,48 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         .map_err(|e| failed(name, e))?
         .unwrap_or_default();
     let width = header.len().max(reader.width_hint());
-    let mut budget = Budget::new(request.max_chars);
-    let mut content = String::new();
-    let mut cont = None;
+    let start_row = request.from.max(2);
+    let mut reply = Reply::new(
+        request,
+        at(&[("from", json!(start_row))]),
+        Warnings::default(),
+    );
     let mut shown = 0usize;
     let mut total = usize::from(!header.is_empty());
-    let start = request.from.max(2);
-    let mut walking = true;
     if width > 0 {
-        let head = format!("{}\n{}", pipe_row(&header, width), pipe_rule(width));
-        if let Take::Cut { .. } = budget.preamble(&mut content, &head, "", 0) {
-            cont = after_cut(
-                request,
-                &budget,
-                &mut reader.warnings,
-                "The header row",
-                &[("from", json!(start))],
-            );
-            walking = false;
-        }
+        reply.offer(Piece {
+            position: at(&[("from", json!(start_row))]),
+            text: format!("{}\n{}", pipe_row(&header, width), pipe_rule(width)),
+            sep: "",
+            entry_cost: 0,
+            label: "The header row".into(),
+            lead: true,
+        });
         shown = 1;
     }
     let mut n = 1usize;
     let mut wider = false;
+    let mut reading = true;
     while let Some(row) = reader.next_row().map_err(|e| failed(name, e))? {
         n += 1;
         total = n;
         if n.is_multiple_of(CHECK_EVERY) {
             deadline.check().map_err(|e| failed(name, e))?;
         }
-        if !walking || n < start {
+        if !reading || n < start_row {
             continue;
         }
         wider |= row.len() > width;
-        let line = pipe_row(&row, width.max(row.len()));
-        match budget.take(&mut content, &line, "\n", 0) {
-            Take::Whole => shown += 1,
-            Take::Stop => {
-                cont = Some(request.next_call(&[("from", json!(n))], None));
-                walking = false;
-            }
-            Take::Cut { .. } => {
-                shown += 1;
-                cont = after_cut(
-                    request,
-                    &budget,
-                    &mut reader.warnings,
-                    &format!("Row {n}"),
-                    &[("from", json!(n))],
-                );
-                if cont.is_some() {
-                    walking = false;
-                }
-            }
+        match reply.offer(Piece {
+            position: at(&[("from", json!(n))]),
+            text: pipe_row(&row, width.max(row.len())),
+            sep: "\n",
+            entry_cost: 0,
+            label: format!("Row {n}"),
+            lead: false,
+        }) {
+            Landed::Whole | Landed::Cut { .. } => shown += 1,
+            Landed::Stopped => reading = false,
         }
     }
     if wider {
@@ -903,12 +904,12 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
             .warnings
             .note("Some rows have more columns than the header row.");
     }
-    let mut v = base(request, Format::Csv, reader.warnings.clone(), &budget, cont);
+    reply.warnings.extend(reader.warnings.clone());
+    let mut v = reply.finish(Format::Csv);
     v["delimiter"] = json!(reader.delimiter.to_string());
     v["row_count"] = json!(total);
     v["rows_shown"] = json!(shown);
     v["columns"] = json!(width);
-    v["content"] = json!(content);
     Ok(v)
 }
 
@@ -953,9 +954,7 @@ mod tests {
     }
 
     /// Everything that scales with the document, measured the way the
-    /// cap promises: the content plus every index array. The handful
-    /// of scalar fields (a count, a delimiter) are not what the cap is
-    /// about.
+    /// cap promises: the content plus every index array.
     fn returned_chars(v: &Value) -> usize {
         let content = v["content"].as_str().map(chars).unwrap_or(0);
         let index: usize = v
@@ -970,13 +969,26 @@ mod tests {
         content + index
     }
 
-    /// Follow `continue` to the end, collecting every content piece.
+    /// The cap plus the slack every reply may carry: the cut mark and
+    /// the empty index arrays.
+    fn within(v: &Value, cap: usize) {
+        let got = returned_chars(v);
+        assert!(got <= cap + 8, "{got} over a cap of {cap}");
+    }
+
+    /// Follow `continue` to the end, collecting every result and the
+    /// content pieces in order.
     async fn read_all(tool: &ReadDocument, ctx: &ToolCtx, first: Value) -> (Vec<Value>, String) {
         let mut args = first;
         let mut results = Vec::new();
         let mut all = String::new();
         loop {
             let v = run(tool, ctx, args.clone()).await.unwrap();
+            // Every reply stays within the cap its own call used.
+            let cap = args["max_chars"]
+                .as_u64()
+                .unwrap_or(DEFAULT_MAX_CHARS as u64) as usize;
+            within(&v, cap);
             all.push_str(v["content"].as_str().unwrap());
             all.push('\n');
             let done = v["truncated"] == false;
@@ -986,10 +998,12 @@ mod tests {
                 assert!(next.is_none());
                 break;
             }
-            let next = next.expect("truncated without continue");
+            let Some(next) = next else {
+                break;
+            };
             assert_ne!(next, args, "continue repeated itself");
             args = next;
-            assert!(results.len() < 40, "never finished");
+            assert!(results.len() < 60, "never finished");
         }
         (results, all)
     }
@@ -1027,10 +1041,7 @@ mod tests {
                 {"n": 3, "starts": "Body text."}
             ])
         );
-        assert_eq!(
-            v["tables"],
-            json!([{"n": 4, "rows": 2, "cols": 2, "header": ["A", "B"]}])
-        );
+        assert_eq!(v["tables"], json!([{"n": 4, "rows": 2, "cols": 2}]));
         assert_eq!(
             v["content"],
             "# Report\n\nBody text.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
@@ -1061,7 +1072,8 @@ mod tests {
         assert_eq!(next["path"], path.to_string_lossy().as_ref());
         assert_eq!(next["from"], shown + 1);
         assert_eq!(next["max_chars"], 1000);
-        assert!(returned_chars(&first) <= 1000, "{}", returned_chars(&first));
+        assert_eq!(first["warnings"], json!([]));
+        within(&first, 1000);
         assert_eq!(
             first["paragraphs"][0]["starts"],
             "Paragraph number 01 with some words in it to fill space."
@@ -1093,16 +1105,13 @@ mod tests {
         .await
         .unwrap();
         let content = v["content"].as_str().unwrap();
-        assert!(content.ends_with(" […]"), "{content}");
+        assert!(content.ends_with(CUT_MARK), "{content}");
         assert_eq!(v["truncated"], true);
-        // The second reviewer's point: the cut text is not repeated in
-        // the index, so the reply stays within the cap.
         assert_eq!(
             v["paragraphs"],
             json!([{"n": 1, "starts": "x".repeat(60), "cut": true}])
         );
-        // The slack is the cut mark and the empty index arrays.
-        assert!(returned_chars(&v) <= 1000 + 8, "{}", returned_chars(&v));
+        within(&v, 1000);
         assert_eq!(v["continue"]["from"], 1);
         let needed = v["continue"]["max_chars"].as_u64().unwrap();
         assert!(needed >= 3000 && needed % 1000 == 0, "{needed}");
@@ -1121,9 +1130,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_long_table_is_read_row_by_row_and_never_dead_ends() {
-        // The second reviewer's file: a 2,000-row table came back with
-        // no rows and, as the last block, no `continue`. Now the header
-        // row leads and the body rows follow one by one.
         let grant = TempDir::new().unwrap();
         let rows: String = (1..=300)
             .map(|i| format!("<w:tr><w:tc><w:p><w:r><w:t>Row {i}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value number {i}</w:t></w:r></w:p></w:tc></w:tr>"))
@@ -1139,14 +1145,14 @@ mod tests {
         assert!(results.len() >= 4, "{}", results.len());
         assert_eq!(
             results[0]["tables"],
-            json!([{"n": 2, "rows": 301, "cols": 2, "header": ["Name", "Value"]}])
+            json!([{"n": 2, "rows": 301, "cols": 2}])
         );
         assert_eq!(results[0]["continue"]["from"], 2);
         assert!(results[0]["continue"]["from_row"].as_u64().unwrap() > 2);
         for v in &results {
-            assert!(returned_chars(v) <= 1500, "{}", returned_chars(v));
+            within(v, 1500);
+            assert_eq!(v["warnings"], json!([]));
         }
-        // Every row once, each piece led by the header row.
         for i in 1..=300 {
             assert_eq!(
                 all.matches(&format!("| Row {i} | Value number {i} |"))
@@ -1159,6 +1165,112 @@ mod tests {
             all.matches("| Name | Value |\n| --- | --- |").count(),
             results.len()
         );
+    }
+
+    #[tokio::test]
+    async fn a_form_of_one_row_tables_pages_instead_of_escalating() {
+        // The third reviewer's form: header-only tables, where a run of
+        // leads turned the first overflow into a false cut that blamed
+        // a thirty-character header and doubled the cap every call.
+        let grant = TempDir::new().unwrap();
+        let body: String = (1..=30)
+            .map(|i| format!("<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Field {i}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value of field number {i}</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"))
+            .collect();
+        let path = testkit::write(grant.path(), "form.docx", &testkit::docx(&body, &[]));
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let (results, all) = read_all(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "max_chars": 1000}),
+        )
+        .await;
+        assert!(results.len() >= 3, "{}", results.len());
+        for v in &results {
+            assert_eq!(v["warnings"], json!([]), "{}", v["warnings"]);
+            within(v, 1000);
+            if let Some(next) = v.get("continue") {
+                assert_eq!(next["max_chars"], 1000);
+                assert_eq!(next["from_row"], 2);
+            }
+        }
+        for i in 1..=30 {
+            assert_eq!(
+                all.matches(&format!("| Field {i} | Value of field number {i} |"))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_table_header_beyond_any_cap_still_lets_its_rows_through() {
+        // The third reviewer's table: a header cell holding a pasted
+        // clause longer than the largest cap dropped every body row.
+        let grant = TempDir::new().unwrap();
+        let clause = "c".repeat(MAX_MAX_CHARS + 5_000);
+        let body = format!(
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{clause}</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>first body row</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>second body row</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>after the table</w:t></w:r></w:p>"
+        );
+        let path = testkit::write(grant.path(), "clause.docx", &testkit::docx(&body, &[]));
+        let v = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        let content = v["content"].as_str().unwrap();
+        assert!(
+            content.contains("| first body row |"),
+            "{}",
+            &content[content.len() - 200..]
+        );
+        assert!(content.contains("| second body row |"));
+        assert!(content.ends_with("after the table"));
+        assert_eq!(v["truncated"], true);
+        assert!(v.get("continue").is_none());
+        assert_eq!(
+            v["warnings"],
+            json!([format!(
+                "The header row of table 1 is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned."
+            )])
+        );
+        assert!(chars(content) < LONG_LEAD_CHARS + 200, "{}", chars(content));
+        assert_eq!(
+            v["tables"],
+            json!([{"n": 1, "rows": 3, "cols": 1, "cut": true}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wide_table_header_stays_within_the_cap() {
+        // The third reviewer's table: thirty long headings in the first
+        // row, copied whole into the index past the cap.
+        let grant = TempDir::new().unwrap();
+        let cells: String = (1..=30)
+            .map(|i| {
+                format!(
+                    "<w:tc><w:p><w:r><w:t>{}</w:t></w:r></w:p></w:tc>",
+                    format!("Heading {i} ").repeat(9)
+                )
+            })
+            .collect();
+        let body = format!("<w:tbl><w:tr>{cells}</w:tr><w:tr>{cells}</w:tr></w:tbl>");
+        let path = testkit::write(grant.path(), "wide.docx", &testkit::docx(&body, &[]));
+        let v = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy(), "max_chars": 1000}),
+        )
+        .await
+        .unwrap();
+        within(&v, 1000);
+        assert_eq!(
+            v["tables"],
+            json!([{"n": 1, "rows": 2, "cols": 30, "cut": true}])
+        );
+        assert!(v["continue"]["max_chars"].as_u64().unwrap() > 1000);
     }
 
     #[tokio::test]
@@ -1175,10 +1287,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all["format"], "xlsx");
-        assert_eq!(
-            all["all_sheets"],
-            json!([{"n": 1, "name": "Budget", "hidden": false}, {"n": 2, "name": "Empty", "hidden": false}])
-        );
+        assert_eq!(all["sheet_count"], 2);
         assert_eq!(all["sheets"].as_array().unwrap().len(), 2);
         assert_eq!(
             all["sheets"][0]["formulas"][0],
@@ -1188,7 +1297,7 @@ mod tests {
         let content = all["content"].as_str().unwrap();
         assert!(
             content.starts_with(
-                "### Sheet: Budget\n\n|  | A | B |\n| --- | --- | --- |\n| 1 | Item 1 | 2 |\n"
+                "Sheets: Budget, Empty\n\n### Sheet: Budget\n\n|  | A | B |\n| --- | --- | --- |\n| 1 | Item 1 | 2 |\n"
             ),
             "{content}"
         );
@@ -1226,6 +1335,17 @@ mod tests {
             message(err),
             "budget.xlsx has no sheet named or numbered \"Totals\"; its sheets are: Budget, Empty"
         );
+        let err = run(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "from_sheet": 3}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            message(err),
+            "budget.xlsx has 2 sheets; there is no sheet 3"
+        );
 
         let cut = run(
             &tool,
@@ -1243,7 +1363,7 @@ mod tests {
             cut["sheets"][0]["formulas"].as_array().unwrap().len() as u64,
             stopped_at - 1
         );
-        assert!(returned_chars(&cut) <= 1000, "{}", returned_chars(&cut));
+        within(&cut, 1000);
         let rest = run(&tool, &c, cut["continue"].clone()).await.unwrap();
         assert_eq!(
             rest["sheets"][0]["formulas"][0]["ref"],
@@ -1285,7 +1405,7 @@ mod tests {
             let next = &v["continue"];
             assert!(next.get("from_sheet").is_some(), "{next}");
             assert!(next.get("sheet").is_none(), "{next}");
-            assert!(returned_chars(v) <= 2000, "{}", returned_chars(v));
+            within(v, 2000);
         }
         assert!(all.contains("| 200 | Line item 200 | 200 |"));
         assert!(all.contains("SALARIES SHEET SECRET"));
@@ -1294,7 +1414,52 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_row_longer_than_the_cap_is_cut_and_the_walk_still_moves() {
+    async fn a_workbook_of_many_empty_sheets_pages_by_sheet() {
+        // The third reviewer's workbook: forty empty sheets at the
+        // smallest cap returned no content, over the cap, blaming the
+        // first heading. The sheet list is a line of text now, and a
+        // heading that does not fit is a page break.
+        let grant = TempDir::new().unwrap();
+        let sheets: Vec<(String, &str)> = (1..=40)
+            .map(|i| (format!("Empty sheet number {i:03}"), ""))
+            .collect();
+        let refs: Vec<(&str, &str)> = sheets.iter().map(|(n, r)| (n.as_str(), *r)).collect();
+        let path = testkit::write(grant.path(), "many.xlsx", &testkit::xlsx(&refs, None, None));
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let (results, all) = read_all(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "max_chars": 1000}),
+        )
+        .await;
+        assert!(results.len() >= 3, "{}", results.len());
+        // The list of forty names fits the smallest cap; the first
+        // heading does not fit beside it, and the warning says so
+        // rather than calling a thirty-character heading too long.
+        assert_eq!(
+            results[0]["warnings"],
+            json!([format!(
+                "The heading of sheet 'Empty sheet number 001' does not fit within max_chars together with what leads it; `continue` asks for them again with max_chars {}.",
+                results[0]["continue"]["max_chars"]
+            )])
+        );
+        for v in &results[1..] {
+            assert_eq!(v["warnings"], json!([]), "{}", v["warnings"]);
+        }
+        for i in 1..=40 {
+            assert_eq!(
+                all.matches(&format!("### Sheet: Empty sheet number {i:03}\n"))
+                    .count(),
+                1,
+                "sheet {i}"
+            );
+        }
+        assert_eq!(results.last().unwrap()["sheet_count"], 40);
+    }
+
+    #[tokio::test]
+    async fn a_row_longer_than_the_cap_is_cut_and_the_reading_still_moves() {
         let grant = TempDir::new().unwrap();
         let note = "n".repeat(3000);
         let text = format!("name,note\nshort,fine\nlong,{note}\nlast,row\n");
@@ -1315,7 +1480,7 @@ mod tests {
         );
         let second = run(&tool, &c, first["continue"].clone()).await.unwrap();
         assert_eq!(second["truncated"], true);
-        assert!(second["content"].as_str().unwrap().ends_with(" […]"));
+        assert!(second["content"].as_str().unwrap().ends_with(CUT_MARK));
         let next = &second["continue"];
         assert_eq!(next["from"], 3);
         let needed = next["max_chars"].as_u64().unwrap();
@@ -1351,10 +1516,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_header_row_longer_than_the_cap_is_named_as_itself_and_the_walk_moves() {
-        // The second reviewer's survey export: ~600 long column names.
-        // The cut header used to blame row 2 and raise the cap one row
-        // at a time.
+    async fn a_header_row_longer_than_the_cap_is_named_as_itself_and_the_reading_moves() {
         let grant = TempDir::new().unwrap();
         let names: Vec<String> = (1..=600)
             .map(|i| format!("Question {i:03} about something rather long"))
@@ -1382,11 +1544,7 @@ mod tests {
             )])
         );
         assert_eq!(first["continue"]["from"], 2);
-        assert!(
-            returned_chars(&first) <= 16_000 + 8,
-            "{}",
-            returned_chars(&first)
-        );
+        within(&first, 16_000);
         let second = run(&tool, &c, first["continue"].clone()).await.unwrap();
         let content = second["content"].as_str().unwrap();
         assert!(
@@ -1405,30 +1563,96 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_csv_table_is_as_wide_as_its_widest_sampled_row() {
-        // The second reviewer's file: a title line above the real
-        // header made a one-column rule over four-column rows.
+    async fn a_header_row_beyond_any_cap_still_lets_the_rows_through() {
+        // The third reviewer's survey: 6,000 columns, a header past the
+        // largest cap, and a reply with no rows and no way on.
         let grant = TempDir::new().unwrap();
-        let path = testkit::write(
+        let names: Vec<String> = (1..=6000)
+            .map(|i| format!("Question {i:04} of the survey"))
+            .collect();
+        let mut text = names.join(",");
+        text.push('\n');
+        for r in 1..=5 {
+            let row: Vec<String> = (1..=6000).map(|i| format!("{r}.{i}")).collect();
+            text.push_str(&row.join(","));
+            text.push('\n');
+        }
+        let path = testkit::write(grant.path(), "huge-survey.csv", text.as_bytes());
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let (results, all) = read_all(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "max_chars": 200_000}),
+        )
+        .await;
+        assert!(all.contains("| 1.1 | 1.2 |"), "no rows came back");
+        assert!(
+            all.contains("| 5.5999 | 5.6000 |"),
+            "the last row never came back"
+        );
+        assert_eq!(
+            results[0]["warnings"],
+            json!([format!(
+                "The header row is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned."
+            )])
+        );
+        assert_eq!(results.last().unwrap()["row_count"], 6);
+    }
+
+    #[tokio::test]
+    async fn a_csv_table_is_as_wide_as_its_rows_usually_are() {
+        // The second reviewer's file (a title line above the header)
+        // and the third's (one ragged row, and a widest row that comes
+        // last in a small file), reconciled: the width is the width
+        // most rows have, the header included; a wider row is shown
+        // whole and said.
+        let grant = TempDir::new().unwrap();
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let titled = testkit::write(
             grant.path(),
             "report.csv",
-            b"Quarterly report\nRegion,Q1,Q2,Q3\nEast,1,2,3\nWest,4,5,6,7\n",
+            b"Quarterly report\nRegion,Q1,Q2,Q3\nEast,1,2,3\nWest,4,5,6\n",
         );
-        let v = run(
-            &ReadDocument::default(),
-            &ctx(&grant),
-            json!({"path": path.to_string_lossy()}),
-        )
-        .await
-        .unwrap();
+        let v = run(&tool, &c, json!({"path": titled.to_string_lossy()}))
+            .await
+            .unwrap();
         assert_eq!(v["columns"], 4);
         assert_eq!(
             v["content"],
-            "| Quarterly report |  |  |  |\n| --- | --- | --- | --- |\n| Region | Q1 | Q2 | Q3 |\n| East | 1 | 2 | 3 |\n| West | 4 | 5 | 6 | 7 |"
+            "| Quarterly report |  |  |  |\n| --- | --- | --- | --- |\n| Region | Q1 | Q2 | Q3 |\n| East | 1 | 2 | 3 |\n| West | 4 | 5 | 6 |"
+        );
+        assert_eq!(v["warnings"], json!([]));
+
+        let ragged = testkit::write(grant.path(), "ragged.csv", b"a,b,c\n1,2,3,\n4,5,6\n7,8,9\n");
+        let v = run(&tool, &c, json!({"path": ragged.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_eq!(v["columns"], 3);
+        assert_eq!(
+            v["content"],
+            "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |  |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |"
         );
         assert_eq!(
             v["warnings"],
             json!(["Some rows have more columns than the header row."])
+        );
+
+        let totals = testkit::write(
+            grant.path(),
+            "totals.csv",
+            b"Region,Amount\nEast,10\nWest,20\nTotal,30,notes,extra\n",
+        );
+        let v = run(&tool, &c, json!({"path": totals.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_eq!(v["columns"], 2);
+        assert!(
+            v["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("| Total | 30 | notes | extra |")
         );
     }
 
@@ -1614,8 +1838,6 @@ mod tests {
 
     #[test]
     fn a_read_that_runs_long_returns_on_its_own_thread() {
-        // The readers check the deadline between pages and return with
-        // the sentence; no outer wait is involved here.
         let grant = TempDir::new().unwrap();
         let path = testkit::write(grant.path(), "slow.pdf", b"%PDF-1.4\n");
         let pages: Vec<&str> = vec!["p"; 40];
@@ -1648,8 +1870,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_open_that_cannot_be_interrupted_ends_at_the_limit_it_names() {
-        // The second reviewer's point: the outer wait had been tripled
-        // while the message still named the limit.
         let grant = TempDir::new().unwrap();
         let path = testkit::write(grant.path(), "stuck.pdf", b"%PDF-1.4\n");
         let stuck = ctx_with(
@@ -1696,7 +1916,7 @@ mod tests {
         assert_eq!(v["row_count"], 201);
         assert_eq!(v["columns"], 2);
         assert_eq!(v["truncated"], true);
-        assert!(returned_chars(&v) <= 1000, "{}", returned_chars(&v));
+        within(&v, 1000);
         let content = v["content"].as_str().unwrap();
         assert!(
             content.starts_with("| name | amount |\n| --- | --- |\n| Person number 1 | 10 |\n"),
@@ -1725,7 +1945,7 @@ mod tests {
             .unwrap();
         assert_eq!(v["row_count"], 200_001);
         assert_eq!(v["truncated"], true);
-        assert!(returned_chars(&v) <= 16_000);
+        within(&v, 16_000);
     }
 
     #[tokio::test]
@@ -1872,7 +2092,7 @@ mod tests {
         let v = run(&tool, &c, json!({"path": path.to_string_lossy()}))
             .await
             .unwrap();
-        assert_eq!(v["all_sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(v["sheet_count"], 2);
         assert_eq!(v["sheets"].as_array().unwrap().len(), 1);
         assert_eq!(v["sheets"][0]["name"], "Summary");
         assert_eq!(
@@ -1881,8 +2101,6 @@ mod tests {
         );
         assert!(v["content"].as_str().unwrap().contains("Summary here"));
 
-        // The second reviewer's export: one sheet, too large. That is a
-        // refusal, not an empty spreadsheet.
         let only = testkit::write(
             grant.path(),
             "export.xlsx",

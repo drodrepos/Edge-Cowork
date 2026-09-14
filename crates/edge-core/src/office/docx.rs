@@ -25,6 +25,9 @@ const MAX_LEVEL: usize = 8;
 /// A header or footer part larger than this is not a header: it is not
 /// inflated for the side-part note.
 const MAX_SIDE_PART_BYTES: u64 = 1024 * 1024;
+/// The most header and footer bytes inflated altogether for the note.
+/// A real document's are kilobytes; this is the bound on the work.
+const MAX_SIDE_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Docx {
@@ -146,7 +149,7 @@ pub fn read(pkg: &mut Package, main_part: &str) -> Result<Docx, OfficeError> {
     let body = child(doc.root_element(), "body")
         .ok_or_else(|| OfficeError::Unreadable("the document has no body".into()))?;
     let mut blocks = Vec::new();
-    reader.walk_body(body, &mut blocks);
+    reader.read_body(body, &mut blocks);
     reader.note_side_parts(pkg, dir)?;
     Ok(Docx {
         blocks,
@@ -270,7 +273,7 @@ impl Reader {
         }
     }
 
-    fn walk_body(&mut self, node: Node, blocks: &mut Vec<Block>) {
+    fn read_body(&mut self, node: Node, blocks: &mut Vec<Block>) {
         for c in elements(node) {
             match c.tag_name().name() {
                 "p" => {
@@ -285,10 +288,10 @@ impl Reader {
                 }
                 "sdt" => {
                     if let Some(content) = child(c, "sdtContent") {
-                        self.walk_body(content, blocks);
+                        self.read_body(content, blocks);
                     }
                 }
-                "customXml" => self.walk_body(c, blocks),
+                "customXml" => self.read_body(c, blocks),
                 "altChunk" => self.warnings.note(EMBEDDED),
                 _ => {}
             }
@@ -425,16 +428,24 @@ impl Reader {
                 (file.starts_with("header") || file.starts_with("footer")) && file.ends_with(".xml")
             })
             .collect();
+        let mut left = MAX_SIDE_BYTES;
         for name in side {
-            if pkg
-                .declared_size(&name)
-                .is_some_and(|size| size > MAX_SIDE_PART_BYTES)
-            {
+            let Some(size) = pkg.declared_size(&name) else {
+                continue;
+            };
+            if size > MAX_SIDE_PART_BYTES || size > left {
                 continue;
             }
-            if let Some(text) = pkg.part(&name)?
-                && has_text(parse_xml(&text)?.root_element())
-            {
+            left -= size;
+            // A side part that cannot be read is not the body's problem;
+            // only the deadline is.
+            let text = match pkg.part(&name) {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(OfficeError::TimedOut(secs)) => return Err(OfficeError::TimedOut(secs)),
+                Err(_) => continue,
+            };
+            if parse_xml(&text).is_ok_and(|doc| has_text(doc.root_element())) {
                 self.warnings.note(HEADERS);
                 break;
             }
@@ -640,10 +651,32 @@ mod tests {
             &[("word/header1.xml", &huge)],
         );
         assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
+
+        // The third reviewer's file: a side part that is not XML. Not
+        // the body's problem.
+        let d = read_docx(
+            "<w:p><w:r><w:t>body</w:t></w:r></w:p>",
+            &[("word/header1.xml", "<w:hdr><w:p><w:r><w:t>unclosed")],
+        );
+        assert_eq!(d.blocks.len(), 1);
+        assert!(d.warnings.as_slice().is_empty());
+
+        // The work is bounded by bytes, not by a count: thirty-two
+        // parts of a megabyte each, the text in the last, all read.
+        let padded = format!(
+            "{}{}",
+            text,
+            " ".repeat(MAX_SIDE_PART_BYTES as usize - text.len())
+        );
+        let names: Vec<String> = (1..=32).map(|i| format!("word/footer{i:03}.xml")).collect();
+        let mut parts: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), empty)).collect();
+        parts.last_mut().unwrap().1 = &padded;
+        let d = read_docx("<w:p><w:r><w:t>body</w:t></w:r></w:p>", &parts);
+        assert_eq!(d.warnings.as_slice(), &[HEADERS]);
     }
 
     #[test]
-    fn content_controls_are_walked_and_nested_tables_flatten_into_the_cell() {
+    fn content_controls_are_read_and_nested_tables_flatten_into_the_cell() {
         let body = r#"
 <w:sdt><w:sdtContent><w:p><w:r><w:t>Inside control</w:t></w:r></w:p></w:sdtContent></w:sdt>
 <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Outer</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>in</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>ner</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:tc></w:tr></w:tbl>"#;

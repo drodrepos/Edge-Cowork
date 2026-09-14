@@ -42,6 +42,9 @@ pub const MAX_XML_DEPTH: usize = 64;
 /// with many pictures a few hundred; the count is read from the
 /// archive's end record before the zip crate builds its directory.
 pub const MAX_PACKAGE_ENTRIES: u64 = 10_000;
+/// The largest central directory a package may carry: what the zip
+/// crate holds in memory for the part list.
+pub const MAX_DIRECTORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// When a read must stop. Checked between parts, rows, and pages, so a
 /// read that runs long returns on its own thread instead of being
@@ -334,41 +337,79 @@ impl Package {
 
 /// How many parts the archive lists, from its end-of-central-directory
 /// record: the last record in the file, found by scanning back over the
-/// comment it may carry. An archive whose record points at a ZIP64
-/// record is refused outright: the zip crate would take the ZIP64
-/// count over this one, and no Office program writes ZIP64.
+/// comment it may carry. When that record defers to a ZIP64 record —
+/// some export libraries write one even for small files — the count
+/// comes from there, since that is the one the zip crate will trust.
+/// The directory's size is checked on the way, as it is what the zip
+/// crate holds in memory.
 fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     const SIGNATURE: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const LOCATOR: [u8; 4] = [0x50, 0x4B, 0x06, 0x07];
+    const ZIP64_RECORD: [u8; 4] = [0x50, 0x4B, 0x06, 0x06];
     const RECORD: usize = 22;
+    const LOCATOR_LEN: usize = 20;
+    const ZIP64_RECORD_LEN: usize = 56;
     const MAX_COMMENT: u64 = 65_535;
-    let damaged = || OfficeError::Unreadable("damaged package (no end record)".into());
+    let damaged = |what: &str| OfficeError::Unreadable(format!("damaged package ({what})"));
+    let io = |e: std::io::Error| OfficeError::Unreadable(e.to_string());
     let tail_len = len.min(RECORD as u64 + MAX_COMMENT);
     let mut tail = vec![0u8; tail_len as usize];
     file.seek(SeekFrom::Start(len - tail_len))
         .and_then(|_| file.read_exact(&mut tail))
-        .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
+        .map_err(io)?;
     let pos = tail
         .windows(SIGNATURE.len())
         .rposition(|w| w == SIGNATURE)
-        .ok_or_else(damaged)?;
+        .ok_or_else(|| damaged("no end record"))?;
     let record = &tail[pos..];
     if record.len() < RECORD {
-        return Err(damaged());
+        return Err(damaged("short end record"));
     }
-    let u16_at = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]);
-    let u32_at = |at: usize| {
-        u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let u64_at = |b: &[u8], at: usize| {
+        let mut bytes = [0u8; 8];
+        bytes.copy_from_slice(&b[at..at + 8]);
+        u64::from_le_bytes(bytes)
     };
-    let zip64 = u16_at(8) == u16::MAX
-        || u16_at(10) == u16::MAX
-        || u32_at(12) == u32::MAX
-        || u32_at(16) == u32::MAX;
-    if zip64 {
-        return Err(OfficeError::TooLarge(
-            "it is a ZIP64 archive, which no Office program writes".into(),
-        ));
+    let directory_cap = |size: u64| {
+        if size > MAX_DIRECTORY_BYTES {
+            Err(OfficeError::TooLarge(format!(
+                "its part directory is {} MB and the limit is {} MB",
+                size / (1024 * 1024),
+                MAX_DIRECTORY_BYTES / (1024 * 1024)
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    let zip64 = u16_at(record, 8) == u16::MAX
+        || u16_at(record, 10) == u16::MAX
+        || u32_at(record, 12) == u32::MAX
+        || u32_at(record, 16) == u32::MAX;
+    if !zip64 {
+        directory_cap(u32_at(record, 12) as u64)?;
+        return Ok(u16_at(record, 10) as u64);
     }
-    Ok(u16_at(10) as u64)
+    if pos < LOCATOR_LEN || tail[pos - LOCATOR_LEN..pos - LOCATOR_LEN + 4] != LOCATOR {
+        return Err(damaged("no ZIP64 locator"));
+    }
+    let at = u64_at(&tail[pos - LOCATOR_LEN..pos], 8);
+    if at
+        .checked_add(ZIP64_RECORD_LEN as u64)
+        .is_none_or(|end| end > len)
+    {
+        return Err(damaged("ZIP64 record out of range"));
+    }
+    let mut zip64_record = [0u8; ZIP64_RECORD_LEN];
+    file.seek(SeekFrom::Start(at))
+        .and_then(|_| file.read_exact(&mut zip64_record))
+        .map_err(io)?;
+    if zip64_record[..4] != ZIP64_RECORD {
+        return Err(damaged("no ZIP64 record"));
+    }
+    directory_cap(u64_at(&zip64_record, 40))?;
+    Ok(u64_at(&zip64_record, 32))
 }
 
 fn part_too_large(name: &str) -> String {
@@ -720,23 +761,71 @@ mod tests {
         let mut file = std::fs::File::open(&path).unwrap();
         assert_eq!(entry_count(&mut file, ok.len() as u64).unwrap(), 5);
         assert!(Package::open(&path, Deadline::none()).is_ok());
-        // A ZIP64 marker in the record: refused, since the zip crate
-        // would read the ZIP64 count instead of the one checked here.
-        let mut zip64 = ok.clone();
-        let eocd = zip64
-            .windows(4)
-            .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
-            .unwrap();
-        zip64[eocd + 16..eocd + 20].copy_from_slice(&[0xFF; 4]);
+        // A ZIP64 marker in the record: the count comes from the ZIP64
+        // record the zip crate would trust (the third reviewer's export
+        // library writes one for small files too), and the cap applies
+        // to it. Built by hand: the ZIP64 record, its locator, then the
+        // classic record with its count at the marker.
+        let zip64_tail = |entries: u64, directory: u64| -> Vec<u8> {
+            let mut bytes = ok.clone();
+            let eocd = bytes
+                .windows(4)
+                .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
+                .unwrap();
+            let mut classic = bytes[eocd..].to_vec();
+            bytes.truncate(eocd);
+            let record_at = bytes.len() as u64;
+            let mut record = vec![0x50, 0x4B, 0x06, 0x06];
+            record.extend_from_slice(&44u64.to_le_bytes());
+            record.extend_from_slice(&[0u8; 20]);
+            record.extend_from_slice(&entries.to_le_bytes());
+            record.extend_from_slice(&directory.to_le_bytes());
+            record.extend_from_slice(&[0u8; 8]);
+            assert_eq!(record.len(), 56);
+            bytes.extend_from_slice(&record);
+            bytes.extend_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
+            bytes.extend_from_slice(&[0u8; 4]);
+            bytes.extend_from_slice(&record_at.to_le_bytes());
+            bytes.extend_from_slice(&1u32.to_le_bytes());
+            classic[10..12].copy_from_slice(&[0xFF, 0xFF]);
+            bytes.extend_from_slice(&classic);
+            bytes
+        };
+        let small = zip64_tail(5, 700);
         let path = dir.path().join("zip64.docx");
-        std::fs::write(&path, &zip64).unwrap();
+        std::fs::write(&path, &small).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(entry_count(&mut file, small.len() as u64).unwrap(), 5);
+        let many = zip64_tail(5_000_000, 700);
+        std::fs::write(&path, &many).unwrap();
         assert_eq!(
             Package::open(&path, Deadline::none())
                 .err()
                 .unwrap()
                 .to_string(),
-            "is too large to read: it is a ZIP64 archive, which no Office program writes"
+            "is too large to read: it lists 5000000 parts and the limit is 10000"
         );
+        let wide = zip64_tail(5, 40 * 1024 * 1024);
+        std::fs::write(&path, &wide).unwrap();
+        assert_eq!(
+            Package::open(&path, Deadline::none())
+                .err()
+                .unwrap()
+                .to_string(),
+            "is too large to read: its part directory is 40 MB and the limit is 16 MB"
+        );
+        // A marker with no ZIP64 record behind it: damaged, not a panic.
+        let mut bare = ok.clone();
+        let eocd = bare
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
+            .unwrap();
+        bare[eocd + 16..eocd + 20].copy_from_slice(&[0xFF; 4]);
+        std::fs::write(&path, &bare).unwrap();
+        assert!(matches!(
+            Package::open(&path, Deadline::none()).err().unwrap(),
+            OfficeError::Unreadable(_)
+        ));
         // No end record at all: an ordinary error, not a panic.
         let path = dir.path().join("junk.docx");
         std::fs::write(&path, b"PK\x03\x04 not really").unwrap();
