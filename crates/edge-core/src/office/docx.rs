@@ -20,6 +20,11 @@ pub const COMMENTS: &str = "Comments are not included.";
 pub const HEADERS: &str = "Headers and footers are not included.";
 pub const EMBEDDED: &str = "Content embedded from another file is not included.";
 
+/// Word's deepest list level; a file claiming more is treated as this.
+const MAX_LEVEL: usize = 8;
+/// The most header and footer parts examined for the side-part note.
+const MAX_SIDE_PARTS: usize = 32;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Docx {
     pub blocks: Vec<Block>,
@@ -170,6 +175,7 @@ impl Reader {
                 .and_then(|p| child(p, "outlineLvl"))
                 .and_then(|o| attr(o, "val"))
                 .and_then(|v| v.parse::<u8>().ok())
+                .filter(|v| *v < 9)
                 .map(|v| v + 1);
             let num = ppr.and_then(|p| child(p, "numPr")).and_then(num_pr);
             self.styles.insert(
@@ -417,6 +423,7 @@ impl Reader {
                 let file = n.rsplit('/').next().unwrap_or(n);
                 (file.starts_with("header") || file.starts_with("footer")) && file.ends_with(".xml")
             })
+            .take(MAX_SIDE_PARTS)
             .collect();
         for name in side {
             if let Some(text) = pkg.part(&name)?
@@ -434,8 +441,9 @@ fn num_pr(num_pr: Node) -> Option<(String, usize)> {
     let id = child(num_pr, "numId").and_then(|n| attr(n, "val"))?;
     let ilvl = child(num_pr, "ilvl")
         .and_then(|n| attr(n, "val"))
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(MAX_LEVEL);
     Some((id.to_string(), ilvl))
 }
 
@@ -464,12 +472,12 @@ fn heading_level(name: &str) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::office::testkit;
+    use crate::office::{Deadline, testkit};
 
     fn read_docx(body: &str, extra: &[(&str, &str)]) -> Docx {
         let dir = tempfile::TempDir::new().unwrap();
         let path = testkit::write(dir.path(), "t.docx", &testkit::docx(body, extra));
-        let mut pkg = Package::open(&path).unwrap();
+        let mut pkg = Package::open(&path, Deadline::none()).unwrap();
         let (format, main) = pkg.office_kind().unwrap().unwrap();
         assert_eq!(format, super::super::Format::Docx);
         read(&mut pkg, &main).unwrap()
@@ -565,6 +573,63 @@ mod tests {
             (p.style.as_deref(), p.heading, p.list),
             (Some("Missing"), None, None)
         );
+    }
+
+    #[test]
+    fn levels_the_file_claims_are_clamped_never_used_as_sizes() {
+        // The reviewer's file: an ilvl of 100000000000 would have sized
+        // the indentation; an outline level of 255 overflowed a u8.
+        let styles = r#"<?xml version="1.0"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:style w:type="paragraph" w:styleId="Over"><w:name w:val="Over"/><w:pPr><w:outlineLvl w:val="255"/></w:pPr></w:style>
+</w:styles>"#;
+        let body = r#"
+<w:p><w:pPr><w:numPr><w:ilvl w:val="100000000000"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>deep bullet</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>level one</w:t></w:r></w:p>
+<w:p><w:pPr><w:pStyle w:val="Over"/></w:pPr><w:r><w:t>no heading</w:t></w:r></w:p>"#;
+        let levels: String = (0..=8)
+            .map(|l| format!(r#"<w:lvl w:ilvl="{l}"><w:numFmt w:val="bullet"/></w:lvl>"#))
+            .collect();
+        let numbering = format!(
+            r#"<?xml version="1.0"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0">{levels}</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        );
+        let d = read_docx(
+            body,
+            &[
+                ("word/styles.xml", styles),
+                ("word/numbering.xml", &numbering),
+            ],
+        );
+        let Block::Paragraph(p) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(p.list.map(|l| l.level), Some(8));
+        assert_eq!(
+            d.blocks[0].markdown(),
+            format!("{}- deep bullet", "  ".repeat(8))
+        );
+        assert_eq!(d.blocks[1].markdown(), "  - level one");
+        let Block::Paragraph(p) = &d.blocks[2] else {
+            panic!()
+        };
+        assert_eq!(p.heading, None);
+    }
+
+    #[test]
+    fn only_so_many_header_and_footer_parts_are_opened() {
+        // The reviewer's file: 20,000 header parts, each inflating to
+        // the part cap, all opened for one note.
+        let empty = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>"#;
+        let text = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Confidential</w:t></w:r></w:p></w:hdr>"#;
+        let names: Vec<String> = (1..=MAX_SIDE_PARTS + 1)
+            .map(|i| format!("word/header{i:05}.xml"))
+            .collect();
+        let mut parts: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), empty)).collect();
+        parts.last_mut().unwrap().1 = text;
+        let d = read_docx("<w:p><w:r><w:t>body</w:t></w:r></w:p>", &parts);
+        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
+        parts[MAX_SIDE_PARTS - 1].1 = text;
+        let d = read_docx("<w:p><w:r><w:t>body</w:t></w:r></w:p>", &parts);
+        assert_eq!(d.warnings.as_slice(), &[HEADERS]);
     }
 
     #[test]

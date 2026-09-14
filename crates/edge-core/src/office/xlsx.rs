@@ -15,6 +15,13 @@ use super::{
 const UNIX_DAYS_TO_1900_SYSTEM: i64 = 25569;
 const UNIX_DAYS_TO_1904_SYSTEM: i64 = 24107;
 
+/// Excel's own grid. A reference past it is not a cell, and it is never
+/// used as a size.
+pub const MAX_COLS: u32 = 16_384;
+pub const MAX_ROWS: u32 = 1_048_576;
+
+pub const GRID: &str = "Cells beyond Excel's grid (column XFD, row 1048576) were ignored.";
+
 pub struct Workbook {
     pub sheets: Vec<SheetInfo>,
     pub warnings: Warnings,
@@ -38,13 +45,15 @@ pub struct Sheet {
     pub rows: Vec<Row>,
     pub max_row: u32,
     pub max_col: u32,
-    pub formulas: Vec<Formula>,
 }
 
+/// A row that holds something: its cells with a value, and its formulas.
+/// A cell whose formula last evaluated to nothing is still a cell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub r: u32,
     pub cells: Vec<Cell>,
+    pub formulas: Vec<Formula>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,32 +161,64 @@ impl Workbook {
         })
     }
 
-    pub fn sheet(&self, pkg: &mut Package, info: &SheetInfo) -> Result<Option<Sheet>, OfficeError> {
+    /// One sheet's cells; `None` for a sheet without cells, and for a
+    /// sheet too large to read, which is noted in `warnings` and skipped
+    /// so the rest of the workbook still comes back.
+    pub fn sheet(
+        &self,
+        pkg: &mut Package,
+        info: &SheetInfo,
+        warnings: &mut Warnings,
+    ) -> Result<Option<Sheet>, OfficeError> {
         let Some(part) = &info.part else {
             return Ok(None);
         };
+        match self.read_sheet(pkg, info, part, warnings) {
+            Err(OfficeError::TooLarge(detail)) => {
+                warnings.note(format!("Sheet '{}' was skipped: {detail}.", info.name));
+                Ok(None)
+            }
+            other => other.map(Some),
+        }
+    }
+
+    fn read_sheet(
+        &self,
+        pkg: &mut Package,
+        info: &SheetInfo,
+        part: &str,
+        warnings: &mut Warnings,
+    ) -> Result<Sheet, OfficeError> {
         let text = pkg
             .part(part)?
             .ok_or_else(|| OfficeError::Unreadable(format!("the part {part} is missing")))?;
         let doc = parse_xml(&text)?;
-        let mut rows = Vec::new();
-        let mut formulas = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
         let (mut max_row, mut max_col) = (0, 0);
         if let Some(data) = child(doc.root_element(), "sheetData") {
-            let mut next_row = 1;
+            let mut next_row: u32 = 1;
             for row_node in children(data, "row") {
                 let r = attr(row_node, "r")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(next_row);
-                next_row = r + 1;
+                next_row = r.saturating_add(1);
+                if r == 0 || r > MAX_ROWS {
+                    warnings.note(GRID);
+                    continue;
+                }
                 let mut cells = Vec::new();
+                let mut formulas = Vec::new();
                 let mut next_col = 1;
                 for c in children(row_node, "c") {
                     let (col, reference) = match attr(c, "r").and_then(parse_ref) {
                         Some((col, _)) => (col, attr(c, "r").unwrap_or_default().to_string()),
                         None => (next_col, format!("{}{r}", col_letters(next_col))),
                     };
-                    next_col = col + 1;
+                    next_col = col.saturating_add(1);
+                    if col > MAX_COLS {
+                        warnings.note(GRID);
+                        continue;
+                    }
                     let kind = attr(c, "t").unwrap_or("n");
                     let style = attr(c, "s")
                         .and_then(|s| s.parse::<usize>().ok())
@@ -198,27 +239,29 @@ impl Workbook {
                         "str" | "e" => raw.to_string(),
                         _ => number_value(raw, style, self.date1904),
                     };
-                    if let Some(f) = child(c, "f") {
+                    let has_formula = if let Some(f) = child(c, "f") {
                         let text = f.text().unwrap_or("").trim();
-                        let shared_master = attr(f, "t") == Some("shared") && text.is_empty();
+                        let shared = attr(f, "t") == Some("shared");
+                        let si = attr(f, "si").map(str::to_string);
+                        // A shared group's master carries the text and
+                        // marks the group; the others name the group
+                        // and are resolved to the master's reference
+                        // once the sheet is read.
                         formulas.push(Formula {
                             reference: reference.clone(),
-                            formula: (!shared_master).then(|| text.to_string()),
-                            shared_with: None,
+                            formula: (!text.is_empty()).then(|| text.to_string()),
+                            shared_with: match (shared, text.is_empty(), si) {
+                                (true, true, Some(si)) => Some(format!("?{si}")),
+                                (true, false, Some(si)) => Some(format!("={si}")),
+                                _ => None,
+                            },
                             value: value.clone(),
                         });
-                        if shared_master {
-                            // Resolved after the walk: the master of a
-                            // shared group carries `si` and `ref`.
-                            let si = attr(f, "si").unwrap_or("").to_string();
-                            formulas.last_mut().unwrap().shared_with = Some(si);
-                        } else if attr(f, "t") == Some("shared")
-                            && let Some(si) = attr(f, "si")
-                        {
-                            formulas.last_mut().unwrap().shared_with = Some(format!("={si}"));
-                        }
-                    }
-                    if !value.is_empty() {
+                        true
+                    } else {
+                        false
+                    };
+                    if !value.is_empty() || has_formula {
                         max_col = max_col.max(col);
                         cells.push(Cell {
                             col,
@@ -229,40 +272,37 @@ impl Workbook {
                 }
                 if !cells.is_empty() {
                     max_row = max_row.max(r);
-                    rows.push(Row { r, cells });
+                    rows.push(Row { r, cells, formulas });
                 }
             }
         }
-        resolve_shared(&mut formulas);
-        Ok(Some(Sheet {
+        resolve_shared(&mut rows);
+        Ok(Sheet {
             name: info.name.clone(),
             rows,
             max_row,
             max_col,
-            formulas,
-        }))
+        })
     }
 }
 
 /// Shared formulas: the group's master has the text and marks the group
 /// with `si`; the others name the master.
-fn resolve_shared(formulas: &mut [Formula]) {
-    let masters: HashMap<String, String> = formulas
+fn resolve_shared(rows: &mut [Row]) {
+    let masters: HashMap<String, String> = rows
         .iter()
+        .flat_map(|row| row.formulas.iter())
         .filter_map(|f| {
             let si = f.shared_with.as_ref()?.strip_prefix('=')?;
-            f.formula.as_ref()?;
             Some((si.to_string(), f.reference.clone()))
         })
         .collect();
-    for f in formulas.iter_mut() {
+    for f in rows.iter_mut().flat_map(|row| row.formulas.iter_mut()) {
         match f.shared_with.take() {
-            Some(marker) if marker.starts_with('=') => {
-                // The master itself: it has the text, and shares nothing.
-                f.shared_with = None;
-            }
-            Some(si) => {
-                f.shared_with = masters.get(&si).cloned();
+            Some(marker) if marker.starts_with('=') => {}
+            Some(marker) => {
+                let si = marker.trim_start_matches('?');
+                f.shared_with = masters.get(si).cloned();
                 if f.shared_with.is_none() {
                     f.formula = Some(String::new());
                 }
@@ -486,7 +526,7 @@ pub fn col_letters(mut col: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::office::testkit;
+    use crate::office::{Deadline, testkit};
 
     #[test]
     fn references_and_letters_round_trip() {
@@ -562,11 +602,20 @@ mod tests {
     fn open_book(bytes: &[u8]) -> (tempfile::TempDir, Package, Workbook) {
         let dir = tempfile::TempDir::new().unwrap();
         let path = testkit::write(dir.path(), "t.xlsx", bytes);
-        let mut pkg = Package::open(&path).unwrap();
+        let mut pkg = Package::open(&path, Deadline::none()).unwrap();
         let (format, main) = pkg.office_kind().unwrap().unwrap();
         assert_eq!(format, super::super::Format::Xlsx);
         let book = Workbook::open(&mut pkg, &main).unwrap();
         (dir, pkg, book)
+    }
+
+    fn formula<'a>(sheet: &'a Sheet, reference: &str) -> &'a Formula {
+        sheet
+            .rows
+            .iter()
+            .flat_map(|row| row.formulas.iter())
+            .find(|f| f.reference == reference)
+            .unwrap()
     }
 
     #[test]
@@ -591,7 +640,12 @@ mod tests {
         assert_eq!(book.find("Notes").map(|s| s.n), Some(2));
         assert_eq!(book.find("2").map(|s| s.name.as_str()), Some("Notes"));
         assert_eq!(book.find("Nope"), None);
-        let sheet = book.sheet(&mut pkg, &book.sheets[0]).unwrap().unwrap();
+        let mut warnings = Warnings::default();
+        let sheet = book
+            .sheet(&mut pkg, &book.sheets[0], &mut warnings)
+            .unwrap()
+            .unwrap();
+        assert!(warnings.as_slice().is_empty());
         assert_eq!((sheet.max_row, sheet.max_col), (8, 4));
         let cell = |r: &str| {
             sheet
@@ -610,22 +664,20 @@ mod tests {
         assert_eq!(cell("A8").as_deref(), Some("2023-07-16"));
         assert_eq!(cell("B8").as_deref(), Some("2023-07-16 18:00"));
         assert_eq!(cell("C8").as_deref(), Some("45123"));
-        let formula = |r: &str| {
-            sheet
-                .formulas
-                .iter()
-                .find(|f| f.reference == r)
-                .cloned()
-                .unwrap()
-        };
-        assert_eq!(formula("B4").formula.as_deref(), Some("SUM(B2:B3)"));
-        assert_eq!(formula("B4").value, "1650.5");
-        assert_eq!(formula("A4").formula.as_deref(), Some("\"Total\"&\"\""));
-        assert_eq!(formula("B5").formula.as_deref(), Some("B4*2"));
-        assert_eq!(formula("B5").shared_with, None);
-        assert_eq!(formula("B6").formula, None);
-        assert_eq!(formula("B6").shared_with.as_deref(), Some("B5"));
-        assert_eq!(formula("B6").value, "6602");
+        assert_eq!(formula(&sheet, "B4").formula.as_deref(), Some("SUM(B2:B3)"));
+        assert_eq!(formula(&sheet, "B4").value, "1650.5");
+        assert_eq!(
+            formula(&sheet, "A4").formula.as_deref(),
+            Some("\"Total\"&\"\"")
+        );
+        assert_eq!(formula(&sheet, "B5").formula.as_deref(), Some("B4*2"));
+        assert_eq!(formula(&sheet, "B5").shared_with, None);
+        assert_eq!(formula(&sheet, "B6").formula, None);
+        assert_eq!(formula(&sheet, "B6").shared_with.as_deref(), Some("B5"));
+        assert_eq!(formula(&sheet, "B6").value, "6602");
+        // Formulas live on their row: no scan of the sheet per row.
+        assert_eq!(sheet.rows[3].r, 4);
+        assert_eq!(sheet.rows[3].formulas.len(), 3);
         assert_eq!(
             sheet.header_line(),
             "|  | A | B | C | D |\n| --- | --- | --- | --- | --- |"
@@ -673,8 +725,100 @@ mod tests {
             book.warnings.as_slice(),
             &["Sheet 'Chart' is a chart sheet and was skipped."]
         );
-        assert!(book.sheet(&mut pkg, &book.sheets[2]).unwrap().is_none());
-        let old = book.sheet(&mut pkg, &book.sheets[1]).unwrap().unwrap();
+        let mut warnings = Warnings::default();
+        assert!(
+            book.sheet(&mut pkg, &book.sheets[2], &mut warnings)
+                .unwrap()
+                .is_none()
+        );
+        let old = book
+            .sheet(&mut pkg, &book.sheets[1], &mut warnings)
+            .unwrap()
+            .unwrap();
         assert_eq!(old.rows[0].cells[0].value, "1904-01-02");
+    }
+
+    #[test]
+    fn a_row_of_formulas_that_evaluated_to_nothing_is_still_a_row() {
+        // The reviewer's sheet: =IF(A5="","",VLOOKUP(...)) cells whose
+        // last-saved result was blank vanished, formulas and all.
+        let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Key</t></is></c></row>
+<row r="5"><c r="B5" t="str"><f>IF(A5="","",VLOOKUP(A5,D:E,2,0))</f><v></v></c><c r="C5" t="str"><f>IF(A5="","",1)</f></c></row>"#;
+        let (_dir, mut pkg, book) = open_book(&testkit::xlsx(&[("Data", rows)], None, None));
+        let mut warnings = Warnings::default();
+        let sheet = book
+            .sheet(&mut pkg, &book.sheets[0], &mut warnings)
+            .unwrap()
+            .unwrap();
+        assert_eq!((sheet.max_row, sheet.max_col), (5, 3));
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows[1].r, 5);
+        assert_eq!(sheet.rows[1].cells.len(), 2);
+        assert_eq!(sheet.rows[1].cells[0].value, "");
+        assert_eq!(
+            formula(&sheet, "B5").formula.as_deref(),
+            Some("IF(A5=\"\",\"\",VLOOKUP(A5,D:E,2,0))")
+        );
+        assert_eq!(formula(&sheet, "C5").value, "");
+        assert_eq!(sheet.row_line(&sheet.rows[1]), "| 5 |  |  |  |");
+    }
+
+    #[test]
+    fn a_reference_past_the_grid_is_ignored_not_used_as_a_size() {
+        // The reviewer's cell: r="ZZZZZZ1" made max_col 321 million and
+        // the header line a multi-gigabyte allocation.
+        let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>near</t></is></c><c r="ZZZZZZ1" t="inlineStr"><is><t>far</t></is></c></row>
+<row r="99999999"><c r="A99999999" t="inlineStr"><is><t>deep</t></is></c></row>
+<row r="2"><c r="XFD2" t="inlineStr"><is><t>edge</t></is></c></row>"#;
+        let (_dir, mut pkg, book) = open_book(&testkit::xlsx(&[("Data", rows)], None, None));
+        let mut warnings = Warnings::default();
+        let sheet = book
+            .sheet(&mut pkg, &book.sheets[0], &mut warnings)
+            .unwrap()
+            .unwrap();
+        assert_eq!((sheet.max_row, sheet.max_col), (2, MAX_COLS));
+        assert_eq!(sheet.rows.len(), 2);
+        assert_eq!(sheet.rows[0].cells.len(), 1);
+        assert_eq!(warnings.as_slice(), &[GRID]);
+        // Bounded by the grid, not by the file: the widest possible
+        // header is a few hundred kilobytes, never gigabytes.
+        let header = sheet.header_line();
+        assert!(
+            header.ends_with("| XFD |\n") || header.contains("| XFD |\n|"),
+            "{}",
+            &header[..40]
+        );
+        assert!(header.len() < 300_000, "{}", header.len());
+        assert!(sheet.row_line(&sheet.rows[0]).len() < 100_000);
+    }
+
+    #[test]
+    fn a_sheet_too_large_to_read_is_skipped_and_the_rest_of_the_workbook_comes_back() {
+        // The reviewer's workbook: a 90,000-row sheet inflating past the
+        // part cap refused the whole file, small Summary tab and all.
+        let padding = " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize);
+        let big =
+            format!(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>big</t></is></c></row>{padding}"#);
+        let small = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Summary here</t></is></c></row>"#;
+        let (_dir, mut pkg, book) = open_book(&testkit::xlsx(
+            &[("Data", &big), ("Summary", small)],
+            None,
+            None,
+        ));
+        let mut warnings = Warnings::default();
+        assert!(
+            book.sheet(&mut pkg, &book.sheets[0], &mut warnings)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            warnings.as_slice(),
+            &["Sheet 'Data' was skipped: the part xl/worksheets/sheet1.xml is over 32 MB."]
+        );
+        let summary = book
+            .sheet(&mut pkg, &book.sheets[1], &mut warnings)
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.rows[0].cells[0].value, "Summary here");
     }
 }

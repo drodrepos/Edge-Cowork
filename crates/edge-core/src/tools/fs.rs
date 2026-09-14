@@ -113,7 +113,7 @@ impl Tool for ReadFile {
         let path = ctx.guard.resolve(raw)?;
         let text = std::fs::read_to_string(&path).map_err(|e| match e.kind() {
             std::io::ErrorKind::InvalidData => ToolError::Failed(format!(
-                "{} is not a plain-text file; for a Word, Excel, PowerPoint, PDF, or CSV file use read_document",
+                "{} is not UTF-8 text, so read_file cannot show it. If it is a Word, Excel, PowerPoint, PDF, or CSV file, use read_document; text in another encoding must be re-saved as UTF-8 first",
                 display_name(raw)
             )),
             _ => ToolError::Io(format!("{raw}: {e}")),
@@ -2340,7 +2340,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             err.to_string(),
-            "report.docx is not a plain-text file; for a Word, Excel, PowerPoint, PDF, or CSV file use read_document"
+            "report.docx is not UTF-8 text, so read_file cannot show it. If it is a Word, Excel, PowerPoint, PDF, or CSV file, use read_document; text in another encoding must be re-saved as UTF-8 first"
         );
         assert_eq!(err.to_result_value()["error"]["type"], "failed");
     }

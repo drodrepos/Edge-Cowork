@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 use crate::office::docx::{self, Block};
 use crate::office::pdf::PdfReader;
 use crate::office::pptx::{Deck, Shape, SlideInfo};
-use crate::office::xlsx::{Workbook, parse_ref};
+use crate::office::xlsx::{Sheet, SheetInfo, Workbook};
 use crate::office::{
-    Format, OfficeError, Package, Sniff, Warnings, delimited, pipe_row, pipe_rule, sniff,
+    Deadline, Format, OfficeError, Package, Sniff, Warnings, delimited, pipe_row, pipe_rule, sniff,
 };
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
@@ -26,10 +26,14 @@ const DEFAULT_MAX_CHARS: usize = 16_000;
 const MIN_MAX_CHARS: usize = 1_000;
 const MAX_MAX_CHARS: usize = 200_000;
 
-/// How long one read may take before the call gives up. A read that
-/// runs past it finishes on its own thread and is thrown away; the
-/// model gets a sentence saying so.
+/// How long one read may take. The readers check the deadline between
+/// parts, rows, and pages and return on their own thread; the tool
+/// waits three times as long before giving up on a thread that never
+/// reached a check.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many rows or pages go by between deadline checks.
+const CHECK_EVERY: usize = 256;
 
 pub struct ReadDocument {
     pub timeout: Duration,
@@ -48,6 +52,7 @@ struct Request {
     raw: String,
     name: String,
     sheet: Option<String>,
+    from_sheet: Option<usize>,
     slide: Option<usize>,
     page: Option<usize>,
     from: usize,
@@ -56,14 +61,17 @@ struct Request {
 }
 
 impl Request {
-    /// The arguments a follow-up call needs, with the selector and
-    /// starting point filled in.
-    fn continue_with(&self, selector: Option<(&str, Value)>, from: usize) -> Value {
-        let mut next = json!({"path": self.raw, "from": from});
-        if let Some((key, value)) = selector {
-            next[key] = value;
+    /// The arguments of the call that returns what this one did not:
+    /// the path, the position, and the cap when one was given or a cut
+    /// piece needs a larger one.
+    fn next_call(&self, position: &[(&str, Value)], max_chars: Option<usize>) -> Value {
+        let mut next = json!({"path": self.raw});
+        for (key, value) in position {
+            next[*key] = value.clone();
         }
-        if self.max_chars_given {
+        if let Some(cap) = max_chars {
+            next["max_chars"] = json!(cap);
+        } else if self.max_chars_given {
             next["max_chars"] = json!(self.max_chars);
         }
         next
@@ -81,15 +89,16 @@ impl Tool for ReadDocument {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with the document's structure beside it: numbered paragraphs with their styles and tables for a Word file; each sheet's grid with the values the file holds, plus every formula as it appears in the formula bar, for a spreadsheet — nothing is recalculated, the values are what the last save left; slides with titles, text, and speaker notes for a deck; pages for a PDF; rows for CSV. A long document stops at max_chars with truncated: true and a `continue` object holding the arguments for the next call. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
+            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with the document's structure beside it: numbered paragraphs with their styles and tables for a Word file; each sheet's grid with the values the file holds, plus every formula as it appears in the formula bar, for a spreadsheet — nothing is recalculated, the values are what the last save left; slides with titles, text, and speaker notes for a deck; pages for a PDF; rows for CSV. max_chars caps everything returned, content and structure together. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
                     "sheet": {"type": "string", "description": "Spreadsheets: one sheet by name or 1-based number (default: every sheet)"},
+                    "from_sheet": {"type": "integer", "description": "Spreadsheets: go on from this sheet number through the rest; comes from `continue`"},
                     "slide": {"type": "integer", "description": "Decks: one slide by 1-based number (default: every slide)"},
                     "page": {"type": "integer", "description": "PDFs: one page by 1-based number (default: every page)"},
-                    "from": {"type": "integer", "description": "Start here: a paragraph number (Word), row (spreadsheet or CSV), slide, or page. Copy it from a previous result's `continue`."},
-                    "max_chars": {"type": "integer", "description": "Most characters of content to return (default 16000)"}
+                    "from": {"type": "integer", "description": "Start here: a paragraph number (Word), row (spreadsheet or CSV), slide, or page; comes from `continue`"},
+                    "max_chars": {"type": "integer", "description": "Most characters to return, content and structure together (default 16000, at most 200000)"}
                 }),
                 &["path"],
             ),
@@ -126,6 +135,7 @@ impl Tool for ReadDocument {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            from_sheet: opt_u64(&args, "from_sheet").map(|n| n as usize),
             slide: opt_u64(&args, "slide").map(|n| n as usize),
             page: opt_u64(&args, "page").map(|n| n as usize),
             from: opt_u64(&args, "from").unwrap_or(1).max(1) as usize,
@@ -135,16 +145,14 @@ impl Tool for ReadDocument {
         };
         let name = request.name.clone();
         let pdf = ctx.pdf.clone();
-        let work = tokio::task::spawn_blocking(move || read_any(&request, pdf.as_ref()));
-        match tokio::time::timeout(self.timeout, work).await {
+        let deadline = Deadline::after(self.timeout);
+        let work = tokio::task::spawn_blocking(move || read_any(&request, pdf.as_ref(), deadline));
+        match tokio::time::timeout(self.timeout * 3, work).await {
             Ok(Ok(result)) => result,
             Ok(Err(join)) => Err(ToolError::Failed(format!(
                 "{name} could not be read: the reader stopped unexpectedly ({join})"
             ))),
-            Err(_) => Err(ToolError::Failed(format!(
-                "{name} took longer than {} seconds to read and was given up on",
-                self.timeout.as_secs()
-            ))),
+            Err(_) => Err(failed(&name, OfficeError::TimedOut(self.timeout.as_secs()))),
         }
     }
 }
@@ -153,13 +161,17 @@ fn failed(name: &str, e: OfficeError) -> ToolError {
     ToolError::Failed(format!("{name} {e}"))
 }
 
-fn read_any(request: &Request, pdf: &dyn PdfReader) -> Result<Value, ToolError> {
+fn read_any(
+    request: &Request,
+    pdf: &dyn PdfReader,
+    deadline: Deadline,
+) -> Result<Value, ToolError> {
     let head =
         head_bytes(&request.path).map_err(|e| ToolError::Io(format!("{}: {e}", request.raw)))?;
     match sniff(&head) {
         Sniff::Cfb => Err(failed(&request.name, OfficeError::Protected)),
-        Sniff::Pdf => read_pdf(request, pdf),
-        Sniff::Zip => read_office(request),
+        Sniff::Pdf => read_pdf(request, pdf, deadline),
+        Sniff::Zip => read_office(request, deadline),
         Sniff::Other => {
             let ext = request
                 .path
@@ -167,9 +179,15 @@ fn read_any(request: &Request, pdf: &dyn PdfReader) -> Result<Value, ToolError> 
                 .and_then(|e| e.to_str())
                 .map(|e| e.to_ascii_lowercase());
             match ext.as_deref() {
-                Some("csv" | "tsv") => read_csv(request),
+                Some("csv" | "tsv") => read_csv(request, deadline),
+                _ if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) => {
+                    Err(ToolError::Failed(format!(
+                        "{} is UTF-16 text; save it as UTF-8 (or as CSV) to read it",
+                        request.name
+                    )))
+                }
                 _ => Err(ToolError::Failed(format!(
-                    "{} is not a Word, Excel, PowerPoint, PDF, or CSV file this tool can read; for a plain-text file use read_file",
+                    "{} is not a Word, Excel, PowerPoint, PDF, or CSV file this tool can read; a UTF-8 text file is read with read_file, and text in another encoding must be re-saved as UTF-8 first",
                     request.name
                 ))),
             }
@@ -192,11 +210,47 @@ fn head_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buf[..filled].to_vec())
 }
 
-/// Counts characters into `content`; says when a piece did not fit.
+fn chars(text: &str) -> usize {
+    text.chars().count()
+}
+
+fn json_chars(value: &Value) -> usize {
+    chars(&value.to_string())
+}
+
+fn char_prefix(text: &str, count: usize) -> &str {
+    match text.char_indices().nth(count) {
+        Some((i, _)) => &text[..i],
+        None => text,
+    }
+}
+
+/// What happened to a piece offered to the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Take {
+    /// Landed whole.
+    Whole,
+    /// The first body piece was longer than what was left, so this many
+    /// characters of it landed and the rest did not.
+    Cut { shown: usize },
+    /// Did not fit; nothing landed. The walk stops here.
+    Stop,
+}
+
+/// Counts every character sent to the model — content and structure
+/// alike — and says when a piece did not fit.
+///
+/// A heading or header line is a preamble: it lands, but it does not
+/// count as the body having started. The first body piece always lands,
+/// cut to what is left if it alone is longer, so a read always moves.
 struct Budget {
     limit: usize,
     used: usize,
+    body_started: bool,
     truncated: bool,
+    /// After a cut: the cap a call would need to return that piece
+    /// whole, or `None` when even the largest cap could not.
+    cut_needs: Option<Option<usize>>,
 }
 
 impl Budget {
@@ -204,40 +258,81 @@ impl Budget {
         Self {
             limit,
             used: 0,
+            body_started: false,
             truncated: false,
+            cut_needs: None,
         }
     }
 
-    /// Append `piece` after `sep` if it fits; otherwise mark the output
-    /// truncated and return false. The first piece always lands, cut to
-    /// the limit if it alone is longer, so a read never returns nothing.
-    fn take(&mut self, out: &mut String, piece: &str, sep: &str) -> bool {
-        let extra = sep.chars().count() + piece.chars().count();
-        if self.used + extra > self.limit {
-            if self.used == 0 {
-                let cut = char_prefix(piece, self.limit);
-                out.push_str(cut);
-                if cut.len() < piece.len() {
-                    out.push_str(" […]");
-                    self.truncated = true;
-                }
-                self.used = self.limit;
-                return true;
-            }
+    fn preamble(&mut self, out: &mut String, piece: &str, sep: &str, extra: usize) {
+        let cost = chars(sep) + chars(piece) + extra;
+        if self.used + cost <= self.limit {
+            out.push_str(sep);
+            out.push_str(piece);
+            self.used += cost;
+        } else {
+            let room = self.limit.saturating_sub(self.used + chars(sep));
+            out.push_str(sep);
+            out.push_str(char_prefix(piece, room));
+            out.push_str(" […]");
+            self.used = self.limit;
             self.truncated = true;
-            return false;
         }
+    }
+
+    fn take(&mut self, out: &mut String, piece: &str, sep: &str, extra: usize) -> Take {
+        let cost = chars(sep) + chars(piece) + extra;
+        if self.used + cost <= self.limit {
+            out.push_str(sep);
+            out.push_str(piece);
+            self.used += cost;
+            self.body_started = true;
+            return Take::Whole;
+        }
+        if self.body_started {
+            self.truncated = true;
+            return Take::Stop;
+        }
+        let needed = self.used + cost;
+        let room = self.limit.saturating_sub(self.used + chars(sep));
+        let shown = char_prefix(piece, room);
         out.push_str(sep);
-        out.push_str(piece);
-        self.used += extra;
-        true
+        out.push_str(shown);
+        out.push_str(" […]");
+        self.used = self.limit;
+        self.truncated = true;
+        self.body_started = true;
+        self.cut_needs = Some((needed <= MAX_MAX_CHARS).then(|| needed.div_ceil(1000) * 1000));
+        Take::Cut {
+            shown: chars(shown),
+        }
     }
 }
 
-fn char_prefix(text: &str, chars: usize) -> &str {
-    match text.char_indices().nth(chars) {
-        Some((i, _)) => &text[..i],
-        None => text,
+/// The note and the follow-up for a piece that was cut. Returns the
+/// `continue` object when a larger cap would return the piece whole;
+/// otherwise notes that it cannot be and returns `None` so the walk
+/// goes on to the next piece.
+fn after_cut(
+    request: &Request,
+    budget: &Budget,
+    warnings: &mut Warnings,
+    unit: &str,
+    position: &[(&str, Value)],
+) -> Option<Value> {
+    match budget.cut_needs.flatten() {
+        Some(needed) => {
+            warnings.note(format!(
+                "{unit} is longer than max_chars and was cut; `continue` asks for it again with max_chars {needed}."
+            ));
+            Some(request.next_call(position, Some(needed)))
+        }
+        None => {
+            warnings.note(format!(
+                "{unit} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned."
+            ));
+            None
+        }
     }
 }
 
@@ -260,9 +355,9 @@ fn base(
     v
 }
 
-fn read_office(request: &Request) -> Result<Value, ToolError> {
+fn read_office(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
     let name = &request.name;
-    let mut pkg = Package::open(&request.path).map_err(|e| failed(name, e))?;
+    let mut pkg = Package::open(&request.path, deadline).map_err(|e| failed(name, e))?;
     let Some((format, main)) = pkg.office_kind().map_err(|e| failed(name, e))? else {
         return Err(ToolError::Failed(format!(
             "{name} is a package but not a Word, Excel, or PowerPoint document; if it came from another program, export it as .docx, .xlsx, or .pptx"
@@ -276,49 +371,111 @@ fn read_office(request: &Request) -> Result<Value, ToolError> {
     }
 }
 
+fn paragraph_json(p: &docx::Paragraph, text: &str) -> Value {
+    let mut item = json!({"n": p.n, "text": text});
+    if let Some(style) = &p.style {
+        item["style"] = json!(style);
+    }
+    if let Some(level) = p.heading {
+        item["heading"] = json!(level);
+    }
+    if let Some(list) = p.list {
+        item["list"] = json!({"level": list.level, "ordered": list.ordered});
+    }
+    item
+}
+
 fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, ToolError> {
-    let doc = docx::read(pkg, main).map_err(|e| failed(&request.name, e))?;
+    let name = &request.name;
+    let doc = docx::read(pkg, main).map_err(|e| failed(name, e))?;
+    let mut warnings = doc.warnings.clone();
     let mut budget = Budget::new(request.max_chars);
     let mut content = String::new();
     let mut paragraphs = Vec::new();
     let mut tables = Vec::new();
     let mut prev: Option<&Block> = None;
     let mut cont = None;
-    for block in doc.blocks.iter().filter(|b| b.n() >= request.from) {
+    let deadline = pkg.deadline();
+    for (i, block) in doc
+        .blocks
+        .iter()
+        .filter(|b| b.n() >= request.from)
+        .enumerate()
+    {
+        if i.is_multiple_of(CHECK_EVERY) {
+            deadline.check().map_err(|e| failed(name, e))?;
+        }
         if let Block::Paragraph(p) = block
             && p.text.trim().is_empty()
         {
             continue;
         }
+        let entry = match block {
+            Block::Paragraph(p) => paragraph_json(p, &p.text),
+            Block::Table(t) => json!({"n": t.n, "rows": t.rows}),
+        };
         let sep = prev.map(|p| docx::separator(p, block)).unwrap_or("");
-        if !budget.take(&mut content, &block.markdown(), sep) {
-            cont = Some(request.continue_with(None, block.n()));
-            break;
+        let position = [("from", json!(block.n()))];
+        match budget.take(&mut content, &block.markdown(), sep, json_chars(&entry) + 1) {
+            Take::Whole => {}
+            Take::Stop => {
+                cont = Some(request.next_call(&position, None));
+                break;
+            }
+            Take::Cut { shown } => {
+                let (unit, entry) = match block {
+                    Block::Paragraph(p) => (
+                        format!("Paragraph {}", p.n),
+                        paragraph_json(p, char_prefix(&p.text, shown)),
+                    ),
+                    Block::Table(t) => (format!("Table {}", t.n), json!({"n": t.n, "rows": []})),
+                };
+                match block {
+                    Block::Paragraph(_) => paragraphs.push(entry),
+                    Block::Table(_) => tables.push(entry),
+                }
+                cont = after_cut(request, &budget, &mut warnings, &unit, &position);
+                if cont.is_some() {
+                    break;
+                }
+                prev = Some(block);
+                continue;
+            }
         }
         match block {
-            Block::Paragraph(p) => {
-                let mut item = json!({"n": p.n, "text": p.text});
-                if let Some(style) = &p.style {
-                    item["style"] = json!(style);
-                }
-                if let Some(level) = p.heading {
-                    item["heading"] = json!(level);
-                }
-                if let Some(list) = p.list {
-                    item["list"] = json!({"level": list.level, "ordered": list.ordered});
-                }
-                paragraphs.push(item);
-            }
-            Block::Table(t) => tables.push(json!({"n": t.n, "rows": t.rows})),
+            Block::Paragraph(_) => paragraphs.push(entry),
+            Block::Table(_) => tables.push(entry),
         }
         prev = Some(block);
     }
-    let mut v = base(request, Format::Docx, doc.warnings, &budget, cont);
+    let mut v = base(request, Format::Docx, warnings, &budget, cont);
     v["blocks"] = json!(doc.blocks.len());
     v["paragraphs"] = json!(paragraphs);
     v["tables"] = json!(tables);
     v["content"] = json!(content);
     Ok(v)
+}
+
+fn formula_json(f: &crate::office::xlsx::Formula) -> Value {
+    let mut v = json!({"ref": f.reference, "value": f.value});
+    if let Some(text) = &f.formula {
+        v["formula"] = json!(format!("={text}"));
+    }
+    if let Some(master) = &f.shared_with {
+        v["shared_with"] = json!(master);
+    }
+    v
+}
+
+fn sheet_json(info: &SheetInfo, sheet: &Sheet, formulas: Vec<Value>) -> Value {
+    json!({
+        "n": info.n,
+        "name": sheet.name,
+        "hidden": info.hidden,
+        "rows": sheet.max_row,
+        "cols": sheet.max_col,
+        "formulas": formulas,
+    })
 }
 
 fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, ToolError> {
@@ -329,7 +486,7 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         .iter()
         .map(|s| json!({"n": s.n, "name": s.name, "hidden": s.hidden}))
         .collect();
-    let selected: Vec<_> = match &request.sheet {
+    let selected: Vec<&SheetInfo> = match &request.sheet {
         Some(sel) => vec![book.find(sel).ok_or_else(|| {
             let names: Vec<&str> = book.sheets.iter().map(|s| s.name.as_str()).collect();
             ToolError::Failed(format!(
@@ -337,15 +494,32 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 names.join(", ")
             ))
         })?],
-        None => book.sheets.iter().collect(),
+        None => {
+            let first = request.from_sheet.unwrap_or(1);
+            book.sheets.iter().filter(|s| s.n >= first).collect()
+        }
+    };
+    // Where a follow-up call starts: the one sheet asked for, or this
+    // sheet and every sheet after it.
+    let position = |info: &SheetInfo, row: u32| -> Vec<(&'static str, Value)> {
+        match &request.sheet {
+            Some(_) => vec![("sheet", json!(info.name)), ("from", json!(row))],
+            None => vec![("from_sheet", json!(info.n)), ("from", json!(row))],
+        }
     };
     let mut warnings = book.warnings.clone();
     let mut budget = Budget::new(request.max_chars);
     let mut content = String::new();
     let mut sheets = Vec::new();
     let mut cont = None;
-    'sheets: for info in selected {
-        let Some(sheet) = book.sheet(pkg, info).map_err(|e| failed(name, e))? else {
+    let deadline = pkg.deadline();
+    let mut any_formula = false;
+    'sheets: for (i, info) in selected.iter().enumerate() {
+        let from_row = if i == 0 { request.from as u32 } else { 1 };
+        let Some(sheet) = book
+            .sheet(pkg, info, &mut warnings)
+            .map_err(|e| failed(name, e))?
+        else {
             continue;
         };
         let sep = if content.is_empty() { "" } else { "\n\n" };
@@ -359,42 +533,53 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 sheet.header_line()
             }
         );
-        if !budget.take(&mut content, &heading, sep) {
-            cont = Some(request.continue_with(Some(("sheet", json!(sheet.name))), request.from));
+        // The sheet's own entry in `sheets`, formulas aside, rides with
+        // its heading.
+        let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new())) + 1;
+        if budget.used + chars(sep) + chars(&heading) + wrapper > budget.limit
+            && budget.body_started
+        {
+            budget.truncated = true;
+            cont = Some(request.next_call(&position(info, from_row), None));
             break;
         }
+        budget.preamble(&mut content, &heading, sep, wrapper);
         let mut formulas = Vec::new();
-        let formula_json = |f: &crate::office::xlsx::Formula| {
-            let mut v = json!({"ref": f.reference, "value": f.value});
-            if let Some(text) = &f.formula {
-                v["formula"] = json!(format!("={text}"));
+        for (j, row) in sheet.rows.iter().filter(|r| r.r >= from_row).enumerate() {
+            if j.is_multiple_of(CHECK_EVERY) {
+                deadline.check().map_err(|e| failed(name, e))?;
             }
-            if let Some(master) = &f.shared_with {
-                v["shared_with"] = json!(master);
+            let row_formulas: Vec<Value> = row.formulas.iter().map(formula_json).collect();
+            let extra: usize = row_formulas.iter().map(|f| json_chars(f) + 1).sum();
+            match budget.take(&mut content, &sheet.row_line(row), "\n", extra) {
+                Take::Whole => {
+                    any_formula |= !row_formulas.is_empty();
+                    formulas.extend(row_formulas);
+                }
+                Take::Stop => {
+                    cont = Some(request.next_call(&position(info, row.r), None));
+                    sheets.push(sheet_json(info, &sheet, formulas));
+                    break 'sheets;
+                }
+                Take::Cut { .. } => {
+                    let unit = format!("Row {} of sheet '{}'", row.r, sheet.name);
+                    cont = after_cut(
+                        request,
+                        &budget,
+                        &mut warnings,
+                        &unit,
+                        &position(info, row.r),
+                    );
+                    if cont.is_some() {
+                        sheets.push(sheet_json(info, &sheet, formulas));
+                        break 'sheets;
+                    }
+                }
             }
-            v
-        };
-        for row in sheet.rows.iter().filter(|r| r.r >= request.from as u32) {
-            if !budget.take(&mut content, &sheet.row_line(row), "\n") {
-                cont =
-                    Some(request.continue_with(Some(("sheet", json!(sheet.name))), row.r as usize));
-                sheets.push(sheet_json(info, &sheet, formulas));
-                break 'sheets;
-            }
-            formulas.extend(
-                sheet
-                    .formulas
-                    .iter()
-                    .filter(|f| parse_ref(&f.reference).is_some_and(|(_, r)| r == row.r))
-                    .map(formula_json),
-            );
         }
         sheets.push(sheet_json(info, &sheet, formulas));
     }
-    if sheets
-        .iter()
-        .any(|s| s["formulas"].as_array().is_some_and(|f| !f.is_empty()))
-    {
+    if any_formula {
         warnings.note(
             "Formula values are what the file holds from its last save, not a recalculation.",
         );
@@ -406,19 +591,29 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
     Ok(v)
 }
 
-fn sheet_json(
-    info: &crate::office::xlsx::SheetInfo,
-    sheet: &crate::office::xlsx::Sheet,
-    formulas: Vec<Value>,
-) -> Value {
-    json!({
-        "n": info.n,
-        "name": sheet.name,
-        "hidden": info.hidden,
-        "rows": sheet.max_row,
-        "cols": sheet.max_col,
-        "formulas": formulas,
-    })
+fn slide_json(slide: &crate::office::pptx::Slide) -> Value {
+    let shapes: Vec<Value> = slide
+        .shapes
+        .iter()
+        .map(|s| match s {
+            Shape::Text { placeholder, lines } => {
+                let mut v = json!({"lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>()});
+                if let Some(p) = placeholder {
+                    v["placeholder"] = json!(p);
+                }
+                v
+            }
+            Shape::Table { rows } => json!({"rows": rows}),
+        })
+        .collect();
+    let mut v = json!({"n": slide.n, "hidden": slide.hidden, "shapes": shapes});
+    if let Some(t) = &slide.title {
+        v["title"] = json!(t);
+    }
+    if let Some(n) = &slide.notes {
+        v["notes"] = json!(n);
+    }
+    v
 }
 
 fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, ToolError> {
@@ -436,48 +631,50 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             .cloned()
             .collect(),
     };
+    let position = |n: usize| -> Vec<(&'static str, Value)> {
+        match request.slide {
+            Some(_) => vec![("slide", json!(n))],
+            None => vec![("from", json!(n))],
+        }
+    };
+    let mut warnings = Warnings::default();
     let mut budget = Budget::new(request.max_chars);
     let mut content = String::new();
     let mut slides = Vec::new();
     let mut cont = None;
     for info in &infos {
         let slide = deck.slide(pkg, info).map_err(|e| failed(name, e))?;
+        let entry = slide_json(&slide);
         let sep = if content.is_empty() { "" } else { "\n\n" };
-        if !budget.take(&mut content, &slide.markdown(), sep) {
-            cont = Some(request.continue_with(None, slide.n));
-            break;
-        }
-        let shapes: Vec<Value> = slide
-            .shapes
-            .iter()
-            .map(|s| match s {
-                Shape::Text { placeholder, lines } => {
-                    let mut v = json!({"lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>()});
-                    if let Some(p) = placeholder {
-                        v["placeholder"] = json!(p);
-                    }
-                    v
+        match budget.take(&mut content, &slide.markdown(), sep, json_chars(&entry) + 1) {
+            Take::Whole => slides.push(entry),
+            Take::Stop => {
+                cont = Some(request.next_call(&position(slide.n), None));
+                break;
+            }
+            Take::Cut { .. } => {
+                slides.push(json!({"n": slide.n, "hidden": slide.hidden, "shapes": []}));
+                let unit = format!("Slide {}", slide.n);
+                cont = after_cut(request, &budget, &mut warnings, &unit, &position(slide.n));
+                if cont.is_some() {
+                    break;
                 }
-                Shape::Table { rows } => json!({"rows": rows}),
-            })
-            .collect();
-        let mut v = json!({"n": slide.n, "hidden": slide.hidden, "shapes": shapes});
-        if let Some(t) = &slide.title {
-            v["title"] = json!(t);
+            }
         }
-        if let Some(n) = &slide.notes {
-            v["notes"] = json!(n);
-        }
-        slides.push(v);
     }
-    let mut v = base(request, Format::Pptx, deck.warnings, &budget, cont);
+    warnings.extend(deck.warnings);
+    let mut v = base(request, Format::Pptx, warnings, &budget, cont);
     v["slide_count"] = json!(count);
     v["slides"] = json!(slides);
     v["content"] = json!(content);
     Ok(v)
 }
 
-fn read_pdf(request: &Request, pdf: &dyn PdfReader) -> Result<Value, ToolError> {
+fn read_pdf(
+    request: &Request,
+    pdf: &dyn PdfReader,
+    deadline: Deadline,
+) -> Result<Value, ToolError> {
     let name = &request.name;
     let doc = pdf
         .open(&request.path)
@@ -492,6 +689,12 @@ fn read_pdf(request: &Request, pdf: &dyn PdfReader) -> Result<Value, ToolError> 
         }
         None => (request.from..=count).collect(),
     };
+    let position = |p: usize| -> Vec<(&'static str, Value)> {
+        match request.page {
+            Some(_) => vec![("page", json!(p))],
+            None => vec![("from", json!(p))],
+        }
+    };
     let mut warnings = Warnings::default();
     let mut budget = Budget::new(request.max_chars);
     let mut content = String::new();
@@ -499,15 +702,32 @@ fn read_pdf(request: &Request, pdf: &dyn PdfReader) -> Result<Value, ToolError> 
     let mut cont = None;
     let mut any_text = false;
     for p in pages {
+        deadline.check().map_err(|e| failed(name, e))?;
         let text = doc.page_text(p - 1);
         any_text |= !text.trim().is_empty();
         let piece = format!("## Page {p}\n\n{}", text.trim());
         let sep = if content.is_empty() { "" } else { "\n\n" };
-        if !budget.take(&mut content, &piece, sep) {
-            cont = Some(request.continue_with(None, p));
-            break;
+        let entry = json!({"n": p, "chars": chars(&text)});
+        match budget.take(&mut content, &piece, sep, json_chars(&entry) + 1) {
+            Take::Whole => shown.push(entry),
+            Take::Stop => {
+                cont = Some(request.next_call(&position(p), None));
+                break;
+            }
+            Take::Cut { .. } => {
+                shown.push(json!({"n": p, "chars": chars(&text), "cut": true}));
+                cont = after_cut(
+                    request,
+                    &budget,
+                    &mut warnings,
+                    &format!("Page {p}"),
+                    &position(p),
+                );
+                if cont.is_some() {
+                    break;
+                }
+            }
         }
-        shown.push(json!({"n": p, "chars": text.chars().count()}));
     }
     if !shown.is_empty() && !any_text {
         warnings.note("No text was found on these pages; the PDF may be a scan, and the app does not read images.");
@@ -519,30 +739,61 @@ fn read_pdf(request: &Request, pdf: &dyn PdfReader) -> Result<Value, ToolError> 
     Ok(v)
 }
 
-fn read_csv(request: &Request) -> Result<Value, ToolError> {
-    let data = delimited::read(&request.path).map_err(|e| failed(&request.name, e))?;
-    let header: Vec<String> = data.rows.first().cloned().unwrap_or_default();
-    let width = data.rows.iter().map(Vec::len).max().unwrap_or(0);
+fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
+    let name = &request.name;
+    let mut reader = delimited::Reader::open(&request.path).map_err(|e| failed(name, e))?;
+    let header: Vec<String> = reader
+        .next_row()
+        .map_err(|e| failed(name, e))?
+        .unwrap_or_default();
+    let width = header.len();
     let mut budget = Budget::new(request.max_chars);
     let mut content = String::new();
     let mut cont = None;
     let mut shown = 0usize;
+    let mut total = usize::from(!header.is_empty());
     if width > 0 {
         let head = format!("{}\n{}", pipe_row(&header, width), pipe_rule(width));
-        budget.take(&mut content, &head, "");
+        budget.preamble(&mut content, &head, "", 0);
         shown = 1;
     }
     let start = request.from.max(2);
-    for (i, row) in data.rows.iter().enumerate().skip(start - 1) {
-        if !budget.take(&mut content, &pipe_row(row, width), "\n") {
-            cont = Some(request.continue_with(None, i + 1));
-            break;
+    let mut n = 1usize;
+    let mut walking = true;
+    while let Some(row) = reader.next_row().map_err(|e| failed(name, e))? {
+        n += 1;
+        total = n;
+        if n.is_multiple_of(CHECK_EVERY) {
+            deadline.check().map_err(|e| failed(name, e))?;
         }
-        shown += 1;
+        if !walking || n < start {
+            continue;
+        }
+        let line = pipe_row(&row, width.max(row.len()));
+        match budget.take(&mut content, &line, "\n", 0) {
+            Take::Whole => shown += 1,
+            Take::Stop => {
+                cont = Some(request.next_call(&[("from", json!(n))], None));
+                walking = false;
+            }
+            Take::Cut { .. } => {
+                shown += 1;
+                cont = after_cut(
+                    request,
+                    &budget,
+                    &mut reader.warnings,
+                    &format!("Row {n}"),
+                    &[("from", json!(n))],
+                );
+                if cont.is_some() {
+                    walking = false;
+                }
+            }
+        }
     }
-    let mut v = base(request, Format::Csv, data.warnings, &budget, cont);
-    v["delimiter"] = json!(data.delimiter.to_string());
-    v["row_count"] = json!(data.rows.len());
+    let mut v = base(request, Format::Csv, reader.warnings.clone(), &budget, cont);
+    v["delimiter"] = json!(reader.delimiter.to_string());
+    v["row_count"] = json!(total);
     v["rows_shown"] = json!(shown);
     v["header"] = json!(header);
     v["content"] = json!(content);
@@ -558,6 +809,7 @@ mod tests {
     use crate::sandbox::backup::BackupStore;
     use crate::sandbox::testutil::MockTrasher;
     use std::sync::Arc;
+    use std::time::Instant;
     use tempfile::TempDir;
 
     fn ctx_with(grant: &TempDir, pdf: Arc<dyn PdfReader>) -> ToolCtx {
@@ -586,6 +838,17 @@ mod tests {
 
     fn message(err: ToolError) -> String {
         err.to_string()
+    }
+
+    /// Everything the model receives, measured the way the cap promises.
+    fn returned_chars(v: &Value) -> usize {
+        let content = v["content"].as_str().map(chars).unwrap_or(0);
+        let structure: usize = ["paragraphs", "tables", "sheets", "slides", "pages"]
+            .iter()
+            .filter_map(|k| v.get(*k))
+            .map(json_chars)
+            .sum();
+        content + structure
     }
 
     #[tokio::test]
@@ -647,12 +910,13 @@ mod tests {
         .unwrap();
         assert_eq!(first["truncated"], true);
         let shown = first["paragraphs"].as_array().unwrap().len();
-        assert!(shown > 5 && shown < 60, "{shown}");
+        assert!(shown > 3 && shown < 60, "{shown}");
         let next = &first["continue"];
         assert_eq!(next["path"], path.to_string_lossy().as_ref());
         assert_eq!(next["from"], shown + 1);
         assert_eq!(next["max_chars"], 1000);
-        assert!(first["content"].as_str().unwrap().chars().count() <= 1000);
+        // The cap counts the structure too, not only the markdown.
+        assert!(returned_chars(&first) <= 1000, "{}", returned_chars(&first));
 
         let second = run(&tool, &c, next.clone()).await.unwrap();
         assert_eq!(second["paragraphs"][0]["n"], shown + 1);
@@ -677,24 +941,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_oversized_paragraph_is_cut_rather_than_returned_whole() {
+    async fn one_oversized_paragraph_is_cut_and_continue_asks_for_it_with_a_larger_cap() {
         let grant = TempDir::new().unwrap();
         let big = "x".repeat(3000);
         let body =
             format!("<w:p><w:r><w:t>{big}</w:t></w:r></w:p><w:p><w:r><w:t>after</w:t></w:r></w:p>");
         let path = testkit::write(grant.path(), "big.docx", &testkit::docx(&body, &[]));
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
         let v = run(
-            &ReadDocument::default(),
-            &ctx(&grant),
+            &tool,
+            &c,
             json!({"path": path.to_string_lossy(), "max_chars": 1000}),
         )
         .await
         .unwrap();
         let content = v["content"].as_str().unwrap();
         assert!(content.ends_with(" […]"), "{content}");
-        assert_eq!(content.chars().count(), 1004);
+        assert_eq!(chars(content), 1004);
         assert_eq!(v["truncated"], true);
-        assert_eq!(v["continue"]["from"], 2);
+        assert_eq!(v["paragraphs"].as_array().unwrap().len(), 1);
+        assert_eq!(chars(v["paragraphs"][0]["text"].as_str().unwrap()), 1000);
+        assert_eq!(v["continue"]["from"], 1);
+        let needed = v["continue"]["max_chars"].as_u64().unwrap();
+        assert!(needed >= 3000 && needed % 1000 == 0, "{needed}");
+        assert_eq!(
+            v["warnings"],
+            json!([format!(
+                "Paragraph 1 is longer than max_chars and was cut; `continue` asks for it again with max_chars {needed}."
+            )])
+        );
+        // Following `continue` returns the paragraph whole and moves on.
+        let whole = run(&tool, &c, v["continue"].clone()).await.unwrap();
+        assert_eq!(whole["truncated"], false);
+        assert_eq!(whole["paragraphs"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            chars(whole["paragraphs"][0]["text"].as_str().unwrap()),
+            3000
+        );
+        assert!(whole["content"].as_str().unwrap().ends_with("\n\nafter"));
     }
 
     #[tokio::test]
@@ -773,11 +1058,13 @@ mod tests {
         assert_eq!(cut["truncated"], true);
         let stopped_at = cut["continue"]["from"].as_u64().unwrap();
         assert_eq!(cut["continue"]["sheet"], "Budget");
+        assert!(cut["continue"].get("from_sheet").is_none());
         assert!(stopped_at > 2 && stopped_at < 120, "{stopped_at}");
         assert_eq!(
             cut["sheets"][0]["formulas"].as_array().unwrap().len() as u64,
             stopped_at - 1
         );
+        assert!(returned_chars(&cut) <= 1000, "{}", returned_chars(&cut));
         let rest = run(&tool, &c, cut["continue"].clone()).await.unwrap();
         assert_eq!(
             rest["sheets"][0]["formulas"][0]["ref"],
@@ -789,6 +1076,121 @@ mod tests {
                 .unwrap()
                 .contains(&format!("| {stopped_at} | Item {stopped_at} |"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_workbook_read_in_pieces_reaches_every_sheet() {
+        // The reviewer's workbook: Budget (200 rows), Salaries, Notes at
+        // max_chars 2000. Following `continue` used to stay on Budget
+        // and end with truncated: false, the other two never returned.
+        let grant = TempDir::new().unwrap();
+        let budget: String = (1..=200)
+            .map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>Line item {r}</t></is></c><c r="B{r}"><v>{r}</v></c></row>"#))
+            .collect();
+        let salaries =
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>SALARIES SHEET SECRET</t></is></c></row>"#;
+        let notes = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Notes here</t></is></c></row>"#;
+        let bytes = testkit::xlsx(
+            &[
+                ("Budget", &budget),
+                ("Salaries", salaries),
+                ("Notes", notes),
+            ],
+            None,
+            None,
+        );
+        let path = testkit::write(grant.path(), "book.xlsx", &bytes);
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let mut args = json!({"path": path.to_string_lossy(), "max_chars": 2000});
+        let mut all_content = String::new();
+        let mut calls = 0;
+        loop {
+            let v = run(&tool, &c, args).await.unwrap();
+            calls += 1;
+            all_content.push_str(v["content"].as_str().unwrap());
+            all_content.push('\n');
+            if v["truncated"] == false {
+                assert!(v.get("continue").is_none());
+                break;
+            }
+            let next = &v["continue"];
+            assert!(next.get("from_sheet").is_some(), "{next}");
+            assert!(next.get("sheet").is_none(), "{next}");
+            args = next.clone();
+            assert!(calls < 20, "never finished");
+        }
+        assert!(calls >= 3, "{calls}");
+        assert!(all_content.contains("| 200 | Line item 200 | 200 |"));
+        assert!(all_content.contains("SALARIES SHEET SECRET"));
+        assert!(all_content.contains("Notes here"));
+        // A sheet's rows are not repeated across the pieces.
+        assert_eq!(all_content.matches("| 100 | Line item 100 |").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_row_longer_than_the_cap_is_cut_and_the_walk_still_moves() {
+        // The reviewer's CSV: a 3,000-character note on row 3 made
+        // `continue` repeat {"from": 3} forever.
+        let grant = TempDir::new().unwrap();
+        let note = "n".repeat(3000);
+        let text = format!("name,note\nshort,fine\nlong,{note}\nlast,row\n");
+        let path = testkit::write(grant.path(), "notes.csv", text.as_bytes());
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let first = run(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "max_chars": 1000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first["truncated"], true);
+        assert_eq!(
+            first["continue"],
+            json!({"path": path.to_string_lossy(), "from": 3, "max_chars": 1000})
+        );
+        let second = run(&tool, &c, first["continue"].clone()).await.unwrap();
+        assert_eq!(second["truncated"], true);
+        assert!(second["content"].as_str().unwrap().ends_with(" […]"));
+        let next = &second["continue"];
+        assert_eq!(next["from"], 3);
+        let needed = next["max_chars"].as_u64().unwrap();
+        assert!(needed >= 3000, "{needed}");
+        assert_eq!(
+            second["warnings"],
+            json!([format!(
+                "Row 3 is longer than max_chars and was cut; `continue` asks for it again with max_chars {needed}."
+            )])
+        );
+        let third = run(&tool, &c, next.clone()).await.unwrap();
+        assert_eq!(third["truncated"], false);
+        let content = third["content"].as_str().unwrap();
+        assert!(content.contains(&format!("| long | {note} |")));
+        assert!(content.ends_with("| last | row |"));
+        assert_eq!(third["row_count"], 4);
+
+        // The same shape in a spreadsheet moves the same way.
+        let rows = format!(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>short</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>{note}</t></is></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>after</t></is></c></row>"#
+        );
+        let xlsx = testkit::write(
+            grant.path(),
+            "notes.xlsx",
+            &testkit::xlsx(&[("S1", &rows)], None, None),
+        );
+        let mut args = json!({"path": xlsx.to_string_lossy(), "max_chars": 1000});
+        let mut seen = String::new();
+        for _ in 0..4 {
+            let v = run(&tool, &c, args.clone()).await.unwrap();
+            seen.push_str(v["content"].as_str().unwrap());
+            if v["truncated"] == false {
+                break;
+            }
+            assert_ne!(v["continue"], args, "continue repeated itself");
+            args = v["continue"].clone();
+        }
+        assert!(seen.contains("| 3 | after |"), "{seen}");
     }
 
     #[tokio::test]
@@ -903,9 +1305,8 @@ mod tests {
         let locked = ctx_with(
             &grant,
             Arc::new(FakePdf {
-                pages: vec![],
                 locked: true,
-                delay: Duration::ZERO,
+                ..FakePdf::pages(&[])
             }),
         );
         let err = run(&tool, &locked, json!({"path": path.to_string_lossy()}))
@@ -924,29 +1325,110 @@ mod tests {
             message(err),
             "paper.pdf cannot be read in this build of the app"
         );
+    }
 
-        let slow = ctx_with(
-            &grant,
-            Arc::new(FakePdf {
-                pages: vec!["x".into()],
-                locked: false,
-                delay: Duration::from_millis(300),
-            }),
+    #[tokio::test]
+    async fn a_page_longer_than_the_cap_is_cut_and_asked_for_again_whole() {
+        // The reviewer's PDF: a dense page 7 lost its tail, and asking
+        // for that page alone was a dead end.
+        let grant = TempDir::new().unwrap();
+        let path = testkit::write(grant.path(), "dense.pdf", b"%PDF-1.4\n");
+        let mut pages: Vec<String> = (1..=10).map(|p| format!("Page {p} short text")).collect();
+        pages[6] = "d".repeat(2500);
+        let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let c = ctx_with(&grant, Arc::new(FakePdf::pages(&page_refs)));
+        let tool = ReadDocument::default();
+        let mut args = json!({"path": path.to_string_lossy(), "max_chars": 1000});
+        let mut seen = String::new();
+        let mut calls = 0;
+        loop {
+            let v = run(&tool, &c, args.clone()).await.unwrap();
+            calls += 1;
+            seen.push_str(v["content"].as_str().unwrap());
+            if v["truncated"] == false {
+                break;
+            }
+            assert_ne!(v["continue"], args);
+            args = v["continue"].clone();
+            assert!(calls < 20);
+        }
+        assert!(
+            seen.contains(&"d".repeat(2500)),
+            "page 7 never came back whole"
         );
-        let quick = ReadDocument {
-            timeout: Duration::from_millis(50),
-        };
-        let err = run(&quick, &slow, json!({"path": path.to_string_lossy()}))
-            .await
-            .unwrap_err();
-        assert_eq!(
-            message(err),
-            "paper.pdf took longer than 0 seconds to read and was given up on"
+        assert!(seen.contains("Page 10 short text"));
+
+        // The page alone: cut, and `continue` names the cap that fits it.
+        let alone = run(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "page": 7, "max_chars": 1000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(alone["truncated"], true);
+        assert_eq!(alone["pages"][0]["cut"], true);
+        assert_eq!(alone["continue"]["page"], 7);
+        assert!(alone["continue"]["max_chars"].as_u64().unwrap() >= 2500);
+        let whole = run(&tool, &c, alone["continue"].clone()).await.unwrap();
+        assert_eq!(whole["truncated"], false);
+        assert!(
+            whole["content"]
+                .as_str()
+                .unwrap()
+                .contains(&"d".repeat(2500))
         );
     }
 
     #[tokio::test]
-    async fn a_csv_keeps_its_header_on_every_continuation() {
+    async fn a_read_that_runs_long_returns_on_its_own_thread() {
+        // The reviewer's point: the timeout only detached the thread.
+        // Now the readers check the deadline between pages and return.
+        let grant = TempDir::new().unwrap();
+        let path = testkit::write(grant.path(), "slow.pdf", b"%PDF-1.4\n");
+        let pages: Vec<&str> = vec!["p"; 40];
+        let slow = ctx_with(
+            &grant,
+            Arc::new(FakePdf {
+                page_delay: Duration::from_millis(10),
+                ..FakePdf::pages(&pages)
+            }),
+        );
+        let quick = ReadDocument {
+            timeout: Duration::from_millis(100),
+        };
+        let started = Instant::now();
+        let err = run(&quick, &slow, json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            message(err),
+            "slow.pdf took longer than 0 seconds to read and was given up on"
+        );
+        // Well before the outer wait (three times the limit) would have
+        // given up on the thread.
+        assert!(elapsed < Duration::from_millis(280), "{elapsed:?}");
+
+        // An open that cannot be interrupted still ends at the outer wait.
+        let stuck = ctx_with(
+            &grant,
+            Arc::new(FakePdf {
+                delay: Duration::from_millis(600),
+                ..FakePdf::pages(&["x"])
+            }),
+        );
+        let err = run(&quick, &stuck, json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            message(err),
+            "slow.pdf took longer than 0 seconds to read and was given up on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_csv_keeps_its_header_on_every_continuation_and_counts_all_rows() {
         let grant = TempDir::new().unwrap();
         let mut text = String::from("name;amount\n");
         for i in 1..=200 {
@@ -983,6 +1465,20 @@ mod tests {
             )),
             "{content}"
         );
+        assert_eq!(next["row_count"], 201);
+
+        // A large export streams: the count is right and the reply small.
+        let mut big = String::from("id,value\n");
+        for i in 0..200_000 {
+            big.push_str(&format!("{i},{}\n", i * 3));
+        }
+        let path = testkit::write(grant.path(), "big.csv", big.as_bytes());
+        let v = run(&tool, &c, json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_eq!(v["row_count"], 200_001);
+        assert_eq!(v["truncated"], true);
+        assert!(chars(v["content"].as_str().unwrap()) <= 16_000);
     }
 
     #[tokio::test]
@@ -1009,7 +1505,17 @@ mod tests {
         let err = run(&tool, &c, plain).await.unwrap_err();
         assert_eq!(
             message(err),
-            "notes.docx is not a Word, Excel, PowerPoint, PDF, or CSV file this tool can read; for a plain-text file use read_file"
+            "notes.docx is not a Word, Excel, PowerPoint, PDF, or CSV file this tool can read; a UTF-8 text file is read with read_file, and text in another encoding must be re-saved as UTF-8 first"
+        );
+
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in "hello".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let err = run(&tool, &c, read("notes.txt", utf16)).await.unwrap_err();
+        assert_eq!(
+            message(err),
+            "notes.txt is UTF-16 text; save it as UTF-8 (or as CSV) to read it"
         );
 
         let zip = read("archive.docx", testkit::package(&[("hello.txt", "hi")]));
@@ -1060,6 +1566,19 @@ mod tests {
             "bomb.docx could not be read: a part declares a document type, which an Office file never does"
         );
 
+        let deep = read(
+            "deep.docx",
+            testkit::docx(
+                &format!("{}{}", "<w:sdt>".repeat(60_000), "</w:sdt>".repeat(60_000)),
+                &[],
+            ),
+        );
+        let err = run(&tool, &c, deep).await.unwrap_err();
+        assert_eq!(
+            message(err),
+            "deep.docx is too large to read: a part nests elements more than 64 deep"
+        );
+
         let padding = " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize);
         let huge_body = format!("<w:p><w:r><w:t>big</w:t></w:r></w:p>{padding}");
         let huge = read("huge.docx", testkit::docx(&huge_body, &[]));
@@ -1087,5 +1606,34 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.to_result_value()["error"]["type"], "io_error");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_sheet_is_skipped_and_the_rest_of_the_workbook_is_read() {
+        let grant = TempDir::new().unwrap();
+        let padding = " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize);
+        let big =
+            format!(r#"<row r="1"><c r="A1" t="inlineStr"><is><t>big</t></is></c></row>{padding}"#);
+        let small = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Summary here</t></is></c></row>"#;
+        let path = testkit::write(
+            grant.path(),
+            "budget_2026.xlsx",
+            &testkit::xlsx(&[("Data", &big), ("Summary", small)], None, None),
+        );
+        let v = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["all_sheets"].as_array().unwrap().len(), 2);
+        assert_eq!(v["sheets"].as_array().unwrap().len(), 1);
+        assert_eq!(v["sheets"][0]["name"], "Summary");
+        assert_eq!(
+            v["warnings"],
+            json!(["Sheet 'Data' was skipped: the part xl/worksheets/sheet1.xml is over 32 MB."])
+        );
+        assert!(v["content"].as_str().unwrap().contains("Summary here"));
     }
 }

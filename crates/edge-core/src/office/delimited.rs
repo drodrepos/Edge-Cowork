@@ -1,16 +1,22 @@
 //! Delimited text: CSV and its relatives, with the delimiter found from
-//! the file rather than assumed from its name.
+//! the file rather than assumed from its name. Rows stream one at a
+//! time, so a large export costs the reader one row of memory, not the
+//! whole file.
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 use super::{OfficeError, Warnings};
 
 /// The largest delimited file this module reads.
 pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
+/// How much of the file decides the encoding and the delimiter.
+const SAMPLE_BYTES: usize = 64 * 1024;
 
 pub const NOT_UTF8: &str = "The file is not UTF-8 text; it was read as Windows-1252.";
+pub const REPLACED: &str = "Some characters could not be decoded and were replaced.";
 
+/// A whole delimited file, for callers that want every row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delimited {
     pub delimiter: char,
@@ -18,72 +24,150 @@ pub struct Delimited {
     pub warnings: Warnings,
 }
 
-pub fn read(path: &Path) -> Result<Delimited, OfficeError> {
-    let file = std::fs::File::open(path).map_err(|e| OfficeError::Unreadable(e.to_string()))?;
-    let len = file
-        .metadata()
-        .map_err(|e| OfficeError::Unreadable(e.to_string()))?
-        .len();
-    if len > MAX_CSV_BYTES {
-        return Err(OfficeError::TooLarge(format!(
-            "the file is {} MB and the limit is {} MB",
-            len / (1024 * 1024),
-            MAX_CSV_BYTES / (1024 * 1024)
-        )));
-    }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(MAX_CSV_BYTES)
-        .read_to_end(&mut bytes)
-        .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
-    parse(&bytes)
+/// Rows of a delimited file, one at a time.
+pub struct Reader {
+    csv: csv::Reader<Box<dyn Read + Send>>,
+    record: csv::ByteRecord,
+    decoder: Decoder,
+    pub delimiter: char,
+    pub warnings: Warnings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decoder {
+    Utf8,
+    Windows1252,
+}
+
+impl Reader {
+    pub fn open(path: &Path) -> Result<Self, OfficeError> {
+        let mut file =
+            std::fs::File::open(path).map_err(|e| OfficeError::Unreadable(e.to_string()))?;
+        let len = file
+            .metadata()
+            .map_err(|e| OfficeError::Unreadable(e.to_string()))?
+            .len();
+        if len > MAX_CSV_BYTES {
+            return Err(OfficeError::TooLarge(format!(
+                "the file is {} MB and the limit is {} MB",
+                len / (1024 * 1024),
+                MAX_CSV_BYTES / (1024 * 1024)
+            )));
+        }
+        let mut sample = vec![0u8; SAMPLE_BYTES.min(len as usize)];
+        file.read_exact(&mut sample)
+            .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
+        Self::build(sample, Box::new(file))
+    }
+
+    /// A reader over bytes already in memory, for tests.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, OfficeError> {
+        let split = SAMPLE_BYTES.min(bytes.len());
+        Self::build(
+            bytes[..split].to_vec(),
+            Box::new(Cursor::new(bytes[split..].to_vec())),
+        )
+    }
+
+    /// The sample decides everything up front: a UTF-16 file is decoded
+    /// whole (they are small exports, never the large ones); anything
+    /// else streams, decoded field by field.
+    fn build(mut sample: Vec<u8>, rest: Box<dyn Read + Send>) -> Result<Self, OfficeError> {
+        let mut warnings = Warnings::default();
+        let (decoder, stream): (Decoder, Box<dyn Read + Send>) =
+            if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
+                let big_endian = sample[0] == 0xFE;
+                let mut all = sample.split_off(2);
+                rest.take(MAX_CSV_BYTES)
+                    .read_to_end(&mut all)
+                    .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
+                let units: Vec<u16> = all
+                    .chunks_exact(2)
+                    .map(|c| {
+                        if big_endian {
+                            u16::from_be_bytes([c[0], c[1]])
+                        } else {
+                            u16::from_le_bytes([c[0], c[1]])
+                        }
+                    })
+                    .collect();
+                let text = String::from_utf16_lossy(&units);
+                sample = text.as_bytes()[..SAMPLE_BYTES.min(text.len())].to_vec();
+                (Decoder::Utf8, Box::new(Cursor::new(text.into_bytes())))
+            } else {
+                if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    sample.drain(..3);
+                }
+                let decoder = if utf8_prefix(&sample) {
+                    Decoder::Utf8
+                } else {
+                    warnings.note(NOT_UTF8);
+                    Decoder::Windows1252
+                };
+                (decoder, Box::new(Cursor::new(sample.clone()).chain(rest)))
+            };
+        let delimiter = detect_delimiter(&String::from_utf8_lossy(&sample));
+        let csv = csv::ReaderBuilder::new()
+            .delimiter(delimiter)
+            .has_headers(false)
+            .flexible(true)
+            .from_reader(stream);
+        Ok(Self {
+            csv,
+            record: csv::ByteRecord::new(),
+            decoder,
+            delimiter: delimiter as char,
+            warnings,
+        })
+    }
+
+    /// The next row, or `None` at the end of the file.
+    pub fn next_row(&mut self) -> Result<Option<Vec<String>>, OfficeError> {
+        let more = self
+            .csv
+            .read_byte_record(&mut self.record)
+            .map_err(|e| OfficeError::Unreadable(format!("malformed rows ({e})")))?;
+        if !more {
+            return Ok(None);
+        }
+        let mut row = Vec::with_capacity(self.record.len());
+        for field in self.record.iter() {
+            row.push(match self.decoder {
+                Decoder::Utf8 => match String::from_utf8_lossy(field) {
+                    std::borrow::Cow::Borrowed(s) => s.to_string(),
+                    std::borrow::Cow::Owned(s) => {
+                        self.warnings.note(REPLACED);
+                        s
+                    }
+                },
+                Decoder::Windows1252 => field.iter().map(|&b| windows_1252(b)).collect(),
+            });
+        }
+        Ok(Some(row))
+    }
+}
+
+/// Every row at once.
 pub fn parse(bytes: &[u8]) -> Result<Delimited, OfficeError> {
-    let mut warnings = Warnings::default();
-    let text = decode(bytes, &mut warnings);
-    let delimiter = detect_delimiter(&text);
-    let mut reader = csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(text.as_bytes());
+    let mut reader = Reader::from_bytes(bytes)?;
     let mut rows = Vec::new();
-    for record in reader.records() {
-        let record =
-            record.map_err(|e| OfficeError::Unreadable(format!("malformed rows ({e})")))?;
-        rows.push(record.iter().map(str::to_string).collect());
+    while let Some(row) = reader.next_row()? {
+        rows.push(row);
     }
     Ok(Delimited {
-        delimiter: delimiter as char,
+        delimiter: reader.delimiter,
         rows,
-        warnings,
+        warnings: reader.warnings,
     })
 }
 
-/// UTF-8 (with or without a byte-order mark), UTF-16 with one, or the
-/// Windows-1252 that older spreadsheet exports use.
-fn decode(bytes: &[u8], warnings: &mut Warnings) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return utf16(rest, u16::from_le_bytes);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return utf16(rest, u16::from_be_bytes);
-    }
+/// Valid UTF-8, allowing a multibyte character cut off by the sample's
+/// end.
+fn utf8_prefix(bytes: &[u8]) -> bool {
     match std::str::from_utf8(bytes) {
-        Ok(s) => s.to_string(),
-        Err(_) => {
-            warnings.note(NOT_UTF8);
-            bytes.iter().map(|&b| windows_1252(b)).collect()
-        }
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none(),
     }
-}
-
-fn utf16(bytes: &[u8], from: fn([u8; 2]) -> u16) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| from([c[0], c[1]])).collect();
-    String::from_utf16_lossy(&units)
 }
 
 /// Windows-1252: Latin-1 with the 0x80–0x9F row filled in.
@@ -175,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn encodings_are_recognised_and_the_lossy_one_is_said() {
+    fn encodings_are_recognised_and_the_lossy_ones_are_said() {
         let bom_utf8 = b"\xEF\xBB\xBFname,city\nJos\xC3\xA9,Z\xC3\xBCrich\n";
         assert_eq!(parse(bom_utf8).unwrap().rows[1], vec!["José", "Zürich"]);
 
@@ -191,5 +275,36 @@ mod tests {
         let d = parse(&utf16).unwrap();
         assert_eq!((d.delimiter, d.rows.len()), ('\t', 2));
         assert_eq!(d.rows[1], vec!["1", "2"]);
+
+        // Valid UTF-8 for the whole sample, one bad byte far past it:
+        // the file streams as UTF-8 and the bad byte is replaced, said.
+        let mut late: Vec<u8> = b"a,b\n".to_vec();
+        for _ in 0..20_000 {
+            late.extend_from_slice(b"fine,row\n");
+        }
+        late.extend_from_slice(b"bad,\xE9\n");
+        let d = parse(&late).unwrap();
+        assert_eq!(d.rows.len(), 20_002);
+        assert_eq!(d.rows[20_001][1], "\u{FFFD}");
+        assert_eq!(d.warnings.as_slice(), &[REPLACED]);
+    }
+
+    #[test]
+    fn rows_stream_one_at_a_time() {
+        let mut reader = Reader::from_bytes(b"a,b\n1,2\n3,4\n").unwrap();
+        assert_eq!(
+            reader.next_row().unwrap(),
+            Some(vec!["a".into(), "b".into()])
+        );
+        assert_eq!(
+            reader.next_row().unwrap(),
+            Some(vec!["1".into(), "2".into()])
+        );
+        assert_eq!(
+            reader.next_row().unwrap(),
+            Some(vec!["3".into(), "4".into()])
+        );
+        assert_eq!(reader.next_row().unwrap(), None);
+        assert_eq!(reader.next_row().unwrap(), None);
     }
 }

@@ -17,8 +17,9 @@ pub mod pptx;
 pub(crate) mod testkit;
 pub mod xlsx;
 
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use roxmltree::{Document, Node, ParsingOptions};
 use thiserror::Error;
@@ -31,6 +32,45 @@ pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_PART_BYTES: u64 = 32 * 1024 * 1024;
 /// The most XML nodes one part may hold.
 pub const MAX_XML_NODES: u32 = 4_000_000;
+/// The deepest element nesting one part may have. A document with a
+/// table inside a table inside a content control is about twenty
+/// levels; the XML parser recurses once per level and a debug build's
+/// frames overflow a 2 MB thread stack somewhere past a hundred, so
+/// this is checked with a flat scan before the parser sees the text.
+pub const MAX_XML_DEPTH: usize = 64;
+/// The most parts a package may list. A document has dozens, a deck
+/// with many pictures a few hundred; the count is read from the
+/// archive's end record before the zip crate builds its directory.
+pub const MAX_PACKAGE_ENTRIES: u64 = 10_000;
+
+/// When a read must stop. Checked between parts, rows, and pages, so a
+/// read that runs long returns on its own thread instead of being
+/// abandoned there.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline {
+    at: Option<Instant>,
+    secs: u64,
+}
+
+impl Deadline {
+    pub fn after(limit: Duration) -> Self {
+        Self {
+            at: Some(Instant::now() + limit),
+            secs: limit.as_secs(),
+        }
+    }
+
+    pub fn none() -> Self {
+        Self { at: None, secs: 0 }
+    }
+
+    pub fn check(&self) -> Result<(), OfficeError> {
+        match self.at {
+            Some(at) if Instant::now() >= at => Err(OfficeError::TimedOut(self.secs)),
+            _ => Ok(()),
+        }
+    }
+}
 
 /// Why a file could not be read. The message is a whole sentence about
 /// the file; the tool puts the file's name in front of it.
@@ -44,6 +84,8 @@ pub enum OfficeError {
     TooLarge(String),
     #[error("could not be read: {0}")]
     Unreadable(String),
+    #[error("took longer than {0} seconds to read and was given up on")]
+    TimedOut(u64),
 }
 
 impl From<ZipError> for OfficeError {
@@ -123,11 +165,13 @@ pub fn sniff(head: &[u8]) -> Sniff {
 /// read on demand within the caps.
 pub struct Package {
     archive: ZipArchive<BufReader<std::fs::File>>,
+    deadline: Deadline,
 }
 
 impl Package {
-    pub fn open(path: &Path) -> Result<Self, OfficeError> {
-        let file = std::fs::File::open(path).map_err(|e| OfficeError::Unreadable(e.to_string()))?;
+    pub fn open(path: &Path, deadline: Deadline) -> Result<Self, OfficeError> {
+        let mut file =
+            std::fs::File::open(path).map_err(|e| OfficeError::Unreadable(e.to_string()))?;
         let len = file
             .metadata()
             .map_err(|e| OfficeError::Unreadable(e.to_string()))?
@@ -139,8 +183,18 @@ impl Package {
                 MAX_ARCHIVE_BYTES / (1024 * 1024)
             )));
         }
+        let entries = entry_count(&mut file, len)?;
+        if entries > MAX_PACKAGE_ENTRIES {
+            return Err(OfficeError::TooLarge(format!(
+                "it lists {entries} parts and the limit is {MAX_PACKAGE_ENTRIES}"
+            )));
+        }
         let archive = ZipArchive::new(BufReader::new(file))?;
-        Ok(Self { archive })
+        Ok(Self { archive, deadline })
+    }
+
+    pub fn deadline(&self) -> Deadline {
+        self.deadline
     }
 
     /// The part's name as the archive spells it, if it has one. Part
@@ -181,6 +235,7 @@ impl Package {
         let Some(actual) = self.locate(name) else {
             return Ok(None);
         };
+        self.deadline.check()?;
         let mut entry = self.archive.by_name(&actual)?;
         if entry.encrypted() {
             return Err(OfficeError::Protected);
@@ -271,6 +326,30 @@ impl Package {
     }
 }
 
+/// How many parts the archive lists, from its end-of-central-directory
+/// record: the last record in the file, found by scanning back over the
+/// comment it may carry. A ZIP64 marker (65535) is over the cap anyway.
+fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
+    const SIGNATURE: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
+    const RECORD: usize = 22;
+    const MAX_COMMENT: u64 = 65_535;
+    let damaged = || OfficeError::Unreadable("damaged package (no end record)".into());
+    let tail_len = len.min(RECORD as u64 + MAX_COMMENT);
+    let mut tail = vec![0u8; tail_len as usize];
+    file.seek(SeekFrom::Start(len - tail_len))
+        .and_then(|_| file.read_exact(&mut tail))
+        .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
+    let pos = tail
+        .windows(SIGNATURE.len())
+        .rposition(|w| w == SIGNATURE)
+        .ok_or_else(damaged)?;
+    let record = &tail[pos..];
+    if record.len() < RECORD {
+        return Err(damaged());
+    }
+    Ok(u16::from_le_bytes([record[10], record[11]]) as u64)
+}
+
 fn part_too_large(name: &str) -> String {
     format!(
         "the part {name} is over {} MB",
@@ -322,9 +401,10 @@ pub fn resolve_target(base_dir: &str, target: &str) -> String {
     out.join("/")
 }
 
-/// Parse one part. No DTD, a node ceiling: the two places an XML parser
-/// can be made to eat memory.
+/// Parse one part. No DTD, a node ceiling, a depth ceiling: the three
+/// places an XML parser can be made to eat memory or stack.
 pub fn parse_xml(text: &str) -> Result<Document<'_>, OfficeError> {
+    check_depth(text)?;
     Ok(Document::parse_with_options(
         text,
         ParsingOptions {
@@ -333,6 +413,77 @@ pub fn parse_xml(text: &str) -> Result<Document<'_>, OfficeError> {
             ..Default::default()
         },
     )?)
+}
+
+/// Refuse text whose elements nest deeper than [`MAX_XML_DEPTH`]. A flat
+/// scan over the markup: tags open and close, comments, CDATA sections,
+/// and processing instructions are skipped, and quotes inside a tag are
+/// honoured so a `>` in an attribute value does not end it. Text never
+/// holds a bare `<`, so every `<` starts markup.
+fn check_depth(text: &str) -> Result<(), OfficeError> {
+    let b = text.as_bytes();
+    let skip_past = |from: usize, end: &[u8]| -> usize {
+        b[from.min(b.len())..]
+            .windows(end.len())
+            .position(|w| w == end)
+            .map(|p| from + p + end.len())
+            .unwrap_or(b.len())
+    };
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &b[i..];
+        if rest.starts_with(b"<!--") {
+            i = skip_past(i + 4, b"-->");
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            i = skip_past(i + 9, b"]]>");
+            continue;
+        }
+        if rest.starts_with(b"<?") {
+            i = skip_past(i + 2, b"?>");
+            continue;
+        }
+        if rest.starts_with(b"<!") {
+            i += 2;
+            continue;
+        }
+        let closing = rest.get(1) == Some(&b'/');
+        let mut j = i + 1;
+        let mut quote = 0u8;
+        let mut self_closing = false;
+        while j < b.len() {
+            let c = b[j];
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'>' {
+                self_closing = b[j - 1] == b'/';
+                break;
+            }
+            j += 1;
+        }
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if !self_closing {
+            depth += 1;
+            if depth > MAX_XML_DEPTH {
+                return Err(OfficeError::TooLarge(format!(
+                    "a part nests elements more than {MAX_XML_DEPTH} deep"
+                )));
+            }
+        }
+        i = j + 1;
+    }
+    Ok(())
 }
 
 /// An attribute by local name, whatever prefix the file used for it.
@@ -492,6 +643,84 @@ mod tests {
         let err = parse_xml(bomb).unwrap_err();
         assert!(matches!(err, OfficeError::Unreadable(_)), "{err}");
         assert!(err.to_string().contains("document type"), "{err}");
+    }
+
+    #[test]
+    fn nesting_past_the_depth_cap_is_refused_before_the_parser_recurses() {
+        // The reviewer's file: 60,000 nested content controls in 7 KB
+        // of deflated XML, which overflowed the stack and aborted the app.
+        let deep = format!(
+            "<w:document xmlns:w=\"x\"><w:body>{}{}</w:body></w:document>",
+            "<w:sdt>".repeat(60_000),
+            "</w:sdt>".repeat(60_000)
+        );
+        let err = parse_xml(&deep).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "is too large to read: a part nests elements more than 64 deep"
+        );
+        // Real nesting a document reaches parses fine, and markup that
+        // looks deep but is not — self-closing tags, quoted angle
+        // brackets, comments, CDATA — is counted right.
+        let shallow = format!(
+            "<a>{}<b/><c d=\">\" e='/>'/>{}<!-- <x> --><![CDATA[<y>]]>{}</a>",
+            "<n>".repeat(50),
+            "<m/>".repeat(1000),
+            "</n>".repeat(50)
+        );
+        assert!(parse_xml(&shallow).is_ok());
+        let over = format!("{}{}", "<n>".repeat(65), "</n>".repeat(65));
+        assert!(parse_xml(&over).is_err());
+        let at_cap = format!("{}{}", "<n>".repeat(64), "</n>".repeat(64));
+        assert!(parse_xml(&at_cap).is_ok());
+    }
+
+    #[test]
+    fn a_package_listing_too_many_parts_is_refused_at_the_end_record() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..=MAX_PACKAGE_ENTRIES {
+            w.start_file(format!("p/{i}"), opts).unwrap();
+        }
+        let bytes = w.finish().unwrap().into_inner();
+        let path = dir.path().join("many.docx");
+        std::fs::write(&path, bytes).unwrap();
+        let err = Package::open(&path, Deadline::none()).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            "is too large to read: it lists 10001 parts and the limit is 10000"
+        );
+        // An ordinary package opens, and its count comes from the record.
+        let ok = crate::office::testkit::docx("<w:p/>", &[]);
+        let path = dir.path().join("fine.docx");
+        std::fs::write(&path, &ok).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        assert_eq!(entry_count(&mut file, ok.len() as u64).unwrap(), 5);
+        assert!(Package::open(&path, Deadline::none()).is_ok());
+        // No end record at all: an ordinary error, not a panic.
+        let path = dir.path().join("junk.docx");
+        std::fs::write(&path, b"PK\x03\x04 not really").unwrap();
+        assert!(matches!(
+            Package::open(&path, Deadline::none()).err().unwrap(),
+            OfficeError::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn an_expired_deadline_stops_the_next_part_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("t.docx");
+        std::fs::write(&path, crate::office::testkit::docx("<w:p/>", &[])).unwrap();
+        let mut pkg = Package::open(&path, Deadline::after(Duration::ZERO)).unwrap();
+        let err = pkg.part("word/document.xml").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "took longer than 0 seconds to read and was given up on"
+        );
+        assert!(Deadline::none().check().is_ok());
+        assert!(Deadline::after(Duration::from_secs(60)).check().is_ok());
     }
 
     #[test]

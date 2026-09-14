@@ -49,7 +49,10 @@ pub(crate) mod fake {
     pub struct FakePdf {
         pub pages: Vec<String>,
         pub locked: bool,
+        /// How long `open` takes: PDFKit's open cannot be interrupted.
         pub delay: Duration,
+        /// How long each page's text takes, for the deadline between pages.
+        pub page_delay: Duration,
     }
 
     impl FakePdf {
@@ -58,17 +61,19 @@ pub(crate) mod fake {
                 pages: pages.iter().map(|p| p.to_string()).collect(),
                 locked: false,
                 delay: Duration::ZERO,
+                page_delay: Duration::ZERO,
             }
         }
     }
 
-    struct Pages(Vec<String>);
+    struct Pages(Vec<String>, Duration);
 
     impl PdfDocument for Pages {
         fn page_count(&self) -> usize {
             self.0.len()
         }
         fn page_text(&self, index: usize) -> String {
+            std::thread::sleep(self.1);
             self.0.get(index).cloned().unwrap_or_default()
         }
     }
@@ -79,7 +84,7 @@ pub(crate) mod fake {
             if self.locked {
                 return Err(PdfError::Locked);
             }
-            Ok(Box::new(Pages(self.pages.clone())))
+            Ok(Box::new(Pages(self.pages.clone(), self.page_delay)))
         }
     }
 }

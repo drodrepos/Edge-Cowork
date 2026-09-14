@@ -15,6 +15,10 @@ pub const CHARTS: &str = "Charts are not extracted.";
 pub const DIAGRAMS: &str = "SmartArt diagrams are not extracted.";
 pub const MEDIA: &str = "Audio and video are not extracted.";
 
+/// The deepest outline level a slide paragraph can have; anything the
+/// file claims beyond it is treated as this, never used as a size.
+const MAX_LEVEL: usize = 8;
+
 pub struct Deck {
     pub slides: Vec<SlideInfo>,
     pub warnings: Warnings,
@@ -254,8 +258,9 @@ fn text_body(node: Node) -> Vec<Line> {
         .filter_map(|p| {
             let level = child(p, "pPr")
                 .and_then(|pr| attr(pr, "lvl"))
-                .and_then(|l| l.parse().ok())
-                .unwrap_or(0);
+                .and_then(|l| l.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(MAX_LEVEL);
             let mut text = String::new();
             for c in elements(p) {
                 match c.tag_name().name() {
@@ -276,7 +281,7 @@ fn text_body(node: Node) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::office::testkit;
+    use crate::office::{Deadline, testkit};
 
     #[test]
     fn slides_come_in_presentation_order_with_titles_tables_and_notes() {
@@ -298,7 +303,7 @@ mod tests {
         ]);
         let dir = tempfile::TempDir::new().unwrap();
         let path = testkit::write(dir.path(), "t.pptx", &bytes);
-        let mut pkg = Package::open(&path).unwrap();
+        let mut pkg = Package::open(&path, Deadline::none()).unwrap();
         let (format, main) = pkg.office_kind().unwrap().unwrap();
         assert_eq!(format, super::super::Format::Pptx);
         let mut deck = Deck::open(&mut pkg, &main).unwrap();
@@ -336,5 +341,33 @@ mod tests {
             "## Slide 3 (hidden)\n\nFree text\nsecond line"
         );
         assert_eq!(deck.warnings.as_slice(), &[IMAGES, CHARTS]);
+    }
+
+    #[test]
+    fn a_level_the_file_claims_is_clamped_never_used_as_a_size() {
+        // The reviewer's slide: lvl="100000000000" asked for a 200 GB
+        // string of indentation.
+        let tree = r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="B"/><p:cNvSpPr/><p:nvPr><p:ph idx="1"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:pPr lvl="100000000000"/><a:r><a:t>deep</a:t></a:r></a:p><a:p><a:pPr lvl="18446744073709551615"/><a:r><a:t>deeper</a:t></a:r></a:p><a:p><a:pPr lvl="x"/><a:r><a:t>plain</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        let bytes = testkit::pptx(&[(tree, None, false)]);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = testkit::write(dir.path(), "t.pptx", &bytes);
+        let mut pkg = Package::open(&path, Deadline::none()).unwrap();
+        let (_, main) = pkg.office_kind().unwrap().unwrap();
+        let mut deck = Deck::open(&mut pkg, &main).unwrap();
+        let slide = deck.slide(&mut pkg, &deck.slides[0].clone()).unwrap();
+        let Shape::Text { lines, .. } = &slide.shapes[0] else {
+            panic!()
+        };
+        assert_eq!(
+            lines.iter().map(|l| l.level).collect::<Vec<_>>(),
+            vec![8, 8, 0]
+        );
+        assert_eq!(
+            slide.markdown(),
+            format!(
+                "## Slide 1\n\n{0}- deep\n{0}- deeper\n- plain",
+                "  ".repeat(8)
+            )
+        );
     }
 }
