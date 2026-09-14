@@ -39,6 +39,24 @@ pub struct SheetInfo {
     pub part: Option<String>,
 }
 
+/// What reading one sheet produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SheetRead {
+    Cells(Sheet),
+    NoCells,
+    /// Too large to read; the detail says which part and which cap.
+    Skipped(String),
+}
+
+impl SheetRead {
+    pub fn cells(self) -> Option<Sheet> {
+        match self {
+            SheetRead::Cells(sheet) => Some(sheet),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sheet {
     pub name: String,
@@ -161,24 +179,22 @@ impl Workbook {
         })
     }
 
-    /// One sheet's cells; `None` for a sheet without cells, and for a
-    /// sheet too large to read, which is noted in `warnings` and skipped
-    /// so the rest of the workbook still comes back.
+    /// One sheet's cells, or why there are none: a chart sheet has no
+    /// cells, and a sheet too large to read is skipped with the reason
+    /// so the rest of the workbook still comes back. The caller decides
+    /// what an all-skipped workbook means.
     pub fn sheet(
         &self,
         pkg: &mut Package,
         info: &SheetInfo,
         warnings: &mut Warnings,
-    ) -> Result<Option<Sheet>, OfficeError> {
+    ) -> Result<SheetRead, OfficeError> {
         let Some(part) = &info.part else {
-            return Ok(None);
+            return Ok(SheetRead::NoCells);
         };
         match self.read_sheet(pkg, info, part, warnings) {
-            Err(OfficeError::TooLarge(detail)) => {
-                warnings.note(format!("Sheet '{}' was skipped: {detail}.", info.name));
-                Ok(None)
-            }
-            other => other.map(Some),
+            Err(OfficeError::TooLarge(detail)) => Ok(SheetRead::Skipped(detail)),
+            other => other.map(SheetRead::Cells),
         }
     }
 
@@ -644,6 +660,7 @@ mod tests {
         let sheet = book
             .sheet(&mut pkg, &book.sheets[0], &mut warnings)
             .unwrap()
+            .cells()
             .unwrap();
         assert!(warnings.as_slice().is_empty());
         assert_eq!((sheet.max_row, sheet.max_col), (8, 4));
@@ -726,14 +743,15 @@ mod tests {
             &["Sheet 'Chart' is a chart sheet and was skipped."]
         );
         let mut warnings = Warnings::default();
-        assert!(
+        assert_eq!(
             book.sheet(&mut pkg, &book.sheets[2], &mut warnings)
-                .unwrap()
-                .is_none()
+                .unwrap(),
+            SheetRead::NoCells
         );
         let old = book
             .sheet(&mut pkg, &book.sheets[1], &mut warnings)
             .unwrap()
+            .cells()
             .unwrap();
         assert_eq!(old.rows[0].cells[0].value, "1904-01-02");
     }
@@ -749,6 +767,7 @@ mod tests {
         let sheet = book
             .sheet(&mut pkg, &book.sheets[0], &mut warnings)
             .unwrap()
+            .cells()
             .unwrap();
         assert_eq!((sheet.max_row, sheet.max_col), (5, 3));
         assert_eq!(sheet.rows.len(), 2);
@@ -775,6 +794,7 @@ mod tests {
         let sheet = book
             .sheet(&mut pkg, &book.sheets[0], &mut warnings)
             .unwrap()
+            .cells()
             .unwrap();
         assert_eq!((sheet.max_row, sheet.max_col), (2, MAX_COLS));
         assert_eq!(sheet.rows.len(), 2);
@@ -806,18 +826,16 @@ mod tests {
             None,
         ));
         let mut warnings = Warnings::default();
-        assert!(
-            book.sheet(&mut pkg, &book.sheets[0], &mut warnings)
-                .unwrap()
-                .is_none()
-        );
         assert_eq!(
-            warnings.as_slice(),
-            &["Sheet 'Data' was skipped: the part xl/worksheets/sheet1.xml is over 32 MB."]
+            book.sheet(&mut pkg, &book.sheets[0], &mut warnings)
+                .unwrap(),
+            SheetRead::Skipped("the part xl/worksheets/sheet1.xml is over 32 MB".into())
         );
+        assert!(warnings.as_slice().is_empty());
         let summary = book
             .sheet(&mut pkg, &book.sheets[1], &mut warnings)
             .unwrap()
+            .cells()
             .unwrap();
         assert_eq!(summary.rows[0].cells[0].value, "Summary here");
     }

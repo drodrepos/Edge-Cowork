@@ -214,6 +214,12 @@ impl Package {
         self.locate(name).is_some()
     }
 
+    /// The size a part claims it inflates to, without inflating it.
+    pub fn declared_size(&mut self, name: &str) -> Option<u64> {
+        let actual = self.locate(name)?;
+        self.archive.by_name(&actual).ok().map(|entry| entry.size())
+    }
+
     /// Names of the parts under a folder, for "does this package have any
     /// headers" questions.
     pub fn names_under(&self, prefix: &str) -> Vec<String> {
@@ -328,7 +334,9 @@ impl Package {
 
 /// How many parts the archive lists, from its end-of-central-directory
 /// record: the last record in the file, found by scanning back over the
-/// comment it may carry. A ZIP64 marker (65535) is over the cap anyway.
+/// comment it may carry. An archive whose record points at a ZIP64
+/// record is refused outright: the zip crate would take the ZIP64
+/// count over this one, and no Office program writes ZIP64.
 fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     const SIGNATURE: [u8; 4] = [0x50, 0x4B, 0x05, 0x06];
     const RECORD: usize = 22;
@@ -347,7 +355,20 @@ fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     if record.len() < RECORD {
         return Err(damaged());
     }
-    Ok(u16::from_le_bytes([record[10], record[11]]) as u64)
+    let u16_at = |at: usize| u16::from_le_bytes([record[at], record[at + 1]]);
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+    };
+    let zip64 = u16_at(8) == u16::MAX
+        || u16_at(10) == u16::MAX
+        || u32_at(12) == u32::MAX
+        || u32_at(16) == u32::MAX;
+    if zip64 {
+        return Err(OfficeError::TooLarge(
+            "it is a ZIP64 archive, which no Office program writes".into(),
+        ));
+    }
+    Ok(u16_at(10) as u64)
 }
 
 fn part_too_large(name: &str) -> String {
@@ -699,6 +720,23 @@ mod tests {
         let mut file = std::fs::File::open(&path).unwrap();
         assert_eq!(entry_count(&mut file, ok.len() as u64).unwrap(), 5);
         assert!(Package::open(&path, Deadline::none()).is_ok());
+        // A ZIP64 marker in the record: refused, since the zip crate
+        // would read the ZIP64 count instead of the one checked here.
+        let mut zip64 = ok.clone();
+        let eocd = zip64
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
+            .unwrap();
+        zip64[eocd + 16..eocd + 20].copy_from_slice(&[0xFF; 4]);
+        let path = dir.path().join("zip64.docx");
+        std::fs::write(&path, &zip64).unwrap();
+        assert_eq!(
+            Package::open(&path, Deadline::none())
+                .err()
+                .unwrap()
+                .to_string(),
+            "is too large to read: it is a ZIP64 archive, which no Office program writes"
+        );
         // No end record at all: an ordinary error, not a panic.
         let path = dir.path().join("junk.docx");
         std::fs::write(&path, b"PK\x03\x04 not really").unwrap();

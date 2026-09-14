@@ -1,20 +1,21 @@
 //! Delimited text: CSV and its relatives, with the delimiter found from
 //! the file rather than assumed from its name. Rows stream one at a
 //! time, so a large export costs the reader one row of memory, not the
-//! whole file.
+//! whole file; the encoding is settled first by one pass over every
+//! byte, because a sample cannot tell UTF-8 from a file that turns
+//! Windows-1252 on row nine hundred.
 
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use super::{OfficeError, Warnings};
 
 /// The largest delimited file this module reads.
 pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
-/// How much of the file decides the encoding and the delimiter.
+/// How much of the file decides the delimiter and the table's width.
 const SAMPLE_BYTES: usize = 64 * 1024;
 
 pub const NOT_UTF8: &str = "The file is not UTF-8 text; it was read as Windows-1252.";
-pub const REPLACED: &str = "Some characters could not be decoded and were replaced.";
 
 /// A whole delimited file, for callers that want every row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,7 @@ pub struct Reader {
     decoder: Decoder,
     pub delimiter: char,
     pub warnings: Warnings,
+    width_hint: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +43,9 @@ enum Decoder {
 
 impl Reader {
     pub fn open(path: &Path) -> Result<Self, OfficeError> {
-        let mut file =
-            std::fs::File::open(path).map_err(|e| OfficeError::Unreadable(e.to_string()))?;
-        let len = file
-            .metadata()
-            .map_err(|e| OfficeError::Unreadable(e.to_string()))?
-            .len();
+        let unreadable = |e: std::io::Error| OfficeError::Unreadable(e.to_string());
+        let mut file = std::fs::File::open(path).map_err(unreadable)?;
+        let len = file.metadata().map_err(unreadable)?.len();
         if len > MAX_CSV_BYTES {
             return Err(OfficeError::TooLarge(format!(
                 "the file is {} MB and the limit is {} MB",
@@ -54,34 +53,40 @@ impl Reader {
                 MAX_CSV_BYTES / (1024 * 1024)
             )));
         }
-        let mut sample = vec![0u8; SAMPLE_BYTES.min(len as usize)];
-        file.read_exact(&mut sample)
-            .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
-        Self::build(sample, Box::new(file))
+        let mut head = [0u8; 3];
+        let got = read_up_to(&mut file, &mut head).map_err(unreadable)?;
+        let head = &head[..got];
+        if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+            let mut all = Vec::with_capacity(len as usize);
+            file.seek(SeekFrom::Start(0)).map_err(unreadable)?;
+            file.read_to_end(&mut all).map_err(unreadable)?;
+            return Self::from_bytes(&all);
+        }
+        let skip = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        };
+        file.seek(SeekFrom::Start(skip)).map_err(unreadable)?;
+        let decoder = if is_utf8(&mut file).map_err(unreadable)? {
+            Decoder::Utf8
+        } else {
+            Decoder::Windows1252
+        };
+        file.seek(SeekFrom::Start(skip)).map_err(unreadable)?;
+        let mut sample = vec![0u8; SAMPLE_BYTES.min((len - skip) as usize)];
+        file.read_exact(&mut sample).map_err(unreadable)?;
+        let stream: Box<dyn Read + Send> = Box::new(Cursor::new(sample.clone()).chain(file));
+        Ok(Self::build(sample, stream, decoder))
     }
 
-    /// A reader over bytes already in memory, for tests.
+    /// A reader over bytes already in memory: a UTF-16 file decoded
+    /// whole, or a test's fixture.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, OfficeError> {
-        let split = SAMPLE_BYTES.min(bytes.len());
-        Self::build(
-            bytes[..split].to_vec(),
-            Box::new(Cursor::new(bytes[split..].to_vec())),
-        )
-    }
-
-    /// The sample decides everything up front: a UTF-16 file is decoded
-    /// whole (they are small exports, never the large ones); anything
-    /// else streams, decoded field by field.
-    fn build(mut sample: Vec<u8>, rest: Box<dyn Read + Send>) -> Result<Self, OfficeError> {
-        let mut warnings = Warnings::default();
-        let (decoder, stream): (Decoder, Box<dyn Read + Send>) =
-            if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
-                let big_endian = sample[0] == 0xFE;
-                let mut all = sample.split_off(2);
-                rest.take(MAX_CSV_BYTES)
-                    .read_to_end(&mut all)
-                    .map_err(|e| OfficeError::Unreadable(e.to_string()))?;
-                let units: Vec<u16> = all
+        let (decoder, bytes): (Decoder, Vec<u8>) =
+            if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+                let big_endian = bytes[0] == 0xFE;
+                let units: Vec<u16> = bytes[2..]
                     .chunks_exact(2)
                     .map(|c| {
                         if big_endian {
@@ -91,34 +96,46 @@ impl Reader {
                         }
                     })
                     .collect();
-                let text = String::from_utf16_lossy(&units);
-                sample = text.as_bytes()[..SAMPLE_BYTES.min(text.len())].to_vec();
-                (Decoder::Utf8, Box::new(Cursor::new(text.into_bytes())))
+                (Decoder::Utf8, String::from_utf16_lossy(&units).into_bytes())
             } else {
-                if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    sample.drain(..3);
-                }
-                let decoder = if utf8_prefix(&sample) {
+                let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+                let decoder = if std::str::from_utf8(body).is_ok() {
                     Decoder::Utf8
                 } else {
-                    warnings.note(NOT_UTF8);
                     Decoder::Windows1252
                 };
-                (decoder, Box::new(Cursor::new(sample.clone()).chain(rest)))
+                (decoder, body.to_vec())
             };
+        let sample = bytes[..SAMPLE_BYTES.min(bytes.len())].to_vec();
+        Ok(Self::build(sample, Box::new(Cursor::new(bytes)), decoder))
+    }
+
+    fn build(sample: Vec<u8>, stream: Box<dyn Read + Send>, decoder: Decoder) -> Self {
+        let mut warnings = Warnings::default();
+        if decoder == Decoder::Windows1252 {
+            warnings.note(NOT_UTF8);
+        }
         let delimiter = detect_delimiter(&String::from_utf8_lossy(&sample));
+        let width_hint = width_of_sample(&sample, delimiter);
         let csv = csv::ReaderBuilder::new()
             .delimiter(delimiter)
             .has_headers(false)
             .flexible(true)
             .from_reader(stream);
-        Ok(Self {
+        Self {
             csv,
             record: csv::ByteRecord::new(),
             decoder,
             delimiter: delimiter as char,
             warnings,
-        })
+            width_hint,
+        }
+    }
+
+    /// The widest row among the first rows of the file, so a table can
+    /// be laid out before every row has been read.
+    pub fn width_hint(&self) -> usize {
+        self.width_hint
     }
 
     /// The next row, or `None` at the end of the file.
@@ -130,19 +147,14 @@ impl Reader {
         if !more {
             return Ok(None);
         }
-        let mut row = Vec::with_capacity(self.record.len());
-        for field in self.record.iter() {
-            row.push(match self.decoder {
-                Decoder::Utf8 => match String::from_utf8_lossy(field) {
-                    std::borrow::Cow::Borrowed(s) => s.to_string(),
-                    std::borrow::Cow::Owned(s) => {
-                        self.warnings.note(REPLACED);
-                        s
-                    }
-                },
+        let row = self
+            .record
+            .iter()
+            .map(|field| match self.decoder {
+                Decoder::Utf8 => String::from_utf8_lossy(field).into_owned(),
                 Decoder::Windows1252 => field.iter().map(|&b| windows_1252(b)).collect(),
-            });
-        }
+            })
+            .collect();
         Ok(Some(row))
     }
 }
@@ -161,13 +173,62 @@ pub fn parse(bytes: &[u8]) -> Result<Delimited, OfficeError> {
     })
 }
 
-/// Valid UTF-8, allowing a multibyte character cut off by the sample's
-/// end.
-fn utf8_prefix(bytes: &[u8]) -> bool {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none(),
+fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let n = r.read(&mut buf[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
     }
+    Ok(filled)
+}
+
+/// Whether every byte is UTF-8, read in chunks: a character cut by a
+/// chunk boundary is carried into the next one, and one cut by the end
+/// of the file is not UTF-8.
+fn is_utf8(r: &mut impl Read) -> std::io::Result<bool> {
+    let mut buf = vec![0u8; SAMPLE_BYTES];
+    let mut carry: Vec<u8> = Vec::new();
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            return Ok(carry.is_empty());
+        }
+        carry.extend_from_slice(&buf[..n]);
+        match std::str::from_utf8(&carry) {
+            Ok(_) => carry.clear(),
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return Ok(false);
+                }
+                let valid = e.valid_up_to();
+                carry.drain(..valid);
+            }
+        }
+    }
+}
+
+/// The most fields in any complete row of the sample. The sample's last
+/// row may be cut off, so it counts only when it is the only one.
+fn width_of_sample(sample: &[u8], delimiter: u8) -> usize {
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(sample);
+    let widths: Vec<usize> = reader
+        .byte_records()
+        .map_while(Result::ok)
+        .map(|r| r.len())
+        .collect();
+    let complete = if widths.len() > 1 {
+        &widths[..widths.len() - 1]
+    } else {
+        &widths[..]
+    };
+    complete.iter().copied().max().unwrap_or(0)
 }
 
 /// Windows-1252: Latin-1 with the 0x80–0x9F row filled in.
@@ -259,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn encodings_are_recognised_and_the_lossy_ones_are_said() {
+    fn encodings_are_settled_over_the_whole_file() {
         let bom_utf8 = b"\xEF\xBB\xBFname,city\nJos\xC3\xA9,Z\xC3\xBCrich\n";
         assert_eq!(parse(bom_utf8).unwrap().rows[1], vec!["José", "Zürich"]);
 
@@ -276,17 +337,57 @@ mod tests {
         assert_eq!((d.delimiter, d.rows.len()), ('\t', 2));
         assert_eq!(d.rows[1], vec!["1", "2"]);
 
-        // Valid UTF-8 for the whole sample, one bad byte far past it:
-        // the file streams as UTF-8 and the bad byte is replaced, said.
-        let mut late: Vec<u8> = b"a,b\n".to_vec();
+        // The reviewer's export: ASCII for the whole sample, a
+        // Windows-1252 byte far past it. The file is Windows-1252.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut late: Vec<u8> = b"name,city\n".to_vec();
         for _ in 0..20_000 {
             late.extend_from_slice(b"fine,row\n");
         }
-        late.extend_from_slice(b"bad,\xE9\n");
+        late.extend_from_slice(b"M\xFCller,M\xFCnchen\n");
+        let path = dir.path().join("late.csv");
+        std::fs::write(&path, &late).unwrap();
+        let mut reader = Reader::open(&path).unwrap();
+        assert_eq!(reader.warnings.as_slice(), &[NOT_UTF8]);
+        let mut last = None;
+        while let Some(row) = reader.next_row().unwrap() {
+            last = Some(row);
+        }
+        assert_eq!(last.unwrap(), vec!["Müller", "München"]);
         let d = parse(&late).unwrap();
-        assert_eq!(d.rows.len(), 20_002);
-        assert_eq!(d.rows[20_001][1], "\u{FFFD}");
-        assert_eq!(d.warnings.as_slice(), &[REPLACED]);
+        assert_eq!(d.rows[20_001], vec!["Müller", "München"]);
+
+        // A multibyte character split by the validation chunk boundary
+        // is still UTF-8; one cut off by the end of the file is not.
+        let mut split = vec![b'a'; SAMPLE_BYTES - 1];
+        split.extend_from_slice("é\n".as_bytes());
+        let path = dir.path().join("split.csv");
+        std::fs::write(&path, &split).unwrap();
+        assert!(Reader::open(&path).unwrap().warnings.as_slice().is_empty());
+        let path = dir.path().join("cut.csv");
+        std::fs::write(&path, b"a,b\n\xC3").unwrap();
+        assert_eq!(
+            Reader::open(&path).unwrap().warnings.as_slice(),
+            &[NOT_UTF8]
+        );
+    }
+
+    #[test]
+    fn the_width_comes_from_the_widest_sampled_row() {
+        // The reviewer's file: a title line above the real header.
+        let reader =
+            Reader::from_bytes(b"Quarterly report\nRegion,Q1,Q2,Q3\nEast,1,2,3\n").unwrap();
+        assert_eq!(reader.width_hint(), 4);
+        let reader = Reader::from_bytes(b"a,b\n1,2\n").unwrap();
+        assert_eq!(reader.width_hint(), 2);
+        // The sample's last row may be cut off, so it does not count.
+        let mut long = b"a,b,c\n".to_vec();
+        for _ in 0..8000 {
+            long.extend_from_slice(b"1,2,3\n");
+        }
+        long.extend_from_slice(b"x,y,z,w,v,u,t,s,r,q,p,o,n,m,l,k,j,i,h,g,f\n");
+        let reader = Reader::from_bytes(&long).unwrap();
+        assert_eq!(reader.width_hint(), 3);
     }
 
     #[test]

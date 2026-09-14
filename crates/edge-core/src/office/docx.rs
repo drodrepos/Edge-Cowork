@@ -22,8 +22,9 @@ pub const EMBEDDED: &str = "Content embedded from another file is not included."
 
 /// Word's deepest list level; a file claiming more is treated as this.
 const MAX_LEVEL: usize = 8;
-/// The most header and footer parts examined for the side-part note.
-const MAX_SIDE_PARTS: usize = 32;
+/// A header or footer part larger than this is not a header: it is not
+/// inflated for the side-part note.
+const MAX_SIDE_PART_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Docx {
@@ -423,9 +424,14 @@ impl Reader {
                 let file = n.rsplit('/').next().unwrap_or(n);
                 (file.starts_with("header") || file.starts_with("footer")) && file.ends_with(".xml")
             })
-            .take(MAX_SIDE_PARTS)
             .collect();
         for name in side {
+            if pkg
+                .declared_size(&name)
+                .is_some_and(|size| size > MAX_SIDE_PART_BYTES)
+            {
+                continue;
+            }
             if let Some(text) = pkg.part(&name)?
                 && has_text(parse_xml(&text)?.root_element())
             {
@@ -615,21 +621,25 @@ mod tests {
     }
 
     #[test]
-    fn only_so_many_header_and_footer_parts_are_opened() {
-        // The reviewer's file: 20,000 header parts, each inflating to
-        // the part cap, all opened for one note.
+    fn every_real_header_part_is_examined_and_a_huge_one_is_not_a_header() {
+        // The first reviewer's file: 20,000 header parts, each inflating
+        // to the part cap, all opened for one note. The second's: a
+        // count cap that lost the note for a long document whose only
+        // running header sat past the cap. Now the size decides.
         let empty = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p/></w:hdr>"#;
         let text = r#"<?xml version="1.0"?><w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>Confidential</w:t></w:r></w:p></w:hdr>"#;
-        let names: Vec<String> = (1..=MAX_SIDE_PARTS + 1)
-            .map(|i| format!("word/header{i:05}.xml"))
-            .collect();
+        let names: Vec<String> = (1..=40).map(|i| format!("word/header{i:05}.xml")).collect();
         let mut parts: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), empty)).collect();
         parts.last_mut().unwrap().1 = text;
         let d = read_docx("<w:p><w:r><w:t>body</w:t></w:r></w:p>", &parts);
-        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
-        parts[MAX_SIDE_PARTS - 1].1 = text;
-        let d = read_docx("<w:p><w:r><w:t>body</w:t></w:r></w:p>", &parts);
         assert_eq!(d.warnings.as_slice(), &[HEADERS]);
+
+        let huge = format!("{}{}", text, " ".repeat(MAX_SIDE_PART_BYTES as usize + 1));
+        let d = read_docx(
+            "<w:p><w:r><w:t>body</w:t></w:r></w:p>",
+            &[("word/header1.xml", &huge)],
+        );
+        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
     }
 
     #[test]
