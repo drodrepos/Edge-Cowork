@@ -268,15 +268,18 @@ enum Landed {
 /// and index alike, and decides where the reply ends.
 ///
 /// The one rule: a piece that does not fit is cut only when it stands
-/// at the position the call started from — refusing it would hand the
-/// same position back and the model would loop. Any other piece that
-/// does not fit ends the reply, and `continue` points at it. A piece
-/// longer than the largest cap is cut once, said so, and the reply
-/// moves on; a lead that long shows its first part so what it leads
+/// where this call started — refusing it would hand the same position
+/// back and the model would loop. Any other piece that does not fit
+/// ends the reply, and `continue` points at it. Where the call started
+/// is where its first piece stands: the first thing offered, whatever
+/// the request said, so a skipped blank paragraph cannot put the real
+/// first piece "elsewhere". A piece longer than the largest cap is
+/// asked for again at that cap, or, at that cap already, cut once and
+/// said so; a lead that long shows its first part so what it leads
 /// still follows.
 struct Reply<'r> {
     request: &'r Request,
-    start: Position,
+    start: Option<Position>,
     limit: usize,
     used: usize,
     content: String,
@@ -287,10 +290,10 @@ struct Reply<'r> {
 }
 
 impl<'r> Reply<'r> {
-    fn new(request: &'r Request, start: Position, warnings: Warnings) -> Self {
+    fn new(request: &'r Request, warnings: Warnings) -> Self {
         Self {
             request,
-            start,
+            start: None,
             limit: request.max_chars,
             used: 0,
             content: String::new(),
@@ -319,6 +322,10 @@ impl<'r> Reply<'r> {
         if self.done {
             return Landed::Stopped;
         }
+        let start = self
+            .start
+            .get_or_insert_with(|| piece.position.clone())
+            .clone();
         let sep = if self.content.is_empty() {
             ""
         } else {
@@ -332,7 +339,7 @@ impl<'r> Reply<'r> {
             return Landed::Whole;
         }
         self.truncated = true;
-        if piece.position != self.start {
+        if piece.position != start {
             self.cont = Some(self.next_call(&piece.position, None));
             self.done = true;
             return Landed::Stopped;
@@ -341,16 +348,17 @@ impl<'r> Reply<'r> {
         let needed = self.used + cost;
         let reserved = self.used + chars(sep) + piece.entry_cost + CUT_FIELD_CHARS;
         let mut room = self.limit.saturating_sub(reserved);
-        if needed > MAX_MAX_CHARS {
-            if piece.lead {
-                room = room.min(LONG_LEAD_CHARS);
-            }
-            self.warnings.note(format!(
-                "{} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned.",
-                piece.label
-            ));
+        // The cap a call needs to return this piece whole and as much
+        // again; the largest cap when even that is not enough, unless
+        // this call is at the largest cap already.
+        let larger_cap = if needed <= MAX_MAX_CHARS {
+            Some(((needed * 2).div_ceil(1000) * 1000).min(MAX_MAX_CHARS))
+        } else if self.limit < MAX_MAX_CHARS {
+            Some(MAX_MAX_CHARS)
         } else {
-            let cap = ((needed * 2).div_ceil(1000) * 1000).min(MAX_MAX_CHARS);
+            None
+        };
+        if let Some(cap) = larger_cap {
             // Say which it is: the piece alone is too long, or it does
             // not fit beside what leads it (a sheet list, a header row).
             let alone = chars(&piece.text) + piece.entry_cost + CUT_FIELD_CHARS;
@@ -367,6 +375,14 @@ impl<'r> Reply<'r> {
             });
             self.cont = Some(self.next_call(&piece.position, Some(cap)));
             self.done = true;
+        } else {
+            if piece.lead {
+                room = room.min(LONG_LEAD_CHARS);
+            }
+            self.warnings.note(format!(
+                "{} is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned.",
+                piece.label
+            ));
         }
         let shown = char_prefix(&piece.text, room);
         self.content.push_str(sep);
@@ -456,14 +472,7 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         .iter()
         .filter(|b| b.n() >= request.from)
         .collect();
-    let start = match blocks.first() {
-        Some(Block::Table(t)) if t.n == request.from => at(&[
-            ("from", json!(t.n)),
-            ("from_row", json!(table_start_row(request, t))),
-        ]),
-        _ => at(&[("from", json!(request.from))]),
-    };
-    let mut reply = Reply::new(request, start, doc.warnings.clone());
+    let mut reply = Reply::new(request, doc.warnings.clone());
     let mut paragraphs = Vec::new();
     let mut tables = Vec::new();
     let mut prev: Option<&Block> = None;
@@ -600,11 +609,7 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         }
     };
     let first_row = |i: usize| if i == 0 { request.from as u32 } else { 1 };
-    let start = selected
-        .first()
-        .map(|info| position(info, first_row(0)))
-        .unwrap_or_else(|| at(&[("from", json!(request.from))]));
-    let mut reply = Reply::new(request, start.clone(), book.warnings.clone());
+    let mut reply = Reply::new(request, book.warnings.clone());
     // The sheet list leads the workbook, as text like everything else.
     let names: Vec<String> = book
         .sheets
@@ -617,17 +622,18 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             }
         })
         .collect();
-    if reply.offer(Piece {
-        position: start,
+    let list_position = selected
+        .first()
+        .map(|info| position(info, first_row(0)))
+        .unwrap_or_else(|| at(&[("from", json!(request.from))]));
+    reply.offer(Piece {
+        position: list_position,
         text: format!("Sheets: {}", names.join(", ")),
         sep: "",
         entry_cost: 0,
         label: "The list of sheets".into(),
         lead: true,
-    }) == Landed::Stopped
-    {
-        unreachable!("the first piece stands at the start");
-    }
+    });
     let deadline = pkg.deadline();
     let mut sheets = Vec::new();
     let mut any_formula = false;
@@ -755,11 +761,7 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             None => at(&[("from", json!(n))]),
         }
     };
-    let start = infos
-        .first()
-        .map(|s| position(s.n))
-        .unwrap_or_else(|| position(request.from));
-    let mut reply = Reply::new(request, start, Warnings::default());
+    let mut reply = Reply::new(request, Warnings::default());
     let mut slides = Vec::new();
     for info in &infos {
         let slide = deck.slide(pkg, info).map_err(|e| failed(name, e))?;
@@ -810,11 +812,7 @@ fn read_pdf(
             None => at(&[("from", json!(p))]),
         }
     };
-    let start = pages
-        .first()
-        .map(|p| position(*p))
-        .unwrap_or_else(|| position(request.from));
-    let mut reply = Reply::new(request, start, Warnings::default());
+    let mut reply = Reply::new(request, Warnings::default());
     let mut shown = Vec::new();
     let mut any_text = false;
     for p in pages {
@@ -854,17 +852,20 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         .next_row()
         .map_err(|e| failed(name, e))?
         .unwrap_or_default();
-    let width = header.len().max(reader.width_hint());
+    // The first row's own cell count is the table's width: no guess
+    // from the rows below it. A row with more cells shows them all.
+    let width = header.len();
     let start_row = request.from.max(2);
-    let mut reply = Reply::new(
-        request,
-        at(&[("from", json!(start_row))]),
-        Warnings::default(),
-    );
+    let mut reply = Reply::new(request, Warnings::default());
+    let landed = |outcome: Landed| match outcome {
+        Landed::Whole => true,
+        Landed::Cut { shown } => shown > 0,
+        Landed::Stopped => false,
+    };
     let mut shown = 0usize;
     let mut total = usize::from(!header.is_empty());
     if width > 0 {
-        reply.offer(Piece {
+        let outcome = reply.offer(Piece {
             position: at(&[("from", json!(start_row))]),
             text: format!("{}\n{}", pipe_row(&header, width), pipe_rule(width)),
             sep: "",
@@ -872,37 +873,51 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
             label: "The header row".into(),
             lead: true,
         });
-        shown = 1;
+        shown += usize::from(landed(outcome));
     }
     let mut n = 1usize;
     let mut wider = false;
     let mut reading = true;
-    while let Some(row) = reader.next_row().map_err(|e| failed(name, e))? {
+    loop {
+        if !reading {
+            // Only the count is wanted now: rows go by undecoded.
+            if !reader.skip_row().map_err(|e| failed(name, e))? {
+                break;
+            }
+            n += 1;
+            total = n;
+            if n.is_multiple_of(CHECK_EVERY) {
+                deadline.check().map_err(|e| failed(name, e))?;
+            }
+            continue;
+        }
+        let Some(row) = reader.next_row().map_err(|e| failed(name, e))? else {
+            break;
+        };
         n += 1;
         total = n;
         if n.is_multiple_of(CHECK_EVERY) {
             deadline.check().map_err(|e| failed(name, e))?;
         }
-        if !reading || n < start_row {
+        if n < start_row {
             continue;
         }
         wider |= row.len() > width;
-        match reply.offer(Piece {
+        let outcome = reply.offer(Piece {
             position: at(&[("from", json!(n))]),
             text: pipe_row(&row, width.max(row.len())),
             sep: "\n",
             entry_cost: 0,
             label: format!("Row {n}"),
             lead: false,
-        }) {
-            Landed::Whole | Landed::Cut { .. } => shown += 1,
-            Landed::Stopped => reading = false,
-        }
+        });
+        shown += usize::from(landed(outcome));
+        reading = outcome != Landed::Stopped;
     }
     if wider {
-        reader
-            .warnings
-            .note("Some rows have more columns than the header row.");
+        reader.warnings.note(
+            "Some rows have more columns than the first row; the first row may be a title rather than the header.",
+        );
     }
     reply.warnings.extend(reader.warnings.clone());
     let mut v = reply.finish(Format::Csv);
@@ -1129,6 +1144,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_blank_first_paragraph_does_not_empty_the_reply() {
+        // The fourth reviewer's file: Word documents routinely open with
+        // an empty paragraph; the long paragraph after it was refused
+        // as "not at the start" and the reply came back empty.
+        let grant = TempDir::new().unwrap();
+        let long = "w".repeat(20_000);
+        let body = format!("<w:p/><w:p><w:r><w:t>{long}</w:t></w:r></w:p>");
+        let path = testkit::write(grant.path(), "opens-blank.docx", &testkit::docx(&body, &[]));
+        let v = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            chars(v["content"].as_str().unwrap()) > 15_000,
+            "{}",
+            v["content"]
+        );
+        assert_eq!(v["paragraphs"][0]["n"], 2);
+        assert_eq!(v["paragraphs"][0]["cut"], true);
+        assert_eq!(v["continue"]["from"], 2);
+        assert!(v["continue"]["max_chars"].as_u64().unwrap() >= 20_000);
+    }
+
+    #[tokio::test]
+    async fn a_piece_over_the_largest_cap_is_asked_for_at_that_cap_first() {
+        // The fourth reviewer's page: 250,000 characters read at the
+        // default cap was cut to 16,000 and declared unreturnable, when
+        // a call at the largest cap returns twelve times as much.
+        let grant = TempDir::new().unwrap();
+        let path = testkit::write(grant.path(), "huge-page.pdf", b"%PDF-1.4\n");
+        let big = "p".repeat(MAX_MAX_CHARS + 50_000);
+        let c = ctx_with(&grant, Arc::new(FakePdf::pages(&[&big, "after"])));
+        let tool = ReadDocument::default();
+        let first = run(&tool, &c, json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_eq!(
+            first["continue"],
+            json!({"path": path.to_string_lossy(), "from": 1, "max_chars": MAX_MAX_CHARS})
+        );
+        assert_eq!(
+            first["warnings"],
+            json!([format!(
+                "Page 1 is longer than max_chars and was cut; `continue` asks for it again with max_chars {MAX_MAX_CHARS}."
+            )])
+        );
+        let second = run(&tool, &c, first["continue"].clone()).await.unwrap();
+        assert!(chars(second["content"].as_str().unwrap()) > MAX_MAX_CHARS - 200);
+        assert_eq!(
+            second["warnings"],
+            json!([format!(
+                "Page 1 is longer than the largest max_chars ({MAX_MAX_CHARS}) and was cut; the rest cannot be returned."
+            )])
+        );
+        assert_eq!(second["continue"]["from"], 2);
+        let third = run(&tool, &c, second["continue"].clone()).await.unwrap();
+        assert_eq!(third["content"], "## Page 2\n\nafter");
+        assert_eq!(third["truncated"], false);
+    }
+
+    #[tokio::test]
     async fn a_long_table_is_read_row_by_row_and_never_dead_ends() {
         let grant = TempDir::new().unwrap();
         let rows: String = (1..=300)
@@ -1213,13 +1292,17 @@ mod tests {
             "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{clause}</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>first body row</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>second body row</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:p><w:r><w:t>after the table</w:t></w:r></w:p>"
         );
         let path = testkit::write(grant.path(), "clause.docx", &testkit::docx(&body, &[]));
-        let v = run(
-            &ReadDocument::default(),
-            &ctx(&grant),
-            json!({"path": path.to_string_lossy()}),
-        )
-        .await
-        .unwrap();
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        // At the default cap the reply first points at the largest cap.
+        let first = run(&tool, &c, json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert_eq!(first["continue"]["max_chars"], MAX_MAX_CHARS);
+        assert_eq!(first["continue"]["from"], 1);
+        // At the largest cap the header is shown in part and the rows
+        // follow.
+        let v = run(&tool, &c, first["continue"].clone()).await.unwrap();
         let content = v["content"].as_str().unwrap();
         assert!(
             content.contains("| first body row |"),
@@ -1601,12 +1684,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_csv_table_is_as_wide_as_its_rows_usually_are() {
-        // The second reviewer's file (a title line above the header)
-        // and the third's (one ragged row, and a widest row that comes
-        // last in a small file), reconciled: the width is the width
-        // most rows have, the header included; a wider row is shown
-        // whole and said.
+    async fn a_csv_table_is_as_wide_as_its_first_row_and_rows_show_all_their_cells() {
+        // Three review rounds of guessing the width from the rows below
+        // (widest, then most common) each broke on an ordinary file: a
+        // title line above the header, one ragged row, a long preamble.
+        // The first row's own cell count is the width; every row shows
+        // all its cells; a difference is said.
         let grant = TempDir::new().unwrap();
         let tool = ReadDocument::default();
         let c = ctx(&grant);
@@ -1618,12 +1701,17 @@ mod tests {
         let v = run(&tool, &c, json!({"path": titled.to_string_lossy()}))
             .await
             .unwrap();
-        assert_eq!(v["columns"], 4);
+        assert_eq!(v["columns"], 1);
         assert_eq!(
             v["content"],
-            "| Quarterly report |  |  |  |\n| --- | --- | --- | --- |\n| Region | Q1 | Q2 | Q3 |\n| East | 1 | 2 | 3 |\n| West | 4 | 5 | 6 |"
+            "| Quarterly report |\n| --- |\n| Region | Q1 | Q2 | Q3 |\n| East | 1 | 2 | 3 |\n| West | 4 | 5 | 6 |"
         );
-        assert_eq!(v["warnings"], json!([]));
+        assert_eq!(
+            v["warnings"],
+            json!([
+                "Some rows have more columns than the first row; the first row may be a title rather than the header."
+            ])
+        );
 
         let ragged = testkit::write(grant.path(), "ragged.csv", b"a,b,c\n1,2,3,\n4,5,6\n7,8,9\n");
         let v = run(&tool, &c, json!({"path": ragged.to_string_lossy()}))
@@ -1634,26 +1722,29 @@ mod tests {
             v["content"],
             "| a | b | c |\n| --- | --- | --- |\n| 1 | 2 | 3 |  |\n| 4 | 5 | 6 |\n| 7 | 8 | 9 |"
         );
-        assert_eq!(
-            v["warnings"],
-            json!(["Some rows have more columns than the header row."])
-        );
 
-        let totals = testkit::write(
+        let statement = testkit::write(
             grant.path(),
-            "totals.csv",
-            b"Region,Amount\nEast,10\nWest,20\nTotal,30,notes,extra\n",
+            "statement.csv",
+            b"Account Statement\nAccount: 12345\nPeriod: Jan\nPrepared by: Ops\nDate,Description,Amount,Balance\n1,a,2,3\n4,b,5,6\n",
         );
-        let v = run(&tool, &c, json!({"path": totals.to_string_lossy()}))
+        let v = run(&tool, &c, json!({"path": statement.to_string_lossy()}))
             .await
             .unwrap();
-        assert_eq!(v["columns"], 2);
+        assert_eq!(v["columns"], 1);
         assert!(
             v["content"]
                 .as_str()
                 .unwrap()
-                .ends_with("| Total | 30 | notes | extra |")
+                .contains("| Date | Description | Amount | Balance |")
         );
+        assert!(
+            v["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("| 4 | b | 5 | 6 |")
+        );
+        assert_eq!(v["rows_shown"], 7);
     }
 
     #[tokio::test]

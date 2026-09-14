@@ -394,6 +394,7 @@ fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     if pos < LOCATOR_LEN || tail[pos - LOCATOR_LEN..pos - LOCATOR_LEN + 4] != LOCATOR {
         return Err(damaged("no ZIP64 locator"));
     }
+    let locator_at = len - tail_len + (pos - LOCATOR_LEN) as u64;
     let at = u64_at(&tail[pos - LOCATOR_LEN..pos], 8);
     if at
         .checked_add(ZIP64_RECORD_LEN as u64)
@@ -405,8 +406,17 @@ fn entry_count(file: &mut std::fs::File, len: u64) -> Result<u64, OfficeError> {
     file.seek(SeekFrom::Start(at))
         .and_then(|_| file.read_exact(&mut zip64_record))
         .map_err(io)?;
-    if zip64_record[..4] != ZIP64_RECORD {
-        return Err(damaged("no ZIP64 record"));
+    // The same record the zip crate will read: it demands that the
+    // record's own size field carries it exactly up to the locator,
+    // and looks elsewhere otherwise. Anything else is refused here, so
+    // the count checked is the count the archive is built from.
+    let size = u64_at(&zip64_record, 4);
+    if zip64_record[..4] != ZIP64_RECORD
+        || size
+            .checked_add(12)
+            .is_none_or(|end| at.checked_add(end) != Some(locator_at))
+    {
+        return Err(damaged("ZIP64 record does not lead to its locator"));
     }
     directory_cap(u64_at(&zip64_record, 40))?;
     Ok(u64_at(&zip64_record, 32))
@@ -766,21 +776,26 @@ mod tests {
         // library writes one for small files too), and the cap applies
         // to it. Built by hand: the ZIP64 record, its locator, then the
         // classic record with its count at the marker.
-        let zip64_tail = |entries: u64, directory: u64| -> Vec<u8> {
+        let zip64_tail = |entries: u64, directory: Option<u64>| -> Vec<u8> {
             let mut bytes = ok.clone();
             let eocd = bytes
                 .windows(4)
                 .rposition(|w| w == [0x50, 0x4B, 0x05, 0x06])
                 .unwrap();
             let mut classic = bytes[eocd..].to_vec();
+            let real_size = u32::from_le_bytes(classic[12..16].try_into().unwrap()) as u64;
+            let real_offset = u32::from_le_bytes(classic[16..20].try_into().unwrap()) as u64;
             bytes.truncate(eocd);
             let record_at = bytes.len() as u64;
             let mut record = vec![0x50, 0x4B, 0x06, 0x06];
             record.extend_from_slice(&44u64.to_le_bytes());
-            record.extend_from_slice(&[0u8; 20]);
-            record.extend_from_slice(&entries.to_le_bytes());
-            record.extend_from_slice(&directory.to_le_bytes());
+            record.extend_from_slice(&45u16.to_le_bytes());
+            record.extend_from_slice(&45u16.to_le_bytes());
             record.extend_from_slice(&[0u8; 8]);
+            record.extend_from_slice(&entries.to_le_bytes());
+            record.extend_from_slice(&entries.to_le_bytes());
+            record.extend_from_slice(&directory.unwrap_or(real_size).to_le_bytes());
+            record.extend_from_slice(&real_offset.to_le_bytes());
             assert_eq!(record.len(), 56);
             bytes.extend_from_slice(&record);
             bytes.extend_from_slice(&[0x50, 0x4B, 0x06, 0x07]);
@@ -791,12 +806,31 @@ mod tests {
             bytes.extend_from_slice(&classic);
             bytes
         };
-        let small = zip64_tail(5, 700);
+        let small = zip64_tail(5, None);
         let path = dir.path().join("zip64.docx");
         std::fs::write(&path, &small).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         assert_eq!(entry_count(&mut file, small.len() as u64).unwrap(), 5);
-        let many = zip64_tail(5_000_000, 700);
+        // And it opens and reads, as a small export from a library that
+        // always writes ZIP64 must.
+        let mut pkg = Package::open(&path, Deadline::none()).unwrap();
+        assert_eq!(pkg.office_kind().unwrap().unwrap().0, Format::Docx);
+        assert!(pkg.part("word/document.xml").unwrap().is_some());
+        // A record that does not lead to its locator is refused, since
+        // the zip crate would go looking for another one.
+        let mut decoy = small.clone();
+        let record = decoy
+            .windows(4)
+            .rposition(|w| w == [0x50, 0x4B, 0x06, 0x06])
+            .unwrap();
+        decoy[record + 4..record + 12].copy_from_slice(&40u64.to_le_bytes());
+        let path2 = dir.path().join("decoy.docx");
+        std::fs::write(&path2, &decoy).unwrap();
+        assert!(matches!(
+            Package::open(&path2, Deadline::none()).err().unwrap(),
+            OfficeError::Unreadable(_)
+        ));
+        let many = zip64_tail(5_000_000, None);
         std::fs::write(&path, &many).unwrap();
         assert_eq!(
             Package::open(&path, Deadline::none())
@@ -805,7 +839,7 @@ mod tests {
                 .to_string(),
             "is too large to read: it lists 5000000 parts and the limit is 10000"
         );
-        let wide = zip64_tail(5, 40 * 1024 * 1024);
+        let wide = zip64_tail(5, Some(40 * 1024 * 1024));
         std::fs::write(&path, &wide).unwrap();
         assert_eq!(
             Package::open(&path, Deadline::none())

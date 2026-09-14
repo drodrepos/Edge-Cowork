@@ -443,6 +443,10 @@ impl Reader {
                 Ok(Some(text)) => text,
                 Ok(None) => continue,
                 Err(OfficeError::TimedOut(secs)) => return Err(OfficeError::TimedOut(secs)),
+                // One that inflates past the part cap has lied about its
+                // size and ends the scan: the bound is on bytes inflated,
+                // and it just spent them.
+                Err(OfficeError::TooLarge(_)) => break,
                 Err(_) => continue,
             };
             if parse_xml(&text).is_ok_and(|doc| has_text(doc.root_element())) {
@@ -490,6 +494,29 @@ fn heading_level(name: &str) -> Option<u8> {
 mod tests {
     use super::*;
     use crate::office::{Deadline, testkit};
+
+    /// Rewrite the uncompressed size an archive declares for one part,
+    /// in its central directory entry and its local header, so the
+    /// bytes inflate to something else than the archive claims.
+    fn lie_about_size(bytes: &mut [u8], name: &str, size: u32) {
+        let name = name.as_bytes();
+        let mut i = 0;
+        while i + 4 <= bytes.len() {
+            let (size_at, len_at, name_at) = match &bytes[i..i + 4] {
+                [0x50, 0x4B, 0x01, 0x02] => (24, 28, 46),
+                [0x50, 0x4B, 0x03, 0x04] => (22, 26, 30),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let name_len = u16::from_le_bytes([bytes[i + len_at], bytes[i + len_at + 1]]) as usize;
+            if bytes.get(i + name_at..i + name_at + name_len) == Some(name) {
+                bytes[i + size_at..i + size_at + 4].copy_from_slice(&size.to_le_bytes());
+            }
+            i += 4;
+        }
+    }
 
     fn read_docx(body: &str, extra: &[(&str, &str)]) -> Docx {
         let dir = tempfile::TempDir::new().unwrap();
@@ -660,6 +687,25 @@ mod tests {
         );
         assert_eq!(d.blocks.len(), 1);
         assert!(d.warnings.as_slice().is_empty());
+
+        // A side part that declares a hundred bytes and inflates past
+        // the part cap ends the scan at once instead of costing the
+        // whole deadline part after part (fourth review): the part
+        // after it, which holds text, is never opened.
+        let liar = " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize);
+        let mut bytes = testkit::docx(
+            "<w:p><w:r><w:t>body</w:t></w:r></w:p>",
+            &[("word/header1.xml", &liar), ("word/header2.xml", text)],
+        );
+        lie_about_size(&mut bytes, "word/header1.xml", 100);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = testkit::write(dir.path(), "liar.docx", &bytes);
+        let mut pkg = Package::open(&path, Deadline::none()).unwrap();
+        assert_eq!(pkg.declared_size("word/header1.xml"), Some(100));
+        let (_, main) = pkg.office_kind().unwrap().unwrap();
+        let d = read(&mut pkg, &main).unwrap();
+        assert_eq!(d.blocks.len(), 1);
+        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
 
         // The work is bounded by bytes, not by a count: thirty-two
         // parts of a megabyte each, the text in the last, all read.
