@@ -2,12 +2,13 @@
 //! the file rather than assumed from its name. Rows stream one at a
 //! time, so a large export costs the reader one row of memory, not the
 //! whole file. The encoding is settled first by one pass over every
-//! byte that weighs the evidence on both sides: a sample cannot tell
-//! UTF-8 from a file that turns Windows-1252 on row nine hundred, one
-//! stray byte must not turn a UTF-8 file into Windows-1252, and one
-//! accidental byte pair that happens to be UTF-8 must not turn a
-//! Windows-1252 file into UTF-8. The reading that explains more of the
-//! file's non-ASCII bytes wins.
+//! byte, and the rule is plain: a file that is valid UTF-8 is UTF-8;
+//! anything else is read as Windows-1252, the encoding older
+//! spreadsheet exports use, and the reply says so. A UTF-8 file with a
+//! few stray bytes, a broken export, is read as Windows-1252 too;
+//! weighing the evidence to tell the two apart failed on real files in
+//! both directions (a French export with guillemet quoting, a UTF-8
+//! export with more strays than accents), so the reader does not guess.
 
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -21,7 +22,6 @@ pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 const SAMPLE_BYTES: usize = 64 * 1024;
 
 pub const NOT_UTF8: &str = "The file is not UTF-8 text; it was read as Windows-1252.";
-pub const REPLACED: &str = "Some characters could not be decoded and were replaced.";
 
 /// A whole delimited file, for callers that want every row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,37 +43,7 @@ pub struct Reader {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Decoder {
     Utf8,
-    /// UTF-8 with stray bytes, each replaced by U+FFFD.
-    Utf8Lossy,
     Windows1252,
-}
-
-/// What one pass over the file's bytes found: how many non-ASCII bytes
-/// each reading explains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-struct Utf8Scan {
-    /// Bytes in sequences that are not UTF-8.
-    invalid_bytes: usize,
-    /// Bytes in valid multibyte UTF-8 characters.
-    utf8_bytes: usize,
-}
-
-impl Utf8Scan {
-    /// The reading that explains more of the non-ASCII bytes wins. No
-    /// bad bytes is UTF-8. An accented character is two or three bytes
-    /// of evidence for UTF-8; a stray is one byte against it. A UTF-8
-    /// file with strays has far more of the first; a Windows-1252 file
-    /// has an accent (one bad byte) in every name and an accidental
-    /// UTF-8 character only now and then. A tie is read as UTF-8.
-    fn decoder(self) -> Decoder {
-        if self.invalid_bytes == 0 {
-            Decoder::Utf8
-        } else if self.utf8_bytes >= self.invalid_bytes {
-            Decoder::Utf8Lossy
-        } else {
-            Decoder::Windows1252
-        }
-    }
 }
 
 impl Reader {
@@ -103,7 +73,11 @@ impl Reader {
             0
         };
         file.seek(SeekFrom::Start(skip)).map_err(unreadable)?;
-        let decoder = scan_utf8(&mut file).map_err(unreadable)?.decoder();
+        let decoder = if is_utf8(&mut file).map_err(unreadable)? {
+            Decoder::Utf8
+        } else {
+            Decoder::Windows1252
+        };
         file.seek(SeekFrom::Start(skip)).map_err(unreadable)?;
         let mut sample = vec![0u8; SAMPLE_BYTES.min((len - skip) as usize)];
         file.read_exact(&mut sample).map_err(unreadable)?;
@@ -130,9 +104,11 @@ impl Reader {
                 (Decoder::Utf8, String::from_utf16_lossy(&units).into_bytes())
             } else {
                 let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-                let decoder = scan_utf8(&mut &body[..])
-                    .expect("reading from memory cannot fail")
-                    .decoder();
+                let decoder = if std::str::from_utf8(body).is_ok() {
+                    Decoder::Utf8
+                } else {
+                    Decoder::Windows1252
+                };
                 (decoder, body.to_vec())
             };
         let sample = bytes[..SAMPLE_BYTES.min(bytes.len())].to_vec();
@@ -141,10 +117,8 @@ impl Reader {
 
     fn build(sample: Vec<u8>, stream: Box<dyn Read + Send>, decoder: Decoder) -> Self {
         let mut warnings = Warnings::default();
-        match decoder {
-            Decoder::Utf8 => {}
-            Decoder::Utf8Lossy => warnings.note(REPLACED),
-            Decoder::Windows1252 => warnings.note(NOT_UTF8),
+        if decoder == Decoder::Windows1252 {
+            warnings.note(NOT_UTF8);
         }
         let delimiter = detect_delimiter(&String::from_utf8_lossy(&sample));
         let csv = csv::ReaderBuilder::new()
@@ -178,7 +152,7 @@ impl Reader {
             .record
             .iter()
             .map(|field| match self.decoder {
-                Decoder::Utf8 | Decoder::Utf8Lossy => String::from_utf8_lossy(field).into_owned(),
+                Decoder::Utf8 => String::from_utf8_lossy(field).into_owned(),
                 Decoder::Windows1252 => field.iter().map(|&b| windows_1252(b)).collect(),
             })
             .collect();
@@ -212,52 +186,29 @@ fn read_up_to(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
     Ok(filled)
 }
 
-/// One pass over every byte, in chunks: counts the bytes in sequences
-/// that are not UTF-8 and the bytes in real multibyte characters. A
-/// character cut by a chunk boundary is carried into the next chunk;
-/// one cut by the end of the file counts as invalid. A cursor moves
-/// through each chunk, so a chunk full of bad bytes costs one pass.
-fn scan_utf8(r: &mut impl Read) -> std::io::Result<Utf8Scan> {
+/// Whether every byte is UTF-8, read in chunks. A character cut by a
+/// chunk boundary is carried into the next chunk; one cut by the end of
+/// the file is not UTF-8. A cursor moves through each chunk, so a chunk
+/// full of bad bytes costs one pass.
+fn is_utf8(r: &mut impl Read) -> std::io::Result<bool> {
     let mut buf = vec![0u8; SAMPLE_BYTES];
     let mut carry: Vec<u8> = Vec::new();
-    let mut scan = Utf8Scan::default();
-    let count = |scan: &mut Utf8Scan, valid: &[u8]| {
-        if !valid.is_ascii() {
-            scan.utf8_bytes += valid.iter().filter(|b| !b.is_ascii()).count();
-        }
-    };
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
-            scan.invalid_bytes += carry.len();
-            return Ok(scan);
+            return Ok(carry.is_empty());
         }
         carry.extend_from_slice(&buf[..n]);
-        let mut pos = 0;
-        loop {
-            match std::str::from_utf8(&carry[pos..]) {
-                Ok(text) => {
-                    count(&mut scan, text.as_bytes());
-                    pos = carry.len();
-                    break;
+        match std::str::from_utf8(&carry) {
+            Ok(_) => carry.clear(),
+            Err(e) => {
+                if e.error_len().is_some() {
+                    return Ok(false);
                 }
-                Err(e) => {
-                    let valid = e.valid_up_to();
-                    count(&mut scan, &carry[pos..pos + valid]);
-                    match e.error_len() {
-                        Some(bad) => {
-                            scan.invalid_bytes += bad;
-                            pos += valid + bad;
-                        }
-                        None => {
-                            pos += valid;
-                            break;
-                        }
-                    }
-                }
+                let valid = e.valid_up_to();
+                carry.drain(..valid);
             }
         }
-        carry.drain(..pos);
     }
 }
 
@@ -350,72 +301,50 @@ mod tests {
     }
 
     #[test]
-    fn the_encoding_is_decided_by_the_majority_of_the_evidence() {
-        // The third reviewer's export: 5,000 rows of "José,Zürich" in
-        // UTF-8 and one stray byte on the last line. The stray is
-        // replaced and said; the names are not turned into mojibake.
-        let mut text: Vec<u8> = b"name,city\n".to_vec();
-        for _ in 0..5_000 {
-            text.extend_from_slice("José,Zürich\n".as_bytes());
-        }
-        text.extend_from_slice(b"last,\xE9\n");
-        let d = parse(&text).unwrap();
-        assert_eq!(d.rows[1], vec!["José", "Zürich"]);
-        assert_eq!(d.rows[5_001], vec!["last", "\u{FFFD}"]);
-        assert_eq!(d.warnings.as_slice(), &[REPLACED]);
-        let dir = tempfile::TempDir::new().unwrap();
-        let path = dir.path().join("stray.csv");
-        std::fs::write(&path, &text).unwrap();
-        assert_eq!(
-            Reader::open(&path).unwrap().warnings.as_slice(),
-            &[REPLACED]
-        );
-
-        // The fourth reviewer's export: a French Windows-1252 file where
-        // an accented letter, a non-breaking space, and a closing
-        // guillemet happen to form one valid UTF-8 character. The
-        // accents outnumber the accident, so the file is Windows-1252.
+    fn a_file_that_is_not_utf8_is_read_as_windows_1252_and_says_so() {
+        // A French Windows-1252 export with guillemet quoting, where an
+        // accented letter, a non-breaking space, and a closing guillemet
+        // happen to form a valid UTF-8 character on every row: still
+        // Windows-1252, whatever the accidents weigh.
         let french: Vec<u8> =
-            b"Soci\xE9t\xE9 G\xE9n\xE9rale;1\xA0234,56;\xAB\xA0caf\xE9\xA0\xBB\n".to_vec();
-        let scan = scan_utf8(&mut &french[..]).unwrap();
-        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (7, 3));
+            b"terme;note\n\xAB\xA0march\xE9\xA0\xBB;retenu\n\xAB\xA0soci\xE9t\xE9\xA0\xBB;retenu\n\xAB\xA0r\xE9sum\xE9\xA0\xBB;refus\xE9\n".to_vec();
         let d = parse(&french).unwrap();
-        assert_eq!(d.rows[0][0], "Société Générale");
-        assert_eq!(d.rows[0][2], "«\u{A0}café\u{A0}»");
+        assert_eq!(d.rows[1][0], "«\u{A0}marché\u{A0}»");
+        assert_eq!(d.rows[2][0], "«\u{A0}société\u{A0}»");
+        assert_eq!(d.rows[3][1], "refusé");
         assert_eq!(d.warnings.as_slice(), &[NOT_UTF8]);
 
-        // The fifth reviewer's export: six accented names in UTF-8 and
-        // seven rows carrying a stray byte. Counted one for one the
-        // strays won; counted by bytes the accents do, as they should.
+        // The trade-off, pinned: a UTF-8 export with stray bytes is a
+        // broken file, and it is read as Windows-1252 and said so, its
+        // real accents included. No weighing of the two.
         let mut mixed: Vec<u8> = b"name,city\n".to_vec();
-        for name in ["José,Zürich\n", "René,Genève\n", "Noël,Liège\n"] {
-            mixed.extend_from_slice(name.as_bytes());
+        for _ in 0..5_000 {
+            mixed.extend_from_slice("José,Zürich\n".as_bytes());
         }
-        for _ in 0..7 {
-            mixed.extend_from_slice(b"legacy\xE9,x\n");
-        }
-        let scan = scan_utf8(&mut &mixed[..]).unwrap();
-        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (7, 12));
+        mixed.extend_from_slice(b"last,\xE9\n");
         let d = parse(&mixed).unwrap();
-        assert_eq!(d.rows[1], vec!["José", "Zürich"]);
-        assert_eq!(d.rows[4], vec!["legacy\u{FFFD}", "x"]);
-        assert_eq!(d.warnings.as_slice(), &[REPLACED]);
+        assert_eq!(d.rows[1], vec!["JosÃ©", "ZÃ¼rich"]);
+        assert_eq!(d.rows[5_001], vec!["last", "é"]);
+        assert_eq!(d.warnings.as_slice(), &[NOT_UTF8]);
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("mixed.csv");
+        std::fs::write(&path, &mixed).unwrap();
+        assert_eq!(
+            Reader::open(&path).unwrap().warnings.as_slice(),
+            &[NOT_UTF8]
+        );
 
-        // The counts themselves, and a run of bad bytes that is neither
-        // a loop nor slow.
-        let scan = scan_utf8(&mut &b"a\xE9b\xE9c\xC3"[..]).unwrap();
-        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (3, 0));
-        let scan = scan_utf8(&mut "é".as_bytes()).unwrap();
-        assert_eq!((scan.invalid_bytes, scan.utf8_bytes), (0, 2));
+        // A run of bad bytes is neither a loop nor slow.
         let junk = vec![0xE9u8; 4 * 1024 * 1024];
         let started = std::time::Instant::now();
-        let scan = scan_utf8(&mut &junk[..]).unwrap();
-        assert_eq!(scan.invalid_bytes, junk.len());
+        assert!(!is_utf8(&mut &junk[..]).unwrap());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "{:?}",
             started.elapsed()
         );
+        assert!(is_utf8(&mut "é".as_bytes()).unwrap());
+        assert!(!is_utf8(&mut &b"a\xC3"[..]).unwrap());
     }
 
     #[test]

@@ -258,8 +258,9 @@ enum Landed {
     Whole,
     /// Landed in part: this many characters of it, then a cut mark. An
     /// index entry rides only with text; a cut that showed nothing
-    /// carries none, so the reply stays within the cap.
-    Cut { shown: usize },
+    /// carries none, so the reply stays within the cap. `last` says the
+    /// reply is finished with this piece: the caller stops offering.
+    Cut { shown: usize, last: bool },
     /// Did not land; the reply is complete. The caller stops offering.
     Stopped,
 }
@@ -401,12 +402,8 @@ impl<'r> Reply<'r> {
         self.used = (reserved + chars(shown)).min(self.limit);
         Landed::Cut {
             shown: chars(shown),
+            last: self.done,
         }
-    }
-
-    /// Whether the reply is complete: nothing more will land.
-    fn complete(&self) -> bool {
-        self.done
     }
 
     /// The reply's fixed fields; the format adds its own beside them.
@@ -512,8 +509,14 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                     lead: false,
                 }) {
                     Landed::Whole => paragraphs.push(entry),
-                    Landed::Cut { shown } if shown > 0 => paragraphs.push(paragraph_entry(p, true)),
-                    Landed::Cut { .. } => {}
+                    Landed::Cut { shown, last } => {
+                        if shown > 0 {
+                            paragraphs.push(paragraph_entry(p, true));
+                        }
+                        if last {
+                            break;
+                        }
+                    }
                     Landed::Stopped => break,
                 }
             }
@@ -537,24 +540,32 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                     lead: true,
                 }) {
                     Landed::Whole => tables.push(entry),
-                    Landed::Cut { shown } if shown > 0 => tables.push(table_entry(t, true)),
-                    Landed::Cut { .. } => {}
+                    Landed::Cut { shown, last } => {
+                        if shown > 0 {
+                            tables.push(table_entry(t, true));
+                        }
+                        if last {
+                            break;
+                        }
+                    }
                     Landed::Stopped => break,
                 }
                 let mut stopped = false;
                 for (idx, row) in t.rows.iter().enumerate().skip(start_row - 1) {
                     let row_n = idx + 1;
-                    if reply.offer(Piece {
+                    match reply.offer(Piece {
                         position: position(row_n),
                         text: pipe_row(row, width),
                         sep: "\n",
                         entry_cost: 0,
                         label: format!("Row {row_n} of table {}", t.n),
                         lead: false,
-                    }) == Landed::Stopped
-                    {
-                        stopped = true;
-                        break;
+                    }) {
+                        Landed::Whole | Landed::Cut { last: false, .. } => {}
+                        Landed::Cut { last: true, .. } | Landed::Stopped => {
+                            stopped = true;
+                            break;
+                        }
                     }
                 }
                 if stopped {
@@ -641,25 +652,28 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         .first()
         .map(|info| position(info, first_row(0)))
         .unwrap_or_else(|| at(&[("from", json!(request.from))]));
-    reply.offer(Piece {
-        position: list_position,
-        text: format!("Sheets: {}", names.join(", ")),
-        sep: "",
-        entry_cost: 0,
-        label: "The list of sheets".into(),
-        lead: true,
-    });
+    let list_ended = matches!(
+        reply.offer(Piece {
+            position: list_position,
+            text: format!("Sheets: {}", names.join(", ")),
+            sep: "",
+            entry_cost: 0,
+            label: "The list of sheets".into(),
+            lead: true,
+        }),
+        Landed::Cut { last: true, .. }
+    );
+    if list_ended {
+        let mut v = reply.finish(Format::Xlsx);
+        v["sheet_count"] = json!(book.sheets.len());
+        v["sheets"] = json!([]);
+        return Ok(v);
+    }
     let deadline = pkg.deadline();
     let mut sheets = Vec::new();
     let mut any_formula = false;
     let mut read_cells = false;
     let mut skipped: Vec<String> = Vec::new();
-    // A reply the sheet list already completed reads no sheet.
-    let selected: Vec<&SheetInfo> = if reply.complete() {
-        Vec::new()
-    } else {
-        selected
-    };
     for (i, info) in selected.iter().enumerate() {
         let from_row = first_row(i);
         let sheet = match book
@@ -688,7 +702,7 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             }
         );
         let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new())) + 1;
-        let heading_landed = match reply.offer(Piece {
+        let (heading_landed, heading_last) = match reply.offer(Piece {
             position: position(info, from_row),
             text: heading,
             sep: "\n\n",
@@ -696,10 +710,16 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             label: format!("The heading of sheet '{}'", sheet.name),
             lead: true,
         }) {
-            Landed::Whole => true,
-            Landed::Cut { shown } => shown > 0,
+            Landed::Whole => (true, false),
+            Landed::Cut { shown, last } => (shown > 0, last),
             Landed::Stopped => break,
         };
+        if heading_last {
+            if heading_landed {
+                sheets.push(sheet_json(info, &sheet, Vec::new()));
+            }
+            break;
+        }
         let mut formulas = Vec::new();
         let mut stopped = false;
         for (j, row) in sheet.rows.iter().filter(|r| r.r >= from_row).enumerate() {
@@ -720,8 +740,8 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                     any_formula |= !row_formulas.is_empty();
                     formulas.extend(row_formulas);
                 }
-                Landed::Cut { .. } => {}
-                Landed::Stopped => {
+                Landed::Cut { last: false, .. } => {}
+                Landed::Cut { last: true, .. } | Landed::Stopped => {
                     stopped = true;
                     break;
                 }
@@ -796,8 +816,14 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             lead: false,
         }) {
             Landed::Whole => slides.push(entry),
-            Landed::Cut { shown } if shown > 0 => slides.push(slide_entry(&slide, true)),
-            Landed::Cut { .. } => {}
+            Landed::Cut { shown, last } => {
+                if shown > 0 {
+                    slides.push(slide_entry(&slide, true));
+                }
+                if last {
+                    break;
+                }
+            }
             Landed::Stopped => break,
         }
     }
@@ -850,10 +876,14 @@ fn read_pdf(
             lead: false,
         }) {
             Landed::Whole => shown.push(entry),
-            Landed::Cut { shown: n } if n > 0 => {
-                shown.push(json!({"n": p, "chars": chars(&text), "cut": true}))
+            Landed::Cut { shown: n, last } => {
+                if n > 0 {
+                    shown.push(json!({"n": p, "chars": chars(&text), "cut": true}));
+                }
+                if last {
+                    break;
+                }
             }
-            Landed::Cut { .. } => {}
             Landed::Stopped => break,
         }
     }
@@ -880,11 +910,14 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
     let mut reply = Reply::new(request, Warnings::default());
     let landed = |outcome: Landed| match outcome {
         Landed::Whole => true,
-        Landed::Cut { shown } => shown > 0,
+        Landed::Cut { shown, .. } => shown > 0,
         Landed::Stopped => false,
     };
+    let finished =
+        |outcome: Landed| matches!(outcome, Landed::Stopped | Landed::Cut { last: true, .. });
     let mut shown = 0usize;
     let mut total = usize::from(!header.is_empty());
+    let mut reading = true;
     if width > 0 {
         let outcome = reply.offer(Piece {
             position: at(&[("from", json!(start_row))]),
@@ -895,11 +928,10 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
             lead: true,
         });
         shown += usize::from(landed(outcome));
+        reading = !finished(outcome);
     }
     let mut n = 1usize;
-    let mut wider = 0usize;
-    let mut data_rows = 0usize;
-    let mut reading = true;
+    let mut wider = false;
     loop {
         if !reading {
             // Only the count is wanted now: rows go by undecoded.
@@ -924,8 +956,7 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         if n < start_row {
             continue;
         }
-        data_rows += 1;
-        wider += usize::from(row.len() > width);
+        wider |= row.len() > width;
         let outcome = reply.offer(Piece {
             position: at(&[("from", json!(n))]),
             text: pipe_row(&row, width.max(row.len())),
@@ -935,13 +966,9 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
             lead: false,
         });
         shown += usize::from(landed(outcome));
-        reading = outcome != Landed::Stopped;
+        reading = !finished(outcome);
     }
-    if wider > 0 && wider == data_rows {
-        reader.warnings.note(
-            "Every row has more columns than the first row; the first row may be a title rather than the header.",
-        );
-    } else if wider > 0 {
+    if wider {
         reader
             .warnings
             .note("Some rows have more columns than the first row.");
@@ -1735,9 +1762,7 @@ mod tests {
         );
         assert_eq!(
             v["warnings"],
-            json!([
-                "Every row has more columns than the first row; the first row may be a title rather than the header."
-            ])
+            json!(["Some rows have more columns than the first row."])
         );
 
         let ragged = testkit::write(grant.path(), "ragged.csv", b"a,b,c\n1,2,3,\n4,5,6\n7,8,9\n");
