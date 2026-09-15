@@ -456,7 +456,7 @@ fn read_office(request: &Request, deadline: Deadline) -> Result<Value, ToolError
     }
 }
 
-fn paragraph_entry(p: &docx::Paragraph, cut: bool) -> Value {
+fn paragraph_entry(p: &docx::Paragraph) -> Value {
     let mut item = json!({"n": p.n, "starts": opening(&p.text)});
     if let Some(style) = &p.style {
         item["style"] = json!(style);
@@ -467,22 +467,20 @@ fn paragraph_entry(p: &docx::Paragraph, cut: bool) -> Value {
     if let Some(list) = p.list {
         item["list"] = json!({"level": list.level, "ordered": list.ordered});
     }
-    if cut {
-        item["cut"] = json!(true);
-    }
     item
 }
 
-fn table_entry(t: &docx::Table, cut: bool) -> Value {
-    let mut item = json!({
+/// Mark an index entry as showing less than all of its item.
+fn mark_cut(entry: &mut Value) {
+    entry["cut"] = json!(true);
+}
+
+fn table_entry(t: &docx::Table) -> Value {
+    json!({
         "n": t.n,
         "rows": t.rows.len(),
         "cols": t.rows.iter().map(Vec::len).max().unwrap_or(0),
-    });
-    if cut {
-        item["cut"] = json!(true);
-    }
-    item
+    })
 }
 
 /// The first body row a table shows: its second row, or the row the
@@ -517,7 +515,7 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 if p.text.trim().is_empty() {
                     continue;
                 }
-                let entry = paragraph_entry(p, false);
+                let mut entry = paragraph_entry(p);
                 let outcome = reply.offer(Piece {
                     position: at(&[("from", json!(p.n))]),
                     text: block.markdown(),
@@ -527,7 +525,10 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                     lead: false,
                 });
                 if outcome.landed() {
-                    paragraphs.push(paragraph_entry(p, outcome.cut()));
+                    if outcome.cut() {
+                        mark_cut(&mut entry);
+                    }
+                    paragraphs.push(entry);
                 }
                 if outcome.last() {
                     break;
@@ -536,7 +537,7 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             Block::Table(t) => {
                 // The header row and its rule lead; the body rows follow
                 // one by one, so a long table is read in pieces.
-                let entry = table_entry(t, false);
+                let mut entry = table_entry(t);
                 let width = t.rows.iter().map(Vec::len).max().unwrap_or(0);
                 let head = match t.rows.first() {
                     Some(h) => format!("{}\n{}", pipe_row(h, width), pipe_rule(width)),
@@ -544,38 +545,45 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 };
                 let start_row = table_start_row(request, t);
                 let position = |row: usize| at(&[("from", json!(t.n)), ("from_row", json!(row))]);
+                // The entry may end up marked cut, so its cost includes the mark.
+                let entry_cost = json_chars(&entry) + 1 + CUT_FIELD_CHARS;
                 let outcome = reply.offer(Piece {
                     position: position(start_row),
                     text: head,
                     sep,
-                    entry_cost: json_chars(&entry) + 1,
+                    entry_cost,
                     label: format!("The header row of table {}", t.n),
                     lead: true,
                 });
-                if outcome.landed() {
-                    tables.push(table_entry(t, outcome.cut()));
-                }
-                if outcome.last() {
+                if !outcome.landed() {
                     break;
                 }
-                let mut stopped = false;
-                for (idx, row) in t.rows.iter().enumerate().skip(start_row - 1) {
-                    let row_n = idx + 1;
-                    if reply
-                        .offer(Piece {
-                            position: position(row_n),
-                            text: pipe_row(row, width),
-                            sep: "\n",
-                            entry_cost: 0,
-                            label: format!("Row {row_n} of table {}", t.n),
-                            lead: false,
-                        })
-                        .last()
-                    {
-                        stopped = true;
-                        break;
+                let mut stopped = outcome.last();
+                if !stopped {
+                    for (idx, row) in t.rows.iter().enumerate().skip(start_row - 1) {
+                        let row_n = idx + 1;
+                        if reply
+                            .offer(Piece {
+                                position: position(row_n),
+                                text: pipe_row(row, width),
+                                sep: "\n",
+                                entry_cost: 0,
+                                label: format!("Row {row_n} of table {}", t.n),
+                                lead: false,
+                            })
+                            .last()
+                        {
+                            stopped = true;
+                            break;
+                        }
                     }
                 }
+                // Less than the whole table: started after its first body
+                // row, or stopped before its last.
+                if outcome.cut() || start_row > 2 || stopped {
+                    mark_cut(&mut entry);
+                }
+                tables.push(entry);
                 if stopped {
                     break;
                 }
@@ -718,7 +726,8 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 sheet.header_line()
             }
         );
-        let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new(), false)) + 1;
+        // The entry may end up marked cut, so its cost includes the mark.
+        let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new(), true)) + 1;
         let outcome = reply.offer(Piece {
             position: position(info, from_row),
             text: heading,
@@ -727,38 +736,40 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             label: format!("The heading of sheet '{}'", sheet.name),
             lead: true,
         });
-        if outcome.last() {
-            if outcome.landed() {
-                sheets.push(sheet_json(info, &sheet, Vec::new(), true));
-            }
+        if !outcome.landed() {
             break;
         }
         let mut formulas = Vec::new();
-        let mut stopped = false;
-        for (j, row) in sheet.rows.iter().filter(|r| r.r >= from_row).enumerate() {
-            if j.is_multiple_of(CHECK_EVERY) {
-                deadline.check().map_err(|e| failed(name, e))?;
-            }
-            let row_formulas: Vec<Value> = row.formulas.iter().map(formula_json).collect();
-            let extra: usize = row_formulas.iter().map(|f| json_chars(f) + 1).sum();
-            let outcome = reply.offer(Piece {
-                position: position(info, row.r),
-                text: sheet.row_line(row),
-                sep: "\n",
-                entry_cost: extra,
-                label: format!("Row {} of sheet '{}'", row.r, sheet.name),
-                lead: false,
-            });
-            if outcome == Landed::Whole {
-                any_formula |= !row_formulas.is_empty();
-                formulas.extend(row_formulas);
-            }
-            if outcome.last() {
-                stopped = true;
-                break;
+        let mut stopped = outcome.last();
+        if !stopped {
+            for (j, row) in sheet.rows.iter().filter(|r| r.r >= from_row).enumerate() {
+                if j.is_multiple_of(CHECK_EVERY) {
+                    deadline.check().map_err(|e| failed(name, e))?;
+                }
+                let row_formulas: Vec<Value> = row.formulas.iter().map(formula_json).collect();
+                let extra: usize = row_formulas.iter().map(|f| json_chars(f) + 1).sum();
+                let outcome = reply.offer(Piece {
+                    position: position(info, row.r),
+                    text: sheet.row_line(row),
+                    sep: "\n",
+                    entry_cost: extra,
+                    label: format!("Row {} of sheet '{}'", row.r, sheet.name),
+                    lead: false,
+                });
+                if outcome == Landed::Whole {
+                    any_formula |= !row_formulas.is_empty();
+                    formulas.extend(row_formulas);
+                }
+                if outcome.last() {
+                    stopped = true;
+                    break;
+                }
             }
         }
-        sheets.push(sheet_json(info, &sheet, formulas, stopped));
+        // Less than the whole sheet: started after its first row, or
+        // stopped before its last.
+        let cut = outcome.cut() || from_row > 1 || stopped;
+        sheets.push(sheet_json(info, &sheet, formulas, cut));
         if stopped {
             break;
         }
@@ -776,13 +787,10 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
     Ok(finish_xlsx(reply, book.sheets.len(), sheets))
 }
 
-fn slide_entry(slide: &crate::office::pptx::Slide, cut: bool) -> Value {
+fn slide_entry(slide: &crate::office::pptx::Slide) -> Value {
     let mut v = json!({"n": slide.n, "hidden": slide.hidden, "has_notes": slide.notes.is_some()});
     if let Some(t) = &slide.title {
         v["title"] = json!(t);
-    }
-    if cut {
-        v["cut"] = json!(true);
     }
     v
 }
@@ -812,7 +820,7 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
     let mut slides = Vec::new();
     for info in &infos {
         let slide = deck.slide(pkg, info).map_err(|e| failed(name, e))?;
-        let entry = slide_entry(&slide, false);
+        let mut entry = slide_entry(&slide);
         let outcome = reply.offer(Piece {
             position: position(slide.n),
             text: slide.markdown(),
@@ -822,7 +830,10 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             lead: false,
         });
         if outcome.landed() {
-            slides.push(slide_entry(&slide, outcome.cut()));
+            if outcome.cut() {
+                mark_cut(&mut entry);
+            }
+            slides.push(entry);
         }
         if outcome.last() {
             break;
@@ -879,7 +890,7 @@ fn read_pdf(
         if outcome.landed() {
             let mut entry = entry;
             if outcome.cut() {
-                entry["cut"] = json!(true);
+                mark_cut(&mut entry);
             }
             shown.push(entry);
         }
@@ -1267,10 +1278,16 @@ mod tests {
         let first = json!({"path": path.to_string_lossy(), "max_chars": 1500});
         let (results, all) = read_all(&tool, &c, first).await;
         assert!(results.len() >= 4, "{}", results.len());
+        // The table is marked cut on every page that shows less than all
+        // of it: the first (stopped early) and the later ones (started
+        // late) alike.
         assert_eq!(
             results[0]["tables"],
-            json!([{"n": 2, "rows": 301, "cols": 2}])
+            json!([{"n": 2, "rows": 301, "cols": 2, "cut": true}])
         );
+        for v in &results[1..] {
+            assert_eq!(v["tables"][0]["cut"], true, "{}", v["tables"]);
+        }
         assert_eq!(results[0]["continue"]["from"], 2);
         assert!(results[0]["continue"]["from_row"].as_u64().unwrap() > 2);
         for v in &results {
@@ -1499,6 +1516,18 @@ mod tests {
             rest["sheets"][0]["formulas"][0]["ref"],
             format!("B{stopped_at}")
         );
+        assert_eq!(rest["sheets"][0]["cut"], true);
+        // The cap holds at every cap, cut mark included.
+        for cap in (1000..1040).step_by(4) {
+            let v = run(
+                &tool,
+                &c,
+                json!({"path": path.to_string_lossy(), "sheet": "Budget", "max_chars": cap}),
+            )
+            .await
+            .unwrap();
+            within(&v, cap);
+        }
         assert!(
             rest["content"]
                 .as_str()
@@ -1537,16 +1566,19 @@ mod tests {
             assert!(next.get("sheet").is_none(), "{next}");
             within(v, 2000);
         }
-        // A sheet the reply did not finish says so; a finished one does not.
+        // A sheet the reply shows less than all of says so, whether it
+        // stopped before the sheet's end or started after its beginning;
+        // a sheet shown whole does not.
         assert_eq!(results[0]["sheets"][0]["cut"], true);
-        let last = results.last().unwrap();
-        assert!(
-            last["sheets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|s| s.get("cut").is_none())
-        );
+        let last_sheets = results.last().unwrap()["sheets"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(last_sheets[0]["name"], "Budget");
+        assert_eq!(last_sheets[0]["cut"], true, "{}", last_sheets[0]);
+        let notes = last_sheets.last().unwrap();
+        assert_eq!(notes["name"], "Notes");
+        assert!(notes.get("cut").is_none(), "{notes}");
         assert!(all.contains("| 200 | Line item 200 | 200 |"));
         assert!(all.contains("SALARIES SHEET SECRET"));
         assert!(all.contains("Notes here"));
