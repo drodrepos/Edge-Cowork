@@ -34,7 +34,8 @@ const MIN_MAX_CHARS: usize = 1_000;
 const MAX_MAX_CHARS: usize = 200_000;
 /// How much of a paragraph the index quotes, to name it by.
 const OPENING_CHARS: usize = 60;
-/// What a cut piece's index entry grows by: the `"cut": true` field.
+/// What an index entry grows by when marked cut: the `"cut": true`
+/// field, charged for every piece that carries an entry.
 const CUT_FIELD_CHARS: usize = 11;
 /// How much of a lead (a header row, a heading) is shown when the lead
 /// alone is longer than the largest cap: enough to see what it is,
@@ -87,7 +88,7 @@ impl Tool for ReadDocument {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
+            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. An index entry marked cut shows less than all of its item in this reply. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
@@ -350,7 +351,12 @@ impl<'r> Reply<'r> {
         } else {
             piece.sep
         };
-        let cost = chars(sep) + chars(&piece.text) + piece.entry_cost;
+        let mark = if piece.entry_cost > 0 {
+            CUT_FIELD_CHARS
+        } else {
+            0
+        };
+        let cost = chars(sep) + chars(&piece.text) + piece.entry_cost + mark;
         if self.used + cost <= self.limit {
             self.content.push_str(sep);
             self.content.push_str(&piece.text);
@@ -365,7 +371,7 @@ impl<'r> Reply<'r> {
         }
         // At the start: this piece lands, at least in part.
         let needed = self.used + cost;
-        let reserved = self.used + chars(sep) + piece.entry_cost + CUT_FIELD_CHARS;
+        let reserved = self.used + chars(sep) + piece.entry_cost + mark;
         let mut room = self.limit.saturating_sub(reserved);
         // The cap a call needs to return this piece whole and as much
         // again, or the largest cap when even that is not enough. A lead
@@ -382,7 +388,7 @@ impl<'r> Reply<'r> {
         };
         // Say which it is: the piece alone is too long, or it does not
         // fit beside what leads it (a sheet list, a header row).
-        let alone = chars(&piece.text) + piece.entry_cost + CUT_FIELD_CHARS;
+        let alone = chars(&piece.text) + piece.entry_cost + mark;
         if let Some(cap) = larger_cap {
             self.warnings.note(if alone > self.limit {
                 format!(
@@ -545,8 +551,7 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 };
                 let start_row = table_start_row(request, t);
                 let position = |row: usize| at(&[("from", json!(t.n)), ("from_row", json!(row))]);
-                // The entry may end up marked cut, so its cost includes the mark.
-                let entry_cost = json_chars(&entry) + 1 + CUT_FIELD_CHARS;
+                let entry_cost = json_chars(&entry) + 1;
                 let outcome = reply.offer(Piece {
                     position: position(start_row),
                     text: head,
@@ -578,8 +583,6 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                         }
                     }
                 }
-                // Less than the whole table: started after its first body
-                // row, or stopped before its last.
                 if outcome.cut() || start_row > 2 || stopped {
                     mark_cut(&mut entry);
                 }
@@ -609,21 +612,15 @@ fn formula_json(f: &crate::office::xlsx::Formula) -> Value {
     v
 }
 
-/// A sheet's index entry; `cut` when the reply did not reach the end of
-/// it, so an empty or short formula list is not read as "no formulas".
-fn sheet_json(info: &SheetInfo, sheet: &Sheet, formulas: Vec<Value>, cut: bool) -> Value {
-    let mut v = json!({
+fn sheet_json(info: &SheetInfo, sheet: &Sheet) -> Value {
+    json!({
         "n": info.n,
         "name": sheet.name,
         "hidden": info.hidden,
         "rows": sheet.max_row,
         "cols": sheet.max_col,
-        "formulas": formulas,
-    });
-    if cut {
-        v["cut"] = json!(true);
-    }
-    v
+        "formulas": [],
+    })
 }
 
 fn finish_xlsx(reply: Reply, sheet_count: usize, sheets: Vec<Value>) -> Value {
@@ -726,8 +723,8 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 sheet.header_line()
             }
         );
-        // The entry may end up marked cut, so its cost includes the mark.
-        let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new(), true)) + 1;
+        let mut entry = sheet_json(info, &sheet);
+        let wrapper = json_chars(&entry) + 1;
         let outcome = reply.offer(Piece {
             position: position(info, from_row),
             text: heading,
@@ -766,10 +763,12 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 }
             }
         }
-        // Less than the whole sheet: started after its first row, or
-        // stopped before its last.
-        let cut = outcome.cut() || from_row > 1 || stopped;
-        sheets.push(sheet_json(info, &sheet, formulas, cut));
+        let first_filled = sheet.rows.first().map(|r| r.r).unwrap_or(from_row);
+        entry["formulas"] = json!(formulas);
+        if outcome.cut() || from_row > first_filled || stopped {
+            mark_cut(&mut entry);
+        }
+        sheets.push(entry);
         if stopped {
             break;
         }
@@ -1517,23 +1516,96 @@ mod tests {
             format!("B{stopped_at}")
         );
         assert_eq!(rest["sheets"][0]["cut"], true);
-        // The cap holds at every cap, cut mark included.
-        for cap in (1000..1040).step_by(4) {
-            let v = run(
-                &tool,
-                &c,
-                json!({"path": path.to_string_lossy(), "sheet": "Budget", "max_chars": cap}),
-            )
-            .await
-            .unwrap();
-            within(&v, cap);
-        }
         assert!(
             rest["content"]
                 .as_str()
                 .unwrap()
                 .contains(&format!("| {stopped_at} | Item {stopped_at} |"))
         );
+    }
+
+    #[tokio::test]
+    async fn the_cap_holds_on_every_page_at_every_cap() {
+        // Every page of a paged table and a paged workbook stays within
+        // the cap its call used, cut marks included, at caps that land
+        // the mark at every offset.
+        let grant = TempDir::new().unwrap();
+        let rows: String = (1..=120)
+            .map(|i| format!("<w:tr><w:tc><w:p><w:r><w:t>Row {i}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value {i}</w:t></w:r></w:p></w:tc></w:tr>"))
+            .collect();
+        let body = format!(
+            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Name</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>{rows}</w:tbl>"
+        );
+        let docx = testkit::write(grant.path(), "sweep.docx", &testkit::docx(&body, &[]));
+        let sheet: String = (1..=80)
+            .map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>Item {r}</t></is></c><c r="B{r}"><f>A{r}*2</f><v>{}</v></c></row>"#, r * 2))
+            .collect();
+        let xlsx = testkit::write(
+            grant.path(),
+            "sweep.xlsx",
+            &testkit::xlsx(&[("Budget", &sheet), ("Notes", &sheet)], None, None),
+        );
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        for cap in (1000..1040).step_by(8) {
+            read_all(
+                &tool,
+                &c,
+                json!({"path": docx.to_string_lossy(), "max_chars": cap}),
+            )
+            .await;
+            read_all(
+                &tool,
+                &c,
+                json!({"path": xlsx.to_string_lossy(), "max_chars": cap}),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sheet_shown_whole_from_its_first_filled_row_is_not_marked_cut() {
+        // The ninth reviewer's sheet: its first filled row is row 3, so a
+        // continuation that starts there shows all of it.
+        let grant = TempDir::new().unwrap();
+        let first: String = (1..=5)
+            .map(|r| {
+                format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>A{r}</t></is></c></row>"#)
+            })
+            .collect();
+        let second: String = (3..=12)
+            .map(|r| {
+                format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>B{r}</t></is></c></row>"#)
+            })
+            .collect();
+        let path = testkit::write(
+            grant.path(),
+            "blank-row.xlsx",
+            &testkit::xlsx(&[("First", &first), ("Second", &second)], None, None),
+        );
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let whole = run(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "from_sheet": 2, "from": 3}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(whole["sheets"][0]["name"], "Second");
+        assert!(
+            whole["sheets"][0].get("cut").is_none(),
+            "{}",
+            whole["sheets"][0]
+        );
+        let partial = run(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "from_sheet": 2, "from": 4}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial["sheets"][0]["cut"], true);
     }
 
     #[tokio::test]
