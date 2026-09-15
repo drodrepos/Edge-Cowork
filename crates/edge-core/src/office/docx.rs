@@ -458,10 +458,11 @@ fn side_part(
     max_declared: Option<u64>,
     left: &mut u64,
 ) -> Result<Option<String>, OfficeError> {
-    let Some(declared) = pkg.declared_size(name) else {
-        return Ok(None);
-    };
-    if max_declared.is_some_and(|max| declared > max) {
+    if let Some(max) = max_declared
+        && pkg
+            .declared_size(name)
+            .is_none_or(|declared| declared > max)
+    {
         return Ok(None);
     }
     let text = match pkg.part(name) {

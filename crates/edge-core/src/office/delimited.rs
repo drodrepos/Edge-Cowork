@@ -104,7 +104,7 @@ impl Reader {
                 (Decoder::Utf8, String::from_utf16_lossy(&units).into_bytes())
             } else {
                 let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-                let decoder = if std::str::from_utf8(body).is_ok() {
+                let decoder = if is_utf8(&mut &body[..]).expect("reading from memory cannot fail") {
                     Decoder::Utf8
                 } else {
                     Decoder::Windows1252
@@ -133,6 +133,11 @@ impl Reader {
             delimiter: delimiter as char,
             warnings,
         }
+    }
+
+    /// How many fields the row just read or passed over had.
+    pub fn last_width(&self) -> usize {
+        self.record.len()
     }
 
     /// Pass over the next row without decoding it: `true` when there

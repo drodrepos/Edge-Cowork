@@ -265,6 +265,24 @@ enum Landed {
     Stopped,
 }
 
+impl Landed {
+    /// Whether any of the piece's text landed: its index entry goes in.
+    fn landed(self) -> bool {
+        matches!(self, Landed::Whole | Landed::Cut { shown: 1.., .. })
+    }
+
+    /// Whether the piece was cut: its index entry says so.
+    fn cut(self) -> bool {
+        matches!(self, Landed::Cut { .. })
+    }
+
+    /// Whether the reply is finished with this piece: the caller stops
+    /// offering.
+    fn last(self) -> bool {
+        matches!(self, Landed::Stopped | Landed::Cut { last: true, .. })
+    }
+}
+
 /// One reply to the model: counts every character it carries, content
 /// and index alike, and decides where the reply ends.
 ///
@@ -500,24 +518,19 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                     continue;
                 }
                 let entry = paragraph_entry(p, false);
-                match reply.offer(Piece {
+                let outcome = reply.offer(Piece {
                     position: at(&[("from", json!(p.n))]),
                     text: block.markdown(),
                     sep,
                     entry_cost: json_chars(&entry) + 1,
                     label: format!("Paragraph {}", p.n),
                     lead: false,
-                }) {
-                    Landed::Whole => paragraphs.push(entry),
-                    Landed::Cut { shown, last } => {
-                        if shown > 0 {
-                            paragraphs.push(paragraph_entry(p, true));
-                        }
-                        if last {
-                            break;
-                        }
-                    }
-                    Landed::Stopped => break,
+                });
+                if outcome.landed() {
+                    paragraphs.push(paragraph_entry(p, outcome.cut()));
+                }
+                if outcome.last() {
+                    break;
                 }
             }
             Block::Table(t) => {
@@ -531,41 +544,36 @@ fn read_docx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 };
                 let start_row = table_start_row(request, t);
                 let position = |row: usize| at(&[("from", json!(t.n)), ("from_row", json!(row))]);
-                match reply.offer(Piece {
+                let outcome = reply.offer(Piece {
                     position: position(start_row),
                     text: head,
                     sep,
                     entry_cost: json_chars(&entry) + 1,
                     label: format!("The header row of table {}", t.n),
                     lead: true,
-                }) {
-                    Landed::Whole => tables.push(entry),
-                    Landed::Cut { shown, last } => {
-                        if shown > 0 {
-                            tables.push(table_entry(t, true));
-                        }
-                        if last {
-                            break;
-                        }
-                    }
-                    Landed::Stopped => break,
+                });
+                if outcome.landed() {
+                    tables.push(table_entry(t, outcome.cut()));
+                }
+                if outcome.last() {
+                    break;
                 }
                 let mut stopped = false;
                 for (idx, row) in t.rows.iter().enumerate().skip(start_row - 1) {
                     let row_n = idx + 1;
-                    match reply.offer(Piece {
-                        position: position(row_n),
-                        text: pipe_row(row, width),
-                        sep: "\n",
-                        entry_cost: 0,
-                        label: format!("Row {row_n} of table {}", t.n),
-                        lead: false,
-                    }) {
-                        Landed::Whole | Landed::Cut { last: false, .. } => {}
-                        Landed::Cut { last: true, .. } | Landed::Stopped => {
-                            stopped = true;
-                            break;
-                        }
+                    if reply
+                        .offer(Piece {
+                            position: position(row_n),
+                            text: pipe_row(row, width),
+                            sep: "\n",
+                            entry_cost: 0,
+                            label: format!("Row {row_n} of table {}", t.n),
+                            lead: false,
+                        })
+                        .last()
+                    {
+                        stopped = true;
+                        break;
                     }
                 }
                 if stopped {
@@ -593,15 +601,28 @@ fn formula_json(f: &crate::office::xlsx::Formula) -> Value {
     v
 }
 
-fn sheet_json(info: &SheetInfo, sheet: &Sheet, formulas: Vec<Value>) -> Value {
-    json!({
+/// A sheet's index entry; `cut` when the reply did not reach the end of
+/// it, so an empty or short formula list is not read as "no formulas".
+fn sheet_json(info: &SheetInfo, sheet: &Sheet, formulas: Vec<Value>, cut: bool) -> Value {
+    let mut v = json!({
         "n": info.n,
         "name": sheet.name,
         "hidden": info.hidden,
         "rows": sheet.max_row,
         "cols": sheet.max_col,
         "formulas": formulas,
-    })
+    });
+    if cut {
+        v["cut"] = json!(true);
+    }
+    v
+}
+
+fn finish_xlsx(reply: Reply, sheet_count: usize, sheets: Vec<Value>) -> Value {
+    let mut v = reply.finish(Format::Xlsx);
+    v["sheet_count"] = json!(sheet_count);
+    v["sheets"] = json!(sheets);
+    v
 }
 
 fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, ToolError> {
@@ -652,22 +673,18 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
         .first()
         .map(|info| position(info, first_row(0)))
         .unwrap_or_else(|| at(&[("from", json!(request.from))]));
-    let list_ended = matches!(
-        reply.offer(Piece {
+    let list_ended = reply
+        .offer(Piece {
             position: list_position,
             text: format!("Sheets: {}", names.join(", ")),
             sep: "",
             entry_cost: 0,
             label: "The list of sheets".into(),
             lead: true,
-        }),
-        Landed::Cut { last: true, .. }
-    );
+        })
+        .last();
     if list_ended {
-        let mut v = reply.finish(Format::Xlsx);
-        v["sheet_count"] = json!(book.sheets.len());
-        v["sheets"] = json!([]);
-        return Ok(v);
+        return Ok(finish_xlsx(reply, book.sheets.len(), Vec::new()));
     }
     let deadline = pkg.deadline();
     let mut sheets = Vec::new();
@@ -701,22 +718,18 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
                 sheet.header_line()
             }
         );
-        let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new())) + 1;
-        let (heading_landed, heading_last) = match reply.offer(Piece {
+        let wrapper = json_chars(&sheet_json(info, &sheet, Vec::new(), false)) + 1;
+        let outcome = reply.offer(Piece {
             position: position(info, from_row),
             text: heading,
             sep: "\n\n",
             entry_cost: wrapper,
             label: format!("The heading of sheet '{}'", sheet.name),
             lead: true,
-        }) {
-            Landed::Whole => (true, false),
-            Landed::Cut { shown, last } => (shown > 0, last),
-            Landed::Stopped => break,
-        };
-        if heading_last {
-            if heading_landed {
-                sheets.push(sheet_json(info, &sheet, Vec::new()));
+        });
+        if outcome.last() {
+            if outcome.landed() {
+                sheets.push(sheet_json(info, &sheet, Vec::new(), true));
             }
             break;
         }
@@ -728,28 +741,24 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             }
             let row_formulas: Vec<Value> = row.formulas.iter().map(formula_json).collect();
             let extra: usize = row_formulas.iter().map(|f| json_chars(f) + 1).sum();
-            match reply.offer(Piece {
+            let outcome = reply.offer(Piece {
                 position: position(info, row.r),
                 text: sheet.row_line(row),
                 sep: "\n",
                 entry_cost: extra,
                 label: format!("Row {} of sheet '{}'", row.r, sheet.name),
                 lead: false,
-            }) {
-                Landed::Whole => {
-                    any_formula |= !row_formulas.is_empty();
-                    formulas.extend(row_formulas);
-                }
-                Landed::Cut { last: false, .. } => {}
-                Landed::Cut { last: true, .. } | Landed::Stopped => {
-                    stopped = true;
-                    break;
-                }
+            });
+            if outcome == Landed::Whole {
+                any_formula |= !row_formulas.is_empty();
+                formulas.extend(row_formulas);
+            }
+            if outcome.last() {
+                stopped = true;
+                break;
             }
         }
-        if heading_landed {
-            sheets.push(sheet_json(info, &sheet, formulas));
-        }
+        sheets.push(sheet_json(info, &sheet, formulas, stopped));
         if stopped {
             break;
         }
@@ -764,10 +773,7 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
             "Formula values are what the file holds from its last save, not a recalculation.",
         );
     }
-    let mut v = reply.finish(Format::Xlsx);
-    v["sheet_count"] = json!(book.sheets.len());
-    v["sheets"] = json!(sheets);
-    Ok(v)
+    Ok(finish_xlsx(reply, book.sheets.len(), sheets))
 }
 
 fn slide_entry(slide: &crate::office::pptx::Slide, cut: bool) -> Value {
@@ -807,24 +813,19 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
     for info in &infos {
         let slide = deck.slide(pkg, info).map_err(|e| failed(name, e))?;
         let entry = slide_entry(&slide, false);
-        match reply.offer(Piece {
+        let outcome = reply.offer(Piece {
             position: position(slide.n),
             text: slide.markdown(),
             sep: "\n\n",
             entry_cost: json_chars(&entry) + 1,
             label: format!("Slide {}", slide.n),
             lead: false,
-        }) {
-            Landed::Whole => slides.push(entry),
-            Landed::Cut { shown, last } => {
-                if shown > 0 {
-                    slides.push(slide_entry(&slide, true));
-                }
-                if last {
-                    break;
-                }
-            }
-            Landed::Stopped => break,
+        });
+        if outcome.landed() {
+            slides.push(slide_entry(&slide, outcome.cut()));
+        }
+        if outcome.last() {
+            break;
         }
     }
     reply.warnings.extend(deck.warnings);
@@ -867,24 +868,23 @@ fn read_pdf(
         let text = doc.page_text(p - 1);
         any_text |= !text.trim().is_empty();
         let entry = json!({"n": p, "chars": chars(&text)});
-        match reply.offer(Piece {
+        let outcome = reply.offer(Piece {
             position: position(p),
             text: format!("## Page {p}\n\n{}", text.trim()),
             sep: "\n\n",
             entry_cost: json_chars(&entry) + 1,
             label: format!("Page {p}"),
             lead: false,
-        }) {
-            Landed::Whole => shown.push(entry),
-            Landed::Cut { shown: n, last } => {
-                if n > 0 {
-                    shown.push(json!({"n": p, "chars": chars(&text), "cut": true}));
-                }
-                if last {
-                    break;
-                }
+        });
+        if outcome.landed() {
+            let mut entry = entry;
+            if outcome.cut() {
+                entry["cut"] = json!(true);
             }
-            Landed::Stopped => break,
+            shown.push(entry);
+        }
+        if outcome.last() {
+            break;
         }
     }
     if !shown.is_empty() && !any_text {
@@ -908,13 +908,6 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
     let width = header.len();
     let start_row = request.from.max(2);
     let mut reply = Reply::new(request, Warnings::default());
-    let landed = |outcome: Landed| match outcome {
-        Landed::Whole => true,
-        Landed::Cut { shown, .. } => shown > 0,
-        Landed::Stopped => false,
-    };
-    let finished =
-        |outcome: Landed| matches!(outcome, Landed::Stopped | Landed::Cut { last: true, .. });
     let mut shown = 0usize;
     let mut total = usize::from(!header.is_empty());
     let mut reading = true;
@@ -927,25 +920,23 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
             label: "The header row".into(),
             lead: true,
         });
-        shown += usize::from(landed(outcome));
-        reading = !finished(outcome);
+        shown += usize::from(outcome.landed());
+        reading = !outcome.last();
     }
+    // Every row goes by, decoded only while it may be shown; its width
+    // is known either way, so the note below is true of the whole file.
     let mut n = 1usize;
     let mut wider = false;
     loop {
-        if !reading {
-            // Only the count is wanted now: rows go by undecoded.
-            if !reader.skip_row().map_err(|e| failed(name, e))? {
-                break;
+        let decode = reading && n + 1 >= start_row;
+        let row = if decode {
+            match reader.next_row().map_err(|e| failed(name, e))? {
+                Some(row) => Some(row),
+                None => break,
             }
-            n += 1;
-            total = n;
-            if n.is_multiple_of(CHECK_EVERY) {
-                deadline.check().map_err(|e| failed(name, e))?;
-            }
-            continue;
-        }
-        let Some(row) = reader.next_row().map_err(|e| failed(name, e))? else {
+        } else if reader.skip_row().map_err(|e| failed(name, e))? {
+            None
+        } else {
             break;
         };
         n += 1;
@@ -953,10 +944,10 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
         if n.is_multiple_of(CHECK_EVERY) {
             deadline.check().map_err(|e| failed(name, e))?;
         }
-        if n < start_row {
+        wider |= reader.last_width() > width;
+        let Some(row) = row else {
             continue;
-        }
-        wider |= row.len() > width;
+        };
         let outcome = reply.offer(Piece {
             position: at(&[("from", json!(n))]),
             text: pipe_row(&row, width.max(row.len())),
@@ -965,8 +956,8 @@ fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
             label: format!("Row {n}"),
             lead: false,
         });
-        shown += usize::from(landed(outcome));
-        reading = !finished(outcome);
+        shown += usize::from(outcome.landed());
+        reading = !outcome.last();
     }
     if wider {
         reader
@@ -1492,6 +1483,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cut["truncated"], true);
+        assert_eq!(cut["sheets"][0]["cut"], true);
+        assert!(all["sheets"][0].get("cut").is_none());
         let stopped_at = cut["continue"]["from"].as_u64().unwrap();
         assert_eq!(cut["continue"]["sheet"], "Budget");
         assert!(cut["continue"].get("from_sheet").is_none());
@@ -1544,6 +1537,16 @@ mod tests {
             assert!(next.get("sheet").is_none(), "{next}");
             within(v, 2000);
         }
+        // A sheet the reply did not finish says so; a finished one does not.
+        assert_eq!(results[0]["sheets"][0]["cut"], true);
+        let last = results.last().unwrap();
+        assert!(
+            last["sheets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s.get("cut").is_none())
+        );
         assert!(all.contains("| 200 | Line item 200 | 200 |"));
         assert!(all.contains("SALARIES SHEET SECRET"));
         assert!(all.contains("Notes here"));
@@ -1779,6 +1782,45 @@ mod tests {
         assert_eq!(
             v["warnings"],
             json!(["Some rows have more columns than the first row."])
+        );
+
+        // The note is true of the whole file, not of one page: the wider
+        // rows here start past the first page and before a continuation.
+        let mut late = String::from("a,b\n");
+        for i in 1..=3000 {
+            late.push_str(&format!(
+                "{i},{i}{}\n",
+                if i >= 2000 { ",extra" } else { "" }
+            ));
+        }
+        let late = testkit::write(grant.path(), "late.csv", late.as_bytes());
+        let first = run(
+            &tool,
+            &c,
+            json!({"path": late.to_string_lossy(), "max_chars": 1000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            first["warnings"],
+            json!(["Some rows have more columns than the first row."])
+        );
+        let page = run(
+            &tool,
+            &c,
+            json!({"path": late.to_string_lossy(), "from": 2500, "max_chars": 1000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            page["warnings"],
+            json!(["Some rows have more columns than the first row."])
+        );
+        assert!(
+            page["content"]
+                .as_str()
+                .unwrap()
+                .starts_with("| a | b |\n| --- | --- |\n| 2499 | 2499 | extra |")
         );
 
         let statement = testkit::write(
