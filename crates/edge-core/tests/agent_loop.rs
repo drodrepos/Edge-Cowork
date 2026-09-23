@@ -99,6 +99,7 @@ impl Harness {
                 project_instructions: String::new(),
                 model_searches_web: false,
                 thinking: Thinking::Default,
+                skills: Default::default(),
             },
             tx,
         );
@@ -154,6 +155,7 @@ impl Harness {
                 project_instructions: String::new(),
                 model_searches_web,
                 thinking: Thinking::Default,
+                skills: Default::default(),
             },
         );
     }
@@ -978,6 +980,7 @@ fn queued_entry(content: &str) -> SessionEntry {
         ts: edge_core::storage::now_ms(),
         content: content.into(),
         queued: true,
+        skill_hints: Default::default(),
     }
 }
 
@@ -2015,6 +2018,7 @@ async fn crash_window_read_reruns_silently() {
                 ts: 1,
                 content: "read a.txt".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -2054,6 +2058,8 @@ async fn crash_window_read_reruns_silently() {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
         )
         .unwrap();
@@ -2121,6 +2127,7 @@ async fn crash_window_write_reasks_the_user() {
                 ts: 1,
                 content: "write w.md".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -2160,6 +2167,8 @@ async fn crash_window_write_reasks_the_user() {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
         )
         .unwrap();
@@ -2224,6 +2233,7 @@ async fn crash_window_denied_completes_the_record() {
                 ts: 1,
                 content: "write no.md".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -2263,6 +2273,8 @@ async fn crash_window_denied_completes_the_record() {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
         )
         .unwrap();
@@ -2596,6 +2608,7 @@ async fn crash_between_calls_finishes_the_orphaned_call() {
                 ts: 1,
                 content: "look".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -2782,6 +2795,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             project_instructions: String::new(),
             model_searches_web: false,
             thinking: Thinking::Default,
+            skills: Default::default(),
         },
         tx,
     );
@@ -2834,6 +2848,7 @@ fn seed_covered_writes(h: &Harness) {
         ts: 1,
         content: "go".into(),
         queued: false,
+        skill_hints: Default::default(),
     });
     h.append(&SessionEntry::Assistant {
         id: "a1".into(),
@@ -2864,6 +2879,8 @@ fn seed_covered_writes(h: &Harness) {
         escalation: None,
         target_digest: None,
         trash_detail: None,
+        can_remember: false,
+        preview: None,
     });
     h.append(&SessionEntry::ApprovalDecision {
         request_id: "r0".into(),
@@ -2905,6 +2922,8 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         escalation: None,
         target_digest: None,
         trash_detail: None,
+        can_remember: false,
+        preview: None,
     });
 }
 
@@ -3067,6 +3086,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         ts: 12,
         content: "more".into(),
         queued: false,
+        skill_hints: Default::default(),
     });
     h.append(&SessionEntry::Assistant {
         id: "a4".into(),
@@ -3108,6 +3128,8 @@ async fn blast_radius_state_survives_reload_while_parked() {
         escalation: None,
         target_digest: None,
         trash_detail: None,
+        can_remember: false,
+        preview: None,
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 1);
@@ -3133,6 +3155,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 ts: 1,
                 content: "move it".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -3176,6 +3199,8 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
         )
         .unwrap();
@@ -5940,6 +5965,7 @@ async fn typing_while_the_assistant_works_does_not_refuse_its_write() {
         ts: 9,
         content: "also make it shorter".into(),
         queued: true,
+        skill_hints: Default::default(),
     });
     assert_eq!(
         h.rt.run_until_blocked().await.unwrap(),
@@ -6873,6 +6899,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 ts: 10,
                 content: "again".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -6947,6 +6974,8 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
         )
         .unwrap();
@@ -7424,6 +7453,7 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             project_instructions: String::new(),
             model_searches_web: false,
             thinking: Thinking::Default,
+            skills: Default::default(),
         },
         tx,
     );
@@ -8136,6 +8166,7 @@ async fn the_thinking_setting_shapes_the_request() {
             project_instructions: String::new(),
             model_searches_web: false,
             thinking: Thinking::High,
+            skills: Default::default(),
         },
     );
     h.rt.send_message("two").unwrap();
@@ -8150,4 +8181,169 @@ async fn the_thinking_setting_shapes_the_request() {
     );
     assert_eq!(requests[1]["reasoning_effort"], "high");
     assert_eq!(requests[1]["temperature"], 0.7);
+}
+
+/// Skills end to end: the prompt lists the skill, a message naming its
+/// keywords reaches the model with the note, loading it runs without a
+/// card even under "Ask every time", and saving one parks on a card that
+/// offers no "Always allow" — in the event and on the log entry a card
+/// restored after a restart reads.
+#[tokio::test]
+async fn a_skill_is_listed_hinted_loaded_without_a_card_and_saved_only_on_a_card() {
+    let mode = PermissionMode::AskEveryTime;
+    let mut h = Harness::start(
+        vec![
+            MockTurn::tool_call("c1", "use_skill", &json!({"name": "notes"})),
+            MockTurn::tool_call(
+                "c2",
+                "save_skill",
+                &json!({
+                    "name": "tidy-notes",
+                    "description": "Tidy a set of meeting notes into decisions and actions.",
+                    "keywords": "tidy notes",
+                    "body": "# Tidy notes\n\n1. List the decisions.",
+                }),
+            ),
+            MockTurn::text("Saved."),
+        ],
+        mode,
+    )
+    .await;
+    let skills_dir = h._data.path().join("skills");
+    std::fs::create_dir_all(skills_dir.join("notes")).unwrap();
+    std::fs::write(
+        skills_dir.join("notes/SKILL.md"),
+        "---\nname: notes\ndescription: Work with meeting notes.\nmetadata:\n  keywords: meeting notes\n---\n\nGroup by decision.\n",
+    )
+    .unwrap();
+    let dirs = edge_core::skills::SkillDirs {
+        bundled: None,
+        user: skills_dir.clone(),
+    };
+    let registry = Arc::new(ToolRegistry::standard().with_skills(dirs.clone()));
+    let config = RuntimeConfig {
+        model: "mock-model".into(),
+        skills: dirs,
+        ..Default::default()
+    };
+    h.reload_config(mode, registry.clone(), config.clone());
+
+    h.rt.send_message("Please tidy my meeting notes.").unwrap();
+    let status = h.rt.run_until_blocked().await.unwrap();
+    assert_eq!(status, SessionStatus::AwaitingApproval);
+
+    let requests = h.server.requests().await;
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("Available skills:\n- notes: Work with meeting notes."));
+    let tools: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(tools.contains(&"use_skill") && tools.contains(&"save_skill"));
+    let asked = requests[0]["messages"][1]["content"].as_str().unwrap();
+    assert!(asked.starts_with("Please tidy my meeting notes.\n\n[Note from the app:"));
+    assert!(asked.contains("the notes skill"));
+
+    let entries = h.entries();
+    assert!(entries.iter().any(|e| matches!(
+        e,
+        SessionEntry::User { content, skill_hints, .. }
+            if content == "Please tidy my meeting notes." && skill_hints.mentioned == ["notes"]
+    )));
+    assert_eq!(h.tool_status("c1"), ToolResultStatus::Ok);
+    assert!(h.tool_result("c1").contains("Group by decision."));
+    let card = entries
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::ApprovalRequest {
+                call_id,
+                tool,
+                risk,
+                can_remember,
+                summary,
+                ..
+            } => Some((
+                call_id.as_str(),
+                tool.as_str(),
+                *risk,
+                *can_remember,
+                summary.clone(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        card,
+        vec![(
+            "c2",
+            "save_skill",
+            RiskTier::Write,
+            false,
+            "Save a new skill: tidy-notes".to_string()
+        )],
+        "loading ran without a card; only the save asked"
+    );
+    let events = h.drain_events();
+    let shown = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                tool,
+                can_remember: false,
+                preview: Some(preview),
+                ..
+            } if tool == "save_skill" => Some(preview.clone()),
+            _ => None,
+        })
+        .expect("the save card carries the text it will write");
+    assert!(shown.starts_with("---\nname: tidy-notes\n"));
+    let logged = entries.iter().find_map(|e| match e {
+        SessionEntry::ApprovalRequest { preview, .. } => preview.clone(),
+        _ => None,
+    });
+    assert_eq!(
+        logged.as_deref(),
+        Some(shown.as_str()),
+        "a restored card shows the same"
+    );
+    assert!(!skills_dir.join("tidy-notes").exists());
+
+    // Answered in a runtime rebuilt from the log, as the app does.
+    h.reload_config(mode, registry, config);
+    let status =
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+    let saved = std::fs::read_to_string(skills_dir.join("tidy-notes/SKILL.md")).unwrap();
+    assert_eq!(saved, shown, "the file is exactly what the card showed");
+    assert!(saved.contains("keywords: \"tidy notes\""));
+}
+
+/// A card an ordinary write makes still offers "Always allow", and its
+/// log entry says so for the restored card.
+#[tokio::test]
+async fn an_ordinary_write_card_records_that_it_offers_always_allow() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![MockTurn::tool_call(
+            "c1",
+            "write_file",
+            &json!({"path": g.join("new.txt").to_string_lossy(), "content": "hi"}),
+        )]
+    })
+    .await;
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert!(h.entries().iter().any(|e| matches!(
+        e,
+        SessionEntry::ApprovalRequest {
+            can_remember: true,
+            ..
+        }
+    )));
 }

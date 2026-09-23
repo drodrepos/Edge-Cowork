@@ -4,7 +4,7 @@
 //!
 //! Invariants that hold regardless of mode or remembered rules:
 //! - `Delete` and `Shell` always require approval and can never be remembered.
-//! - `Interaction` tools (ask_user, update_plan) are never gated.
+//! - `Interaction` tools (ask_user, update_plan, use_skill) are never gated.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +32,7 @@ pub enum RiskTier {
     Delete,
     Shell,
     Network,
-    /// ask_user / update_plan — never gated.
+    /// ask_user / update_plan / use_skill — never gated.
     Interaction,
 }
 
@@ -73,8 +73,10 @@ pub fn can_remember(
         && !backup_error
 }
 
+/// A page read, and a saved skill: a skill is read into every later
+/// task, so each save is a decision of its own.
 fn never_remembered(tool: &str) -> bool {
-    tool == crate::tools::web::WEB_FETCH
+    tool == crate::tools::web::WEB_FETCH || tool == crate::tools::skills::SAVE_SKILL
 }
 
 #[derive(Debug, Error, PartialEq)]
@@ -319,6 +321,24 @@ mod tests {
             gate.check("list_dir", RiskTier::Read, &[PathBuf::from("/g")]),
             RequireApproval
         );
+    }
+
+    #[test]
+    fn a_skill_save_always_asks_and_is_never_remembered() {
+        use crate::tools::skills::SAVE_SKILL;
+        for mode in [AskEveryTime, AskToMakeChanges] {
+            let mut gate = PermissionGate::new(mode);
+            assert_eq!(
+                gate.remember(SAVE_SKILL, RiskTier::Write, None),
+                Err(PermissionError::RememberNotAllowed(SAVE_SKILL.into()))
+            );
+            assert_eq!(
+                gate.check(SAVE_SKILL, RiskTier::Write, &[]),
+                RequireApproval
+            );
+            assert!(!can_remember(SAVE_SKILL, RiskTier::Write, None, false));
+            assert_eq!(gate.check("use_skill", RiskTier::Interaction, &[]), Allow);
+        }
     }
 
     #[test]

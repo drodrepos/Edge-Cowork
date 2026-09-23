@@ -120,6 +120,13 @@
   overflow-wrap: anywhere;
 }
 
+/* A skill's guidance can run to hundreds of lines: it scrolls inside
+   the card so the buttons stay in reach. */
+.ec-card__code--tall {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
 .ec-card__actions {
   display: flex;
   justify-content: flex-end;

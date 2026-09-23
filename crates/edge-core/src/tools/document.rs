@@ -4,7 +4,7 @@
 //! names, slide titles, page numbers. The text lives once, in
 //! `content`; the index only points into it.
 //!
-//! Every format hands the same [`Reply`] its pieces of text, each
+//! Every format hands the same `Reply` its pieces of text, each
 //! labeled with the position a follow-up call would start from. The
 //! reply owns the cap, the cut, the stop, and the `continue` object;
 //! the formats own only what a piece is.

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::permission::RiskTier;
 use crate::protocol::{ChatMessage, ToolCall};
-use crate::storage::sessions::{ApprovalOutcome, SessionEntry, ToolResultStatus};
+use crate::storage::sessions::{ApprovalOutcome, SessionEntry, SkillHints, ToolResultStatus};
 use crate::tools::trash::TrashDetail;
 
 /// The ask_user tool is intercepted by the loop, never dispatched.
@@ -28,6 +28,47 @@ pub const RUN_ENDED: &str = "run_ended";
 /// The system prompt explains the note; it never says what to do next —
 /// the user's following messages do.
 pub const CUT_OFF_NOTE: &str = "[This reply was cut off here.]";
+
+/// The note a user message carries to the model when it asks for skills
+/// by name or mentions their keywords — see [`SkillHints`]. Empty for
+/// none.
+pub fn skill_note(hints: &SkillHints) -> String {
+    let mut parts = Vec::new();
+    if let Some((skills, them)) = listed(&hints.named) {
+        parts.push(format!(
+            "the user asked for {skills} by name. Load {them} with use_skill before you start."
+        ));
+    }
+    if let Some((skills, them)) = listed(&hints.mentioned) {
+        let lead = if parts.is_empty() {
+            "this message mentions"
+        } else {
+            "This message also mentions"
+        };
+        parts.push(format!(
+            "{lead} {skills}. Load {them} with use_skill when you reach that part of the work, \
+             if you have not already."
+        ));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("\n\n[Note from the app: {}]", parts.join(" "))
+}
+
+/// "the a skill" / "the a and b skills" / "the a, b, and c skills", and
+/// the pronoun that goes with it.
+fn listed(names: &[String]) -> Option<(String, &'static str)> {
+    Some(match names {
+        [] => return None,
+        [one] => (format!("the {one} skill"), "it"),
+        [first, second] => (format!("the {first} and {second} skills"), "them"),
+        [rest @ .., last] => (
+            format!("the {}, and {last} skills", rest.join(", ")),
+            "them",
+        ),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecidedUnexecuted {
@@ -71,6 +112,9 @@ pub struct PendingApproval {
     /// Carried from the logged request: what the destructive card itemised
     /// when it was made, re-shown as-is after a restart.
     pub trash_detail: Option<TrashDetail>,
+    /// Carried from the logged request: the text the card showed as what
+    /// the call would write, re-shown as-is after a restart.
+    pub preview: Option<String>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -142,6 +186,7 @@ struct Request {
     backup_id: Option<String>,
     backup_fresh: bool,
     trash_detail: Option<TrashDetail>,
+    preview: Option<String>,
     call: Option<ToolCall>,
     /// A later request re-claimed this one's call (the runtime re-presented
     /// its card): the card was withdrawn, so nothing about it — including a
@@ -213,18 +258,20 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 id,
                 content,
                 queued,
+                skill_hints,
                 ..
             } => {
+                let content = format!("{content}{}", skill_note(skill_hints));
                 if *queued || resolved.len() != turn_calls.len() {
                     held.push(HeldUser {
                         id: id.clone(),
-                        content: content.clone(),
+                        content,
                     });
                 } else {
                     // Log order is wire order: anything held (a queued
                     // message a finished step did not see) goes first.
                     flush_held(&mut held, &mut messages, &mut placed);
-                    placed.push(&mut messages, id, content);
+                    placed.push(&mut messages, id, &content);
                 }
                 if !queued {
                     bulk_resumed = false;
@@ -320,6 +367,9 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 tool,
                 summary,
                 risk,
+                // The engine asks the card itself when it shows it again.
+                can_remember: _,
+                preview,
                 paused_after,
                 backup_id,
                 backup_fresh,
@@ -386,6 +436,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     backup_id: backup_id.clone(),
                     backup_fresh: *backup_fresh,
                     trash_detail: trash_detail.clone(),
+                    preview: preview.clone(),
                     call: index.map(|i| turn_calls[i].clone()),
                     superseded: false,
                 });
@@ -458,6 +509,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 backup_id: r.backup_id.clone(),
                 backup_fresh: r.backup_fresh,
                 trash_detail: r.trash_detail.clone(),
+                preview: r.preview.clone(),
                 decided: decisions.get(&r.id).cloned(),
             }))
         })
@@ -563,7 +615,98 @@ mod tests {
             ts: 0,
             content: content.into(),
             queued: false,
+            skill_hints: Default::default(),
         }
+    }
+
+    /// A message that mentioned skills' keywords reaches the model with
+    /// the note naming them — placed at once or held behind a step — and
+    /// the log keeps the message as typed. A line from before the field
+    /// existed reads as naming none.
+    #[test]
+    fn a_message_naming_skills_carries_the_note_to_the_model_only() {
+        let hinted = |id: &str, content: &str, queued: bool, names: &[&str]| SessionEntry::User {
+            id: id.into(),
+            ts: 0,
+            content: content.into(),
+            queued,
+            skill_hints: SkillHints {
+                named: vec![],
+                mentioned: names.iter().map(|n| n.to_string()).collect(),
+            },
+        };
+        let entries = vec![
+            hinted("u1", "make a skill", false, &["create-skill"]),
+            assistant_calls("a1", vec![call("c1", "read_file")]),
+            hinted("u2", "and a report", true, &["report", "notes"]),
+            tool_ok("c1", "read_file"),
+            assistant_text("a2", "done"),
+        ];
+        let wire: Vec<String> = replay(&entries)
+            .messages
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            wire,
+            vec![
+                format!("make a skill{}", skill_note(&mentioned(&["create-skill"]))),
+                format!(
+                    "and a report{}",
+                    skill_note(&mentioned(&["report", "notes"]))
+                ),
+            ]
+        );
+        assert!(wire[0].ends_with(
+            "[Note from the app: this message mentions the create-skill skill. Load it with \
+             use_skill when you reach that part of the work, if you have not already.]"
+        ));
+
+        let old: SessionEntry =
+            serde_json::from_str(r#"{"t":"user","id":"u","ts":1,"content":"hi","queued":false}"#)
+                .unwrap();
+        assert!(matches!(&old, SessionEntry::User { skill_hints, .. } if skill_hints.is_empty()));
+        assert!(
+            !serde_json::to_string(&user("u", "hi"))
+                .unwrap()
+                .contains("skill_hints")
+        );
+    }
+
+    fn mentioned(names: &[&str]) -> SkillHints {
+        SkillHints {
+            named: vec![],
+            mentioned: names.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_skill_note_names_skills_asked_for_and_mentioned_in_plain_english() {
+        let names = |n: &[&str]| n.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(skill_note(&SkillHints::default()), "");
+        assert!(skill_note(&mentioned(&["a", "b"])).contains("the a and b skills. Load them with"));
+        assert!(
+            skill_note(&mentioned(&["a", "b", "c"]))
+                .contains("the a, b, and c skills. Load them with")
+        );
+        assert_eq!(
+            skill_note(&SkillHints {
+                named: names(&["meeting-notes"]),
+                mentioned: vec![],
+            }),
+            "\n\n[Note from the app: the user asked for the meeting-notes skill by name. Load it \
+             with use_skill before you start.]"
+        );
+        assert_eq!(
+            skill_note(&SkillHints {
+                named: names(&["a"]),
+                mentioned: names(&["b"]),
+            }),
+            "\n\n[Note from the app: the user asked for the a skill by name. Load it with use_skill \
+             before you start. This message also mentions the b skill. Load it with use_skill when \
+             you reach that part of the work, if you have not already.]"
+        );
     }
 
     fn assistant_text(id: &str, content: &str) -> SessionEntry {
@@ -615,6 +758,7 @@ mod tests {
             ts: 0,
             content: content.into(),
             queued: true,
+            skill_hints: Default::default(),
         }
     }
 
@@ -658,6 +802,8 @@ mod tests {
             escalation: None,
             target_digest: None,
             trash_detail: None,
+            can_remember: false,
+            preview: None,
         }
     }
 
@@ -1006,6 +1152,8 @@ mod tests {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
         ];
         match replay(&entries).pending {
@@ -1042,6 +1190,8 @@ mod tests {
             escalation: None,
             target_digest: None,
             trash_detail: None,
+            can_remember: false,
+            preview: None,
         };
         let entries = vec![
             user("u1", "write it"),
@@ -1579,6 +1729,7 @@ mod tests {
                 ts: 3,
                 content: "also add a title".into(),
                 queued: true,
+                skill_hints: Default::default(),
             },
         ];
 
@@ -1620,6 +1771,7 @@ mod tests {
                 ts: 3,
                 content: "queued while parked".into(),
                 queued: true,
+                skill_hints: Default::default(),
             },
             decision("r1", ApprovalOutcome::Approved, false),
             tool_ok("c1", "write_file"),

@@ -148,7 +148,16 @@ export function ApprovalCard({
         </p>
       ) : null}
 
-      <ArgsPreview args={request.args} items={request.trashDetail?.items} />
+      {request.preview != null ? (
+        // The engine's own text of what will be written, shown whole: a
+        // skill is read into every later task, so this is where the user
+        // reads it before it is kept.
+        <pre className="ec-card__code ec-card__code--tall selectable">
+          {request.preview}
+        </pre>
+      ) : (
+        <ArgsPreview args={request.args} items={request.trashDetail?.items} />
+      )}
 
       {denying ? (
         <div className="ec-card__deny">

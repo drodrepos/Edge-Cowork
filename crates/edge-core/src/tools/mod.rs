@@ -8,6 +8,7 @@ pub mod document;
 pub mod fs;
 pub mod interaction;
 pub mod shell;
+pub mod skills;
 pub mod trash;
 pub mod web;
 
@@ -197,6 +198,13 @@ pub trait Tool: Send + Sync {
     }
     /// One human line for the approval card ("Edit budget.xlsx").
     fn summarize(&self, args: &Value) -> String;
+    /// The exact text this call would write, for the card to show whole,
+    /// when the tool composes it itself rather than taking it verbatim from
+    /// the arguments. `None` for everything else, and for a call too
+    /// malformed to compose.
+    fn preview(&self, _args: &Value) -> Option<String> {
+        None
+    }
     /// A boundary this call cannot honor, discovered BEFORE the card is
     /// shown: `Some(reason)` routes the request to the escalation card,
     /// where approving lifts the boundary explicitly. `None` for tools

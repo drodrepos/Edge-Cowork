@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
+  BookOpen,
   Cloud,
   Folder,
   Globe,
@@ -21,6 +22,7 @@ import type {
   Profile,
   SearchKind,
   SearchProviderConfig,
+  SkillSummary,
   Thinking,
 } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
@@ -49,6 +51,7 @@ export type Pane =
   | "search"
   | "folders"
   | "profiles"
+  | "skills"
   | "notifications"
   | "appearance";
 
@@ -117,6 +120,7 @@ export function SettingsPanel({
               ["search", "Web Search"],
               ["folders", "Folder Access"],
               ["profiles", "Profiles"],
+              ["skills", "Skills"],
               ["notifications", "Notifications"],
               ["appearance", "Appearance"],
             ] as [Pane, string][]
@@ -140,6 +144,7 @@ export function SettingsPanel({
           {pane === "search" ? <WebSearchPane /> : null}
           {pane === "folders" ? <FoldersPane /> : null}
           {pane === "profiles" ? <ProfilesPane /> : null}
+          {pane === "skills" ? <SkillsPane /> : null}
           {pane === "notifications" ? <NotificationsPane /> : null}
           {pane === "appearance" ? <AppearancePane /> : null}
         </div>
@@ -660,6 +665,143 @@ function formatWhen(ms: number): string {
     day: "numeric",
     year: then.getFullYear() === now.getFullYear() ? undefined : "numeric",
   });
+}
+
+// ----------------------------------------------------------------- skills
+
+/**
+ * The user's skills and the built-in ones, as the engine read them. Read
+ * again whenever the window regains focus: skills are added and edited
+ * in Finder, and the list must not show what was there before.
+ */
+function SkillsPane() {
+  const [listing, setListing] = useState<SkillSummary[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [copying, setCopying] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = () =>
+      api
+        .listSkills()
+        .then((l) => {
+          if (cancelled) return;
+          setListing(l);
+          setError(null);
+        })
+        .catch((e) => {
+          if (!cancelled) setError(String(e));
+        });
+    void load();
+    window.addEventListener("focus", load);
+    return () => {
+      cancelled = true;
+      window.removeEventListener("focus", load);
+    };
+  }, []);
+
+  const mine = listing?.filter((s) => s.origin === "user") ?? [];
+  const builtIn = listing?.filter((s) => s.origin === "bundled") ?? [];
+
+  return (
+    <>
+      <h2 className="ec-settings__h2">Skills</h2>
+      <p className="ec-settings__lede">
+        Skills are written guides for particular kinds of work. When a request
+        matches one, the task loads it and follows it. To ask for one by name,
+        type a slash and its name in your message, like /create-skill. Changes
+        to your skills apply from your next message.
+      </p>
+
+      <h2 className="ec-settings__h2">Your skills</h2>
+      {listing && mine.length === 0 ? (
+        <p className="ec-settings__lede">
+          None yet. Ask for one in any task, such as “make a skill from what we
+          just did”, or put a skill’s folder in your skills folder.
+        </p>
+      ) : (
+        <ul className="ec-settings__models">
+          {mine.map((skill) => (
+            <SkillRow key={skill.name} skill={skill} />
+          ))}
+        </ul>
+      )}
+      <Button
+        variant="outline"
+        onClick={() => {
+          setError(null);
+          api.revealSkillsFolder().catch((e) => setError(String(e)));
+        }}
+      >
+        Open skills folder
+      </Button>
+
+      <h2 className="ec-settings__h2">Built in</h2>
+      <p className="ec-settings__lede">
+        These come with the app and can’t be edited. To change one, duplicate
+        it to your skills and edit the copy; your copy is used instead.
+      </p>
+      <ul className="ec-settings__models">
+        {builtIn.map((skill) => (
+          <SkillRow
+            key={skill.name}
+            skill={skill}
+            action={
+              skill.replaced ? null : (
+                <Button
+                  disabled={copying !== null}
+                  onClick={async () => {
+                    setCopying(skill.name);
+                    setError(null);
+                    try {
+                      setListing(await api.duplicateSkill(skill.name));
+                    } catch (e) {
+                      setError(String(e));
+                    } finally {
+                      setCopying(null);
+                    }
+                  }}
+                >
+                  {copying === skill.name ? "Copying…" : "Duplicate to My Skills"}
+                </Button>
+              )
+            }
+          />
+        ))}
+      </ul>
+      {error ? <p className="ec-settings__error">{error}</p> : null}
+    </>
+  );
+}
+
+function SkillRow({
+  skill,
+  action,
+}: {
+  skill: SkillSummary;
+  action?: ReactNode;
+}) {
+  const sub = skill.problem
+    ? `Not used: ${skill.problem}`
+    : skill.replaced
+      ? "Replaced by your skill of the same name."
+      : skill.description;
+  return (
+    <li className="ec-model">
+      <span className="ec-model__icon">
+        <BookOpen size={15} strokeWidth={1.75} />
+      </span>
+      <span className="ec-model__text" title={skill.description || undefined}>
+        <span className="ec-model__label">{skill.name}</span>
+        <span
+          className={`ec-model__sub${skill.problem ? " ec-model__sub--wrap" : ""}`}
+        >
+          {sub}
+        </span>
+      </span>
+      {action}
+    </li>
+  );
 }
 
 // --------------------------------------------------------------- profiles

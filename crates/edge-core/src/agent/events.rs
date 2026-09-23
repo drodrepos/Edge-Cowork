@@ -82,6 +82,10 @@ pub enum AgentEvent {
         args: Value,
         destructive: bool,
         can_remember: bool,
+        /// The exact text the call would write, when the tool can say it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        preview: Option<String>,
         /// Set when this is the blast-radius pause card: mutations a
         /// remembered rule auto-approved this run before the gate stopped
         /// to check in.
@@ -228,6 +232,7 @@ mod tests {
             backup_rearm: false,
             escalation: None,
             trash_detail: None,
+            preview: None,
         })
         .unwrap();
         for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {

@@ -28,6 +28,7 @@ import type {
   SentMessage,
   SessionMeta,
   SessionStatus,
+  SkillSummary,
   Transcript,
 } from "./types";
 
@@ -191,6 +192,15 @@ export const clearBackups = () => invoke<BackupStats>("clear_backups");
 /** Reveal a session's backups folder in Finder (restore is Finder-level). */
 export const revealBackups = (sessionId: string) =>
   invoke<void>("reveal_backups", { sessionId });
+
+// -- skills
+
+export const listSkills = () => invoke<SkillSummary[]>("list_skills");
+
+export const duplicateSkill = (name: string) =>
+  invoke<SkillSummary[]>("duplicate_skill", { name });
+
+export const revealSkillsFolder = () => invoke<void>("reveal_skills_folder");
 
 // -- the details rail
 

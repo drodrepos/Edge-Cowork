@@ -581,6 +581,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             backupRearm: event.backupRearm,
             escalation: event.escalation,
             trashDetail: event.trashDetail,
+            preview: event.preview,
           },
         });
         break;
@@ -1277,14 +1278,9 @@ function pendingFromLog(entries: SessionEntry[]): {
         // card lists the same paths a live one does.
         args: calls[index].arguments ?? null,
         destructive: entry.risk === "delete",
-        // Re-derives permission::can_remember (Rust) — the log carries no
-        // can_remember field, so restored cards recompute it. Keep in step.
-        canRemember:
-          entry.tool !== "web_fetch" &&
-          entry.risk !== "delete" &&
-          entry.risk !== "shell" &&
-          entry.paused_after == null &&
-          entry.backup_error == null,
+        // The engine's own answer, written when it made the card. Absent
+        // in older logs, which reads as no offer.
+        canRemember: entry.can_remember ?? false,
         pausedAfter: entry.paused_after,
         backupError: entry.backup_error,
         // Absent reads as false — the conservative side; no meaning is
@@ -1292,6 +1288,7 @@ function pendingFromLog(entries: SessionEntry[]): {
         backupRearm: entry.backup_rearm ?? false,
         escalation: entry.escalation,
         trashDetail: entry.trash_detail,
+        preview: entry.preview,
       },
       pendingQuestions: null,
       status: "awaiting_approval",

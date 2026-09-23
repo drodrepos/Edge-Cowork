@@ -23,6 +23,7 @@ use crate::permission::{GateDecision, PermissionGate, RiskTier, can_remember};
 use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, StopReason, ToolCall, Usage};
 use crate::provider::Provider;
 use crate::sandbox::backup::RecordSnapshot;
+use crate::skills::SkillDirs;
 use crate::storage::replay::{self, PendingInteraction, ReplayState};
 use crate::storage::sessions::{
     ApprovalOutcome, SessionEntry, SessionMeta, SessionStatus, SessionStore, StorageError,
@@ -56,6 +57,8 @@ pub struct RuntimeConfig {
     pub project_instructions: String,
     pub model_searches_web: bool,
     pub thinking: Thinking,
+    /// Where skills are read from, on every request.
+    pub skills: SkillDirs,
 }
 
 /// What one step has streamed so far: the reply text, the reasoning
@@ -113,8 +116,9 @@ enum Pending {
         prior_decision: Option<PriorDecision>,
         /// The card itself, held whole: parking stores exactly what
         /// park_approval was given, so a field added to the card cannot
-        /// be silently dropped by a copy site (seventh round).
-        card: ApprovalCard,
+        /// be silently dropped by a copy site (seventh round). Boxed: it
+        /// carries the call's arguments and the text a save would write.
+        card: Box<ApprovalCard>,
     },
     Question {
         call: ToolCall,
@@ -159,6 +163,21 @@ struct ApprovalCard {
     /// with its kind and size as they were when the card was made, and
     /// the model's stated reason. `None` on every other card.
     trash_detail: Option<TrashDetail>,
+    /// The exact text the call would write, as the card showed it.
+    preview: Option<String>,
+}
+
+impl ApprovalCard {
+    /// Whether this card offers "Always allow" — shown live, and written
+    /// on the card's log entry for a card restored after a restart.
+    fn can_remember(&self, tier: RiskTier) -> bool {
+        can_remember(
+            &self.call.name,
+            tier,
+            self.paused_after,
+            self.backup_error.is_some(),
+        )
+    }
 }
 
 /// The question card as the user saw it: the ask_user call id AND the
@@ -382,7 +401,7 @@ impl SessionRuntime {
                         last: d.decision,
                         ever_approved: d.ever_approved,
                     }),
-                    card: ApprovalCard {
+                    card: Box::new(ApprovalCard {
                         call: a.call,
                         remaining: replayed.unresolved_calls.clone(),
                         paused_after: a.paused_after,
@@ -398,7 +417,8 @@ impl SessionRuntime {
                         escalation: a.escalation,
                         target_digest: a.target_digest,
                         trash_detail: a.trash_detail,
-                    },
+                        preview: a.preview,
+                    }),
                 }),
                 SessionStatus::AwaitingApproval,
             ),
@@ -581,6 +601,7 @@ impl SessionRuntime {
                 ts: now_ms(),
                 content: content.to_string(),
                 queued,
+                skill_hints: crate::skills::load(&self.config.skills).hints_for(content),
             },
         )?;
         Ok(())
@@ -774,6 +795,7 @@ impl SessionRuntime {
         replayed: &ReplayState,
     ) -> Result<TurnResult, RuntimeError> {
         let today = prompt::today_local();
+        let catalog = crate::skills::load(&self.config.skills);
         let system = prompt::assemble(&PromptEnv {
             model_label: &self.config.model,
             today: &today,
@@ -788,6 +810,11 @@ impl SessionRuntime {
             profile_instructions: &self.config.profile_instructions,
             project_instructions: &self.config.project_instructions,
             web: crate::tools::web::access(self.registry.as_ref(), self.config.model_searches_web),
+            skills: if self.registry.get(crate::tools::skills::USE_SKILL).is_some() {
+                &catalog.skills
+            } else {
+                &[]
+            },
         });
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(replayed.messages.clone());
@@ -1119,6 +1146,7 @@ impl SessionRuntime {
                     // worker like the tree clone above: a folder walk is
                     // real filesystem work.
                     let trash_detail = self.describe_trash(tool.as_ref(), &call.arguments).await;
+                    let preview = tool.preview(&call.arguments);
                     // A fresh park has no prior card to restore; the
                     // returned card (if any) is dropped with the error.
                     let status = self
@@ -1133,6 +1161,7 @@ impl SessionRuntime {
                             escalation,
                             target_digest,
                             trash_detail,
+                            preview,
                         })
                         .map_err(|(e, _)| e)?;
                     return Ok(DispatchOutcome::Parked(status));
@@ -1583,12 +1612,8 @@ impl SessionRuntime {
             summary,
             args: card.call.arguments.clone(),
             destructive: tier == RiskTier::Delete,
-            can_remember: can_remember(
-                &card.call.name,
-                tier,
-                card.paused_after,
-                card.backup_error.is_some(),
-            ),
+            can_remember: card.can_remember(tier),
+            preview: card.preview.clone(),
             paused_after: card.paused_after,
             backup_error: card.backup_error.clone(),
             backup_rearm: card.backup_rearm,
@@ -1639,6 +1664,8 @@ impl SessionRuntime {
                 tool: card.call.name.clone(),
                 summary: summary.clone(),
                 risk: tier,
+                can_remember: card.can_remember(tier),
+                preview: card.preview.clone(),
                 paused_after: card.paused_after,
                 backup_id: card.backup_id.clone(),
                 backup_fresh: card.backup_fresh,
@@ -1674,7 +1701,7 @@ impl SessionRuntime {
         self.pending = Some(Pending::Approval {
             request_id,
             prior_decision: None,
-            card,
+            card: Box::new(card),
         });
         if let Err(e) = self.set_status(SessionStatus::AwaitingApproval) {
             return Err((e, None));
@@ -2015,7 +2042,7 @@ impl SessionRuntime {
             if let Some(degrade) = recompute {
                 if degrade.error.is_some() {
                     return self
-                        .repark_degraded(request_id, prior_decision, card, degrade)
+                        .repark_degraded(request_id, prior_decision, *card, degrade)
                         .map(RunOutcome::Ended);
                 }
                 // The re-take or heal succeeded, so the index may now say
@@ -2111,7 +2138,8 @@ impl SessionRuntime {
             escalation,
             target_digest: _,
             trash_detail: _,
-        } = card;
+            preview: _,
+        } = *card;
 
         // Approving the pause card means "keep approving automatically for
         // the rest of this turn" — that is what the card asks, and the
@@ -2308,8 +2336,7 @@ impl SessionRuntime {
                 // pending is needed here. A status-write failure after
                 // the entry landed returns no card: the DEGRADED card is
                 // pending, and the log agrees.
-                if let Some(returned) = returned {
-                    let mut card = *returned;
+                if let Some(mut card) = returned {
                     prior.swap(&mut card);
                     // The fifth restore site: Running had landed at the
                     // top of the resolution, so the original card comes

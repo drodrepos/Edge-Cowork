@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use edge_core::keychain::{KeychainStore, SecretStore};
+use edge_core::skills::SkillDirs;
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::profiles::{self, Profile};
 use edge_core::storage::sessions::{SessionEntry, SessionMeta, SessionStatus, SessionStore};
 use edge_core::storage::settings::{self, AppSettings, Appearance};
-use tauri::{AppHandle, Runtime};
+use tauri::{AppHandle, Manager, Runtime};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +102,7 @@ pub struct Appender {
     running: RunTable,
     locks: SessionLocks,
     sessions: SessionStore,
+    skills: SkillDirs,
 }
 
 impl Appender {
@@ -118,6 +120,8 @@ impl Appender {
     /// behind by a crash — is a fresh message, and the caller starts the
     /// run.
     pub fn append_user(&self, session_id: &str, content: &str) -> AppResult<SentMessage> {
+        // Read before the lock: the skills folder is nothing the lock guards.
+        let skill_hints = edge_core::skills::load(&self.skills).hints_for(content);
         let lock = session_lock(&self.locks, session_id)?;
         let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
         let live = self
@@ -137,6 +141,7 @@ impl Appender {
                 ts: edge_core::storage::now_ms(),
                 content: content.to_string(),
                 queued,
+                skill_hints,
             },
         )?;
         Ok(SentMessage { id, queued })
@@ -147,6 +152,8 @@ pub struct AppState {
     pub root: DataRoot,
     pub sessions: SessionStore,
     pub secrets: Arc<dyn SecretStore>,
+    /// The app's own skills, read where they ship, and the user's.
+    pub skills: SkillDirs,
     settings: Mutex<AppSettings>,
     profiles: Mutex<Vec<Profile>>,
     grants: Mutex<Vec<GrantRecord>>,
@@ -168,8 +175,20 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn bootstrap<R: Runtime>(_app: &AppHandle<R>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn bootstrap<R: Runtime>(app: &AppHandle<R>) -> Result<Self, Box<dyn std::error::Error>> {
         let root = DataRoot::resolve()?;
+        let bundled = app
+            .path()
+            .resolve("resources/skills", tauri::path::BaseDirectory::Resource)
+            .ok()
+            .filter(|dir| dir.is_dir());
+        if bundled.is_none() {
+            tracing::warn!("the app's own skills were not found among its resources");
+        }
+        let skills = SkillDirs {
+            bundled,
+            user: root.skills_dir(),
+        };
         std::fs::create_dir_all(root.sessions_dir())?;
         std::fs::create_dir_all(root.tmp_dir())?;
         let sessions = SessionStore::new(root.clone());
@@ -203,6 +222,7 @@ impl AppState {
         Ok(Self {
             sessions,
             secrets: Arc::new(KeychainStore),
+            skills,
             settings: Mutex::new(settings),
             profiles: Mutex::new(profiles),
             grants: Mutex::new(grants),
@@ -435,6 +455,7 @@ impl AppState {
             running: Arc::clone(&self.running),
             locks: Arc::clone(&self.locks),
             sessions: self.sessions.clone(),
+            skills: self.skills.clone(),
         }
     }
 
@@ -550,6 +571,10 @@ mod tests {
         AppState {
             sessions: SessionStore::new(root.clone()),
             secrets: Arc::new(InMemoryStore::new()),
+            skills: SkillDirs {
+                bundled: None,
+                user: root.skills_dir(),
+            },
             settings: Mutex::new(AppSettings::default()),
             profiles: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
@@ -782,6 +807,62 @@ mod tests {
         assert!(state.register_run(&id, CancellationToken::new()).is_ok());
     }
 
+    /// A message is logged with the skills whose keywords it mentions,
+    /// as the skills folder stood at that moment; its text is kept as
+    /// typed.
+    #[test]
+    fn a_sent_message_records_the_skills_it_mentions() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let id = task(&state);
+        let notes = state.skills.user.join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(
+            notes.join("SKILL.md"),
+            "---\nname: notes\ndescription: Meeting notes.\nmetadata:\n  keywords: meeting notes\n---\nBody\n",
+        )
+        .unwrap();
+        state
+            .appender()
+            .append_user(&id, "Tidy my Meeting Notes")
+            .unwrap();
+        state.appender().append_user(&id, "thanks").unwrap();
+        state
+            .appender()
+            .append_user(&id, "/notes for these")
+            .unwrap();
+        let hints: Vec<(String, Vec<String>)> = state
+            .sessions
+            .entries(&id)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                SessionEntry::User {
+                    content,
+                    skill_hints,
+                    ..
+                } => Some((content, skill_hints.mentioned)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            hints,
+            vec![
+                (
+                    "Tidy my Meeting Notes".to_string(),
+                    vec!["notes".to_string()]
+                ),
+                ("thanks".to_string(), vec![]),
+                ("/notes for these".to_string(), vec![]),
+            ]
+        );
+        let last = state.sessions.entries(&id).unwrap().pop();
+        assert!(matches!(
+            last,
+            Some(SessionEntry::User { skill_hints, .. }) if skill_hints.named == ["notes"]
+        ));
+    }
+
     /// Whether a card is open is read from the log, whatever the meta
     /// status says: a parked status over a settled log never queues (that
     /// was the wedge), and an open card — undecided, or decided with no
@@ -800,6 +881,7 @@ mod tests {
             ts: 1,
             content: "write it".into(),
             queued: false,
+            skill_hints: Default::default(),
         });
         append(&SessionEntry::Assistant {
             id: "a1".into(),
@@ -833,6 +915,8 @@ mod tests {
             escalation: None,
             target_digest: None,
             trash_detail: None,
+            can_remember: false,
+            preview: None,
         });
         // An undecided card: queued under every status, "running" included.
         for status in [

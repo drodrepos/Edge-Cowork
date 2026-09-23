@@ -35,6 +35,7 @@ export type { SearchProviderConfig } from "./generated/SearchProviderConfig";
 export type { SessionEntry } from "./generated/SessionEntry";
 export type { SessionMeta } from "./generated/SessionMeta";
 export type { SessionStatus } from "./generated/SessionStatus";
+export type { SkillSummary } from "./generated/SkillSummary";
 export type { StepStatus } from "./generated/StepStatus";
 export type { StopReason } from "./generated/StopReason";
 export type { Thinking } from "./generated/Thinking";
@@ -173,4 +174,8 @@ export interface PendingApproval {
       and size, and the model's stated reason — computed when the card was
       made and carried by the log, so a restored card shows the same list. */
   trashDetail?: TrashDetail;
+  /** The exact text the call would write, when the engine composes it
+      (a skill save): shown whole, and carried by the log so a restored
+      card shows the same. */
+  preview?: string;
 }

@@ -190,6 +190,10 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* A reason, read in full rather than cut at the row's edge. */
+.ec-model__sub--wrap {
+  white-space: normal;
+}
 .ec-model__active {
   flex-shrink: 0;
   padding: 2px 8px;

@@ -13,5 +13,6 @@ pub mod protocol;
 pub mod provider;
 pub mod sandbox;
 pub mod search;
+pub mod skills;
 pub mod storage;
 pub mod tools;

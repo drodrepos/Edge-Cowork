@@ -13,6 +13,7 @@ use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::search::{HttpSearch, SearchKind};
+use edge_core::skills::{self, SkillSummary};
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::new_id;
 use edge_core::storage::profiles::Profile;
@@ -685,7 +686,7 @@ fn build_runtime(
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let events = events.unwrap_or(tx);
 
-    let mut registry = ToolRegistry::standard();
+    let mut registry = ToolRegistry::standard().with_skills(state.skills.clone());
     let provider = meta
         .search_provider_id
         .as_deref()
@@ -726,6 +727,7 @@ fn build_runtime(
             project_instructions,
             model_searches_web: model.searches_web,
             thinking: model.thinking,
+            skills: state.skills.clone(),
         },
         events,
     )?)
@@ -1043,6 +1045,40 @@ pub fn reveal_backups(state: State<'_, AppState>, session_id: String) -> AppResu
     let dir = state.root.session_dir(&session_id).join("backups");
     std::fs::create_dir_all(&dir).map_err(|e| AppError::Message(e.to_string()))?;
     tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| AppError::Message(e.to_string()))
+}
+
+// ----------------------------------------------------------------- skills
+
+#[tauri::command]
+pub async fn list_skills(state: State<'_, AppState>) -> AppResult<Vec<SkillSummary>> {
+    let dirs = state.skills.clone();
+    tokio::task::spawn_blocking(move || skills::listing(&dirs))
+        .await
+        .map_err(join_err)
+}
+
+/// "Duplicate to My Skills": the bundled skill's folder copied into the
+/// user's, where it can be edited and is used in its place.
+#[tauri::command]
+pub async fn duplicate_skill(
+    state: State<'_, AppState>,
+    name: String,
+) -> AppResult<Vec<SkillSummary>> {
+    let dirs = state.skills.clone();
+    tokio::task::spawn_blocking(move || {
+        skills::duplicate_bundled(&dirs, &name).map_err(AppError::Message)?;
+        Ok(skills::listing(&dirs))
+    })
+    .await
+    .map_err(join_err)?
+}
+
+/// Open the user's skills folder in Finder, making it first if needed.
+#[tauri::command]
+pub fn reveal_skills_folder(state: State<'_, AppState>) -> AppResult<()> {
+    let dir = &state.skills.user;
+    std::fs::create_dir_all(dir).map_err(|e| AppError::Message(e.to_string()))?;
+    tauri_plugin_opener::open_path(dir, None::<&str>).map_err(|e| AppError::Message(e.to_string()))
 }
 
 // ----------------------------------------------------------------- grants

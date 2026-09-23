@@ -197,6 +197,12 @@ pub enum SessionEntry {
         /// renders it as queued); replay treats it like any other user turn.
         #[serde(default)]
         queued: bool,
+        /// The skills whose keywords this message mentions, by name, as
+        /// the catalog stood when it was logged. Replay adds a note naming
+        /// them to the message the model reads; the transcript shows the
+        /// message as typed.
+        #[serde(default, skip_serializing_if = "SkillHints::is_empty")]
+        skill_hints: SkillHints,
     },
     Assistant {
         id: String,
@@ -256,6 +262,18 @@ pub enum SessionEntry {
         tool: String,
         summary: String,
         risk: RiskTier,
+        /// Whether this card offers "Always allow", as the engine decided
+        /// when it made the card ([`crate::permission::can_remember`]); a
+        /// card restored after a restart reads it here. Absent in older
+        /// logs, which reads as no offer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_remember: bool,
+        /// The exact text the call would write, when the tool can say it
+        /// ([`crate::tools::Tool::preview`]): the card shows it as it will be
+        /// saved, and a card restored after a restart shows the same.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        preview: Option<String>,
         /// Set when this card is the blast-radius pause: how many mutations
         /// a remembered rule had auto-approved this run before the gate
         /// stopped to check in. Absent on ordinary cards and in old logs.
@@ -357,6 +375,25 @@ impl SessionEntry {
             SessionEntry::User { id, .. } | SessionEntry::Assistant { id, .. } => Some(id),
             _ => None,
         }
+    }
+}
+
+/// The skills a user message calls for, by name, as the catalog stood
+/// when the message was logged.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub struct SkillHints {
+    /// Asked for by name: the message holds `/` and the skill's name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+    /// The message mentions the skill's keywords.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned: Vec<String>,
+}
+
+impl SkillHints {
+    pub fn is_empty(&self) -> bool {
+        self.named.is_empty() && self.mentioned.is_empty()
     }
 }
 
@@ -1650,6 +1687,7 @@ mod tests {
                     ts: 1,
                     content: "hello".into(),
                     queued: false,
+                    skill_hints: Default::default(),
                 },
             )
             .unwrap();
@@ -1732,6 +1770,7 @@ mod tests {
                 ts: 1,
                 content: "organize my folder".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
             SessionEntry::Assistant {
                 id: "a1".into(),
@@ -1768,6 +1807,8 @@ mod tests {
                 escalation: None,
                 target_digest: None,
                 trash_detail: None,
+                can_remember: false,
+                preview: None,
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),
@@ -1834,6 +1875,8 @@ mod tests {
                     capped: false,
                 }],
             }),
+            can_remember: false,
+            preview: None,
         };
         let line = serde_json::to_string(&entry).unwrap();
         assert!(
@@ -1878,6 +1921,7 @@ mod tests {
                     ts: 1,
                     content: content.to_string(),
                     queued: false,
+                    skill_hints: Default::default(),
                 },
             )
             .unwrap();
@@ -1933,6 +1977,7 @@ mod tests {
                 ts: 1,
                 content: "first".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -2102,6 +2147,7 @@ mod tests {
             ts: 10,
             content: "still here".into(),
             queued: false,
+            skill_hints: Default::default(),
         };
         s.append(&meta.id, &follow_up).unwrap();
 
@@ -2190,6 +2236,7 @@ mod tests {
             ts: 1,
             content: content.into(),
             queued: false,
+            skill_hints: Default::default(),
         }
     }
 
@@ -3064,6 +3111,7 @@ mod tests {
                 ts: 5,
                 content: "also check the drafts".into(),
                 queued: true,
+                skill_hints: Default::default(),
             },
         );
         for e in entries.into_iter().take(6) {
@@ -3112,6 +3160,7 @@ mod tests {
                 ts: 2,
                 content: "also a title".into(),
                 queued: true,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -3170,6 +3219,7 @@ mod tests {
                 ts: 2,
                 content: "also a title".into(),
                 queued: true,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -3237,6 +3287,7 @@ mod tests {
                     ts: 3,
                     content: text.into(),
                     queued: false,
+                    skill_hints: Default::default(),
                 },
             )
             .unwrap();
@@ -3331,6 +3382,7 @@ mod tests {
                 ts: 5,
                 content: "hold on".into(),
                 queued: true,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();
@@ -3372,6 +3424,7 @@ mod tests {
                 ts: 9,
                 content: "keep going".into(),
                 queued: false,
+                skill_hints: Default::default(),
             },
         )
         .unwrap();

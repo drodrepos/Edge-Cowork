@@ -26,6 +26,10 @@ answersThrough?: string, } | { "type": "textDelta", delta: string, } | { "type":
  */
 tier?: RiskTier, } | { "type": "fileChanged", changed: Array<string>, version: number, } | { "type": "permissionRequest", requestId: string, callId: string, tool: string, tier: RiskTier, summary: string, args: unknown, destructive: boolean, canRemember: boolean, 
 /**
+ * The exact text the call would write, when the tool can say it.
+ */
+preview?: string, 
+/**
  * Set when this is the blast-radius pause card: mutations a
  * remembered rule auto-approved this run before the gate stopped
  * to check in.

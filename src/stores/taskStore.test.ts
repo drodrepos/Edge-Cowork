@@ -1201,7 +1201,7 @@ describe("open", () => {
       transcript([
         { t: "user", id: "u1", ts: 1, content: "write it", queued: false },
         assistantWithCall("a1", "c1"),
-        approvalRequest("r1", "c1", "Write report.md"),
+        { ...approvalRequest("r1", "c1", "Write report.md"), can_remember: true },
       ]),
     );
 
@@ -1210,6 +1210,58 @@ describe("open", () => {
     expect(state.status).toBe("awaiting_approval");
     expect(state.pendingApproval?.requestId).toBe("r1");
     expect(state.pendingApproval?.canRemember).toBe(true);
+  });
+
+  it("restores a skill save card with the exact text the engine will write", async () => {
+    // The card shows the engine's composed file, header included, and a
+    // card restored after a restart shows the same.
+    const text = "---\nname: notes\ndescription: \"d\"\n---\n\nBody\n";
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([
+        { t: "user", id: "u1", ts: 1, content: "save it", queued: false },
+        {
+          ...assistantWithCall("a1", "c1"),
+          tool_calls: [{ id: "c1", name: "save_skill", arguments: {} }],
+        },
+        {
+          ...approvalRequest("r1", "c1", "Save a new skill: notes"),
+          tool: "save_skill",
+          preview: text,
+        },
+      ]),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().pendingApproval?.preview).toBe(text);
+  });
+
+  it("offers Always allow on a restored card only when the engine wrote that it does", async () => {
+    // The engine decides, when it makes the card, whether "Always allow"
+    // is offered, and writes the answer on the card's log entry. A
+    // restored card reads it there: a skill save is an ordinary write
+    // tier yet never offers it, and a line from before the field existed
+    // offers nothing.
+    for (const [tool, written, offers] of [
+      ["save_skill", false, false],
+      ["write_file", undefined, false],
+      ["write_file", true, true],
+    ] as const) {
+      (api.getTranscript as Mock).mockResolvedValue(
+        transcript([
+          { t: "user", id: "u1", ts: 1, content: "go", queued: false },
+          {
+            ...assistantWithCall("a1", "c1"),
+            tool_calls: [{ id: "c1", name: tool, arguments: {} }],
+          },
+          {
+            ...approvalRequest("r1", "c1", "Save or write"),
+            tool,
+            ...(written === undefined ? {} : { can_remember: written }),
+          },
+        ]),
+      );
+      await useTaskStore.getState().open("A");
+      expect(useTaskStore.getState().pendingApproval?.canRemember).toBe(offers);
+    }
   });
 
   it("restores a parked escalation card with its boundary", async () => {
