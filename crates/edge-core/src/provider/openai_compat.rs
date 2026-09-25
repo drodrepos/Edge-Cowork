@@ -20,6 +20,20 @@ use crate::provider::accumulator::{DeltaToolCall, ToolCallAccumulator};
 use crate::provider::think_tags::{Piece, ThinkTags};
 use crate::provider::{EventStream, Provider, ProviderError};
 
+/// A base URL as requests use it: spaces and trailing slashes gone, and a
+/// pasted `/chat/completions` taken off, since the request adds it.
+pub fn base_url(input: &str) -> String {
+    let mut url = input.trim().trim_end_matches('/');
+    const ENDPOINT: &str = "/chat/completions";
+    if url.len() >= ENDPOINT.len()
+        && url.is_char_boundary(url.len() - ENDPOINT.len())
+        && url[url.len() - ENDPOINT.len()..].eq_ignore_ascii_case(ENDPOINT)
+    {
+        url = url[..url.len() - ENDPOINT.len()].trim_end_matches('/');
+    }
+    url.to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct OpenAiCompat {
     /// Base URL including the version segment, e.g. `http://127.0.0.1:11434/v1`.
@@ -30,10 +44,7 @@ pub struct OpenAiCompat {
 
 impl OpenAiCompat {
     pub fn new(base_url: impl Into<String>, api_key: Option<String>) -> Self {
-        let mut base_url = base_url.into();
-        while base_url.ends_with('/') {
-            base_url.pop();
-        }
+        let base_url = self::base_url(&base_url.into());
         // Connect and response-header timeouts only; no total timeout, since
         // a long generation is normal. A local runtime loading a large model
         // can take a while to answer, hence the generous header budget.
@@ -323,9 +334,13 @@ impl Provider for OpenAiCompat {
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
-            return Err(ProviderError::Api {
-                status: status.as_u16(),
-                body,
+            return Err(match status.as_u16() {
+                status @ (401 | 403) => ProviderError::Refused {
+                    status,
+                    key_sent: self.api_key.is_some(),
+                    body,
+                },
+                status => ProviderError::Api { status, body },
             });
         }
 
@@ -376,5 +391,35 @@ impl Provider for OpenAiCompat {
         });
 
         Ok(Box::pin(stream))
+    }
+}
+
+#[cfg(test)]
+mod base_url_tests {
+    use super::base_url;
+
+    #[test]
+    fn a_pasted_request_address_keeps_only_its_base() {
+        // The first cloud-model run (2026-09-24): the settings field's hint
+        // never said the app adds /chat/completions, and a pasted full
+        // address doubles it.
+        for given in [
+            "https://openrouter.ai/api/v1",
+            "https://openrouter.ai/api/v1/",
+            " https://openrouter.ai/api/v1/chat/completions ",
+            "https://openrouter.ai/api/v1/chat/completions/",
+            "https://openrouter.ai/api/v1/Chat/Completions",
+        ] {
+            assert_eq!(base_url(given), "https://openrouter.ai/api/v1", "{given:?}");
+        }
+        assert_eq!(
+            base_url("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            base_url("https://example.com/completions"),
+            "https://example.com/completions"
+        );
+        assert_eq!(base_url("/chat/completions"), "");
     }
 }

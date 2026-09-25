@@ -172,6 +172,8 @@ pub struct AppState {
     /// A task a notification click asked for before the frontend booted.
     pending_open: Mutex<Option<String>>,
     booted: AtomicBool,
+    /// The window that builds new files, set once at setup.
+    docengine: std::sync::OnceLock<Arc<dyn edge_core::docengine::DocEngine>>,
 }
 
 impl AppState {
@@ -233,6 +235,7 @@ impl AppState {
             waiting: Mutex::new(HashSet::new()),
             pending_open: Mutex::new(None),
             booted: AtomicBool::new(false),
+            docengine: std::sync::OnceLock::new(),
             root,
         })
     }
@@ -270,6 +273,14 @@ impl AppState {
             *guard = candidate;
         }
         Ok(out)
+    }
+
+    pub fn set_docengine(&self, engine: Arc<dyn edge_core::docengine::DocEngine>) {
+        let _ = self.docengine.set(engine);
+    }
+
+    pub fn docengine(&self) -> Option<Arc<dyn edge_core::docengine::DocEngine>> {
+        self.docengine.get().cloned()
     }
 
     pub fn settings(&self) -> AppResult<AppSettings> {
@@ -585,6 +596,7 @@ mod tests {
             waiting: Mutex::new(HashSet::new()),
             pending_open: Mutex::new(None),
             booted: AtomicBool::new(false),
+            docengine: std::sync::OnceLock::new(),
             root,
         }
     }

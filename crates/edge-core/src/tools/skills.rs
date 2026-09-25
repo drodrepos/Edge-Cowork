@@ -230,6 +230,9 @@ impl Tool for SaveSkill {
     fn preview(&self, args: &Value) -> Option<String> {
         self.text(args).ok()
     }
+    async fn check(&self, args: &Value, _ctx: &ToolCtx) -> Result<(), ToolError> {
+        self.text(args).map(|_| ())
+    }
     fn summarize(&self, args: &Value) -> String {
         let Some(name) = opt_str(args, "name").filter(|n| skills::check_name(n).is_ok()) else {
             return "Save a skill".into();

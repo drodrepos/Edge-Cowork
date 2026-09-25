@@ -8347,3 +8347,289 @@ async fn an_ordinary_write_card_records_that_it_offers_always_allow() {
         }
     )));
 }
+
+/// Hands back the golden workbook the builder made from the budget spec.
+struct GoldenEngine(Vec<u8>);
+
+#[async_trait::async_trait]
+impl edge_core::docengine::DocEngine for GoldenEngine {
+    async fn xlsx_create(&self, _spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Spreadsheets end to end: a workbook is created on one card and edited
+/// on another, the edit's card lists the cell changes and a restored card
+/// shows the same, and the task's changed-file list — rebuilt from the
+/// log as a reopened task does — names the file once.
+#[tokio::test]
+async fn a_spreadsheet_is_created_then_edited_each_on_its_own_card() {
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/xlsx");
+    let mut args: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(golden.join("budget.args.json")).unwrap())
+            .unwrap();
+    let bytes = std::fs::read(golden.join("budget.xlsx")).unwrap();
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut h = Harness::start_scripted(mode, |g| {
+        let path = g.join("budget.xlsx");
+        args["path"] = json!(path.to_string_lossy());
+        vec![
+            MockTurn::tool_call("c1", "create_xlsx", &args),
+            MockTurn::tool_call(
+                "c2",
+                "edit_xlsx",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "changes": [{"sheet": "Budget", "cell": "C2", "expect": 1850, "value": 1900}]
+                }),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let path = h.grant_path("budget.xlsx");
+    let registry = Arc::new(ToolRegistry::standard().with_docengine(Arc::new(GoldenEngine(bytes))));
+    let config = RuntimeConfig {
+        model: "mock-model".into(),
+        ..Default::default()
+    };
+    h.reload_config(mode, registry.clone(), config.clone());
+
+    h.rt.send_message("Make me a budget spreadsheet.").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let cards = |h: &Harness| {
+        h.entries()
+            .iter()
+            .filter_map(|e| match e {
+                SessionEntry::ApprovalRequest {
+                    tool,
+                    summary,
+                    preview,
+                    ..
+                } => Some((tool.clone(), summary.clone(), preview.clone())),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        cards(&h),
+        [(
+            "create_xlsx".to_string(),
+            "Create budget.xlsx".to_string(),
+            None
+        )]
+    );
+    assert!(!Path::new(&path).exists());
+
+    h.reload_config(mode, registry.clone(), config.clone());
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(h.tool_status("c1"), ToolResultStatus::Ok);
+    assert!(Path::new(&path).exists());
+    let edit_card = format!("{path}\n\nBudget!C2: 1850 → 1900");
+    let shown = h.drain_events().into_iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            tool,
+            preview: Some(preview),
+            ..
+        } if tool == "edit_xlsx" => Some(preview),
+        _ => None,
+    });
+    assert_eq!(shown.as_deref(), Some(edit_card.as_str()));
+    assert_eq!(cards(&h)[1].2.as_deref(), Some(edit_card.as_str()));
+
+    h.reload_config(mode, registry, config);
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(h.tool_status("c2"), ToolResultStatus::Ok);
+    assert!(h.tool_result("c2").contains("\"applied\":1"));
+
+    let (changed, _) = edge_core::agent::changes::from_log(&h.entries(), &ToolRegistry::standard());
+    assert_eq!(changed, [path]);
+}
+
+/// Check 8's run (2026-09-24): the model's first create_xlsx arguments
+/// were garbled — a row ended inside a formula string — and each refused
+/// call had cost the user an approval. A call its tool can already tell
+/// will fail is refused before any card, with the tool's own reasons; the
+/// corrected call is asked about as usual. The same holds for an edit
+/// whose `expect` no longer matches and a skill save with an unusable
+/// name.
+#[tokio::test]
+async fn a_call_that_cannot_run_is_refused_before_its_card() {
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/xlsx");
+    let mut good: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(golden.join("budget.args.json")).unwrap())
+            .unwrap();
+    let bytes = std::fs::read(golden.join("budget.xlsx")).unwrap();
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut h = Harness::start_scripted(mode, |g| {
+        let path = g.join("budget-cloud.xlsx");
+        good["path"] = json!(path.to_string_lossy());
+        let garbled = json!({
+            "path": path.to_string_lossy(),
+            "sheets": [{"name": "Monthly Budget", "rows": [
+                ["Category", "Monthly Amount", "Share of Total"],
+                ["Phone", 80, "=IFERROR(B6/$B$7,0)],["]
+            ]}]
+        });
+        vec![
+            MockTurn::tool_call("c1", "create_xlsx", &garbled),
+            MockTurn::tool_call("c2", "create_xlsx", &good),
+            MockTurn::tool_call(
+                "c3",
+                "edit_xlsx",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "changes": [{"sheet": "Budget", "cell": "C2", "expect": 9999, "value": 1}]
+                }),
+            ),
+            MockTurn::tool_call(
+                "c4",
+                "save_skill",
+                &json!({"name": "Not A Name", "description": "x", "body": "y"}),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let path = h.grant_path("budget-cloud.xlsx");
+    let registry = Arc::new(
+        ToolRegistry::standard()
+            .with_docengine(Arc::new(GoldenEngine(bytes)))
+            .with_skills(edge_core::skills::SkillDirs {
+                bundled: None,
+                user: h._data.path().join("skills"),
+            }),
+    );
+    let config = RuntimeConfig {
+        model: "mock-model".into(),
+        ..Default::default()
+    };
+    h.reload_config(mode, registry.clone(), config.clone());
+
+    h.rt.send_message("Make me a budget spreadsheet.").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(h.tool_status("c1"), ToolResultStatus::Error);
+    assert!(
+        h.tool_result("c1")
+            .contains("the character ']' has no meaning in a formula"),
+        "{}",
+        h.tool_result("c1")
+    );
+    let cards = |h: &Harness| {
+        h.entries()
+            .iter()
+            .filter_map(|e| match e {
+                SessionEntry::ApprovalRequest { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        cards(&h),
+        ["c2"],
+        "only the call that can run is asked about"
+    );
+    let events = h.drain_events();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::ToolFinished { call_id, status: ToolResultStatus::Error, .. } if call_id == "c1"
+        )),
+        "the refused call shows as a failed action"
+    );
+
+    h.reload_config(mode, registry, config);
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert!(Path::new(&path).exists());
+    assert_eq!(cards(&h), ["c2"], "the edit and the save asked nothing");
+    assert!(
+        h.tool_result("c3")
+            .contains("does not hold what you expected"),
+        "{}",
+        h.tool_result("c3")
+    );
+    assert_eq!(h.tool_status("c4"), ToolResultStatus::Error);
+    assert!(!h._data.path().join("skills/Not A Name").exists());
+}
+
+/// The reviewer's case: the Keychain refuses the model's key while a card
+/// waits. The card is still answered — the decision is recorded first —
+/// and the key's reason is shown when the run then calls the model.
+#[tokio::test]
+async fn a_card_is_answered_while_the_models_key_cannot_be_read() {
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut h = Harness::start_scripted(mode, |g| {
+        vec![MockTurn::tool_call(
+            "c1",
+            "write_file",
+            &json!({"path": g.join("a.txt").to_string_lossy(), "content": "x"}),
+        )]
+    })
+    .await;
+    h.rt.send_message("write it").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+
+    let reason = "The API key for Cloud could not be read from your keychain (denied).";
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut rt = SessionRuntime::load(
+        &h.session_id,
+        h.store.clone(),
+        Arc::new(edge_core::provider::Unavailable(reason.into())),
+        Arc::new(ToolRegistry::standard()),
+        ToolCtx {
+            guard: PathGuard::new([h.grant.path().to_path_buf()]).unwrap(),
+            trasher: Arc::new(GraveyardTrasher(h._graveyard.path().to_path_buf())),
+            backup: Arc::new(BackupStore::new(
+                h.store.data_root().session_dir(&h.session_id),
+                vec![h.grant.path().to_path_buf()],
+            )),
+            tmp_dir: h.store.data_root().tmp_dir(),
+            pdf: Arc::new(edge_core::office::pdf::NoPdf),
+        },
+        PermissionGate::new(mode),
+        RuntimeConfig {
+            model: "mock-model".into(),
+            ..Default::default()
+        },
+        tx,
+    )
+    .expect("a runtime whose model is unavailable still loads");
+    assert_eq!(
+        rt.resolve_approval(None, false, None, false).await.unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(h.tool_status("c1"), ToolResultStatus::Denied);
+    assert!(!h.grant.path().join("a.txt").exists());
+
+    let mut shown = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let AgentEvent::Error { message, .. } = event {
+            shown.push(message);
+        }
+    }
+    assert_eq!(shown, [reason], "the run's error banner carries the reason");
+}

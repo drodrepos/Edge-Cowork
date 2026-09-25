@@ -4,6 +4,7 @@
 
 mod appearance;
 mod commands;
+mod docengine;
 mod notify;
 mod pdf;
 mod state;
@@ -25,10 +26,21 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let state = AppState::bootstrap(app.handle())?;
+            let engine = std::sync::Arc::new(docengine::WindowEngine::new(app.handle().clone()));
+            state.set_docengine(engine.clone());
+            app.manage(engine);
             appearance::apply(app.handle(), state.appearance()?);
             notify::install(app.handle(), state.settings()?.notifications);
             app.manage(state);
             Ok(())
+        })
+        // Closing the main window quits the app. Tauri quits when its last
+        // window closes, and the document engine's hidden window would
+        // otherwise outlive it, or be opened again by a run in flight.
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+                window.app_handle().exit(0);
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
@@ -78,6 +90,9 @@ pub fn run() {
             commands::set_search_provider,
             commands::detect_local_servers,
             commands::add_custom_endpoint,
+            docengine::docengine_ready,
+            docengine::docengine_reply,
+            docengine::docengine_fail,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Edge Cowork");

@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "docengine",
+  "description": "The document engine's hidden window: it may listen for its requests and answer them, and nothing else.",
+  "windows": [
+    "docengine"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-docengine-ready",
+    "allow-docengine-reply",
+    "allow-docengine-fail"
+  ]
+}

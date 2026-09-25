@@ -2354,6 +2354,8 @@ mod tests {
             vec![
                 "read_file",
                 "read_document",
+                "create_xlsx",
+                "edit_xlsx",
                 "write_file",
                 "edit_file",
                 "list_dir",
@@ -2366,7 +2368,7 @@ mod tests {
                 "update_plan"
             ]
         );
-        assert_eq!(r.defs().len(), 12);
+        assert_eq!(r.defs().len(), 14);
         assert!(r.get("read_file").is_some());
         assert!(r.get("nonexistent").is_none());
     }

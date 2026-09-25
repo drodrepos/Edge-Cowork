@@ -1068,12 +1068,25 @@ impl SessionRuntime {
             // read. Refuse it when that picture may predate the user's own
             // edits, BEFORE the card: there is nothing to approve, since
             // the write will not run.
+            // A call the tool can already tell will fail is refused here,
+            // with the tool's own reasons: a card for it would ask the user
+            // to approve something that cannot run.
+            if let Err(e) = tool.check(&call.arguments, &self.ctx).await {
+                self.refuse_call(
+                    &call,
+                    tool.summarize(&call.arguments),
+                    e.to_result_value(),
+                    Some(tool.tier()),
+                )?;
+                continue;
+            }
+
             let target = self.check_target(tool.as_ref(), &call, None).await?;
             if let Some(message) = target.refusal {
                 self.refuse_call(
                     &call,
                     tool.summarize(&call.arguments),
-                    message,
+                    json!({"error": {"type": STALE_OVERWRITE, "message": message}}),
                     Some(tool.tier()),
                 )?;
                 continue;
@@ -1227,7 +1240,7 @@ impl SessionRuntime {
         &mut self,
         call: &ToolCall,
         summary: String,
-        message: String,
+        result: Value,
         tier: Option<RiskTier>,
     ) -> Result<(), RuntimeError> {
         self.emit(AgentEvent::ToolStarted {
@@ -1235,12 +1248,7 @@ impl SessionRuntime {
             tool: call.name.clone(),
             summary: summary.clone(),
         });
-        self.record_tool_result(
-            &call.id,
-            &call.name,
-            ToolResultStatus::Error,
-            json!({"error": {"type": STALE_OVERWRITE, "message": message}}),
-        )?;
+        self.record_tool_result(&call.id, &call.name, ToolResultStatus::Error, result)?;
         self.emit(AgentEvent::ToolFinished {
             call_id: call.id.clone(),
             status: ToolResultStatus::Error,
@@ -2218,7 +2226,12 @@ impl SessionRuntime {
                     .as_ref()
                     .map_or_else(|| call.name.clone(), |t| t.summarize(&call.arguments));
                 let tier = tool.as_ref().map(|t| t.tier());
-                self.refuse_call(&call, summary, message, tier)?;
+                self.refuse_call(
+                    &call,
+                    summary,
+                    json!({"error": {"type": STALE_OVERWRITE, "message": message}}),
+                    tier,
+                )?;
                 let outcome = self.dispatch_calls(remaining).await?;
                 return self.carry_on(outcome).await;
             }

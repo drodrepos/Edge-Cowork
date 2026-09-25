@@ -1,6 +1,7 @@
 //! Reading the documents knowledge workers keep: Word, Excel, and
-//! PowerPoint packages, PDFs, and delimited text. Reading only; nothing
-//! here writes a file.
+//! PowerPoint packages, PDFs, and delimited text, and the targeted changes
+//! the edit tools make to a package. Nothing here writes a file; a
+//! changed package comes back as bytes for the tool to write.
 //!
 //! Every file here may have come from anywhere, so the openers bound what
 //! they take in: a package over [`MAX_ARCHIVE_BYTES`] is refused before it
@@ -11,13 +12,15 @@
 
 pub mod delimited;
 pub mod docx;
+pub mod formula;
 pub mod pdf;
 pub mod pptx;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod xlsx;
+pub mod xlsx_edit;
 
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -164,6 +167,10 @@ pub fn sniff(head: &[u8]) -> Sniff {
     }
 }
 
+/// Parts to replace (`Some`) or leave out (`None`) when a package is
+/// rewritten, by name.
+pub type PartChanges = Vec<(String, Option<Vec<u8>>)>;
+
 /// An Office package: a zip archive of XML parts. Opened once, parts
 /// read on demand within the caps.
 pub struct Package {
@@ -264,6 +271,48 @@ impl Package {
         let text = String::from_utf8(bytes)
             .map_err(|_| OfficeError::Unreadable(format!("the part {name} is not UTF-8")))?;
         Ok(Some(text))
+    }
+
+    /// A copy of the package with `changes` applied: a part named there is
+    /// replaced by the bytes given, or left out for `None`; a named part
+    /// the package lacks is added at the end. Every other part is copied
+    /// as stored, compressed bytes and all, in its place.
+    pub fn rewrite(
+        &mut self,
+        changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<Vec<u8>, OfficeError> {
+        let written =
+            |e: std::io::Error| OfficeError::Unreadable(format!("could not be written ({e})"));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut used = vec![false; changes.len()];
+        for i in 0..self.archive.len() {
+            self.deadline.check()?;
+            let entry = self.archive.by_index(i)?;
+            let name = entry.name().to_string();
+            match changes
+                .iter()
+                .position(|(n, _)| n.eq_ignore_ascii_case(&name))
+            {
+                Some(k) => {
+                    used[k] = true;
+                    drop(entry);
+                    if let Some(bytes) = &changes[k].1 {
+                        out.start_file(name, options)?;
+                        out.write_all(bytes).map_err(written)?;
+                    }
+                }
+                None => out.raw_copy_file(entry)?,
+            }
+        }
+        for ((name, bytes), used) in changes.iter().zip(used) {
+            if let (false, Some(bytes)) = (used, bytes) {
+                out.start_file(name.as_str(), options)?;
+                out.write_all(bytes).map_err(written)?;
+            }
+        }
+        Ok(out.finish()?.into_inner())
     }
 
     /// The main document part and which kind of document it is, following

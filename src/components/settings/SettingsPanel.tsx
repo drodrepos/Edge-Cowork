@@ -395,7 +395,7 @@ function ModelEditor({
 
       <Field
         label="Base URL"
-        hint="The address of an OpenAI-compatible endpoint, including the version path — for example https://example.com/v1"
+        hint="The address your provider gives for its API, up to and including the version, such as https://api.example.com/v1. Leave off /chat/completions; the app adds it."
       >
         <input
           className="ec-input mono"
@@ -507,9 +507,11 @@ function ModelEditor({
         <span className="ec-check__text">
           <span>This model searches the web on its own</span>
           <span className="ec-field__hint">
-            For services that retrieve web content server-side. While this model
-            is in use, the composer's search chip reads “included with model”
-            and Edge Cowork's own web search is not offered.
+            Only for services that search the web on every request by
+            themselves. If yours searches only when asked, leave this off and
+            add a search provider in Settings › Web Search. While this is on,
+            the composer's search chip reads “included with model” and Edge
+            Cowork's own web search is not offered.
           </span>
         </span>
       </label>

@@ -24,9 +24,13 @@ pub const GRID: &str = "Cells beyond Excel's grid (column XFD, row 1048576) were
 
 pub struct Workbook {
     pub sheets: Vec<SheetInfo>,
+    /// The workbook's defined names, for the formula checker.
+    pub names: Vec<String>,
     pub warnings: Warnings,
     shared: Vec<String>,
     styles: Vec<DateStyle>,
+    /// The book's own number formats, by id, as dates or not.
+    formats: HashMap<u32, DateStyle>,
     date1904: bool,
 }
 
@@ -78,7 +82,11 @@ pub struct Row {
 pub struct Cell {
     pub col: u32,
     pub reference: String,
+    /// What the cell shows: shared text resolved, dates as dates.
     pub value: String,
+    /// What the file stores, before any number format: a date's serial,
+    /// a time's fraction of a day.
+    pub stored: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,6 +125,15 @@ impl Workbook {
         let date1904 = child(root, "workbookPr")
             .and_then(|p| attr(p, "date1904"))
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let names = child(root, "definedNames")
+            .map(|list| {
+                children(list, "definedName")
+                    .filter_map(|n| attr(n, "name"))
+                    .filter(|n| !n.starts_with("_xlnm."))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut sheets = Vec::new();
         if let Some(list) = child(root, "sheets") {
             for (i, sheet) in children(list, "sheet").enumerate() {
@@ -157,15 +174,17 @@ impl Workbook {
             Some(text) => shared_strings(&text)?,
             None => Vec::new(),
         };
-        let styles = match pkg.part(&find("/styles", format!("{dir}/styles.xml")))? {
+        let (styles, formats) = match pkg.part(&find("/styles", format!("{dir}/styles.xml")))? {
             Some(text) => date_styles(&text)?,
-            None => Vec::new(),
+            None => (Vec::new(), HashMap::new()),
         };
         Ok(Self {
             sheets,
+            names,
             warnings,
             shared,
             styles,
+            formats,
             date1904,
         })
     }
@@ -195,6 +214,61 @@ impl Workbook {
         match self.read_sheet(pkg, info, part, warnings) {
             Err(OfficeError::TooLarge(detail)) => Ok(SheetRead::Skipped(detail)),
             other => other.map(SheetRead::Cells),
+        }
+    }
+
+    /// What a cell shows, as the reader gives it: shared and inline text
+    /// resolved, TRUE and FALSE, and a date where the cell's number format
+    /// shows one. The edit tool compares `expect` against the same text.
+    pub fn value_of(&self, c: Node) -> String {
+        let kind = attr(c, "t").unwrap_or("n");
+        let raw = child(c, "v").and_then(|v| v.text()).unwrap_or("");
+        match kind {
+            "s" => raw
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.shared.get(i).cloned())
+                .unwrap_or_default(),
+            "b" => match raw {
+                "1" => "TRUE".to_string(),
+                _ => "FALSE".to_string(),
+            },
+            "inlineStr" => child(c, "is").map(rich_text).unwrap_or_default(),
+            "str" | "e" => raw.to_string(),
+            _ => number_value(raw, self.style(c), self.date1904),
+        }
+    }
+
+    fn style(&self, c: Node) -> DateStyle {
+        attr(c, "s")
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|i| self.styles.get(i).copied())
+            .unwrap_or(DateStyle::No)
+    }
+
+    /// Whether the cell's number format shows a date.
+    pub fn shows_date(&self, c: Node) -> bool {
+        matches!(self.style(c), DateStyle::Date | DateStyle::DateTime)
+    }
+
+    /// Whether the number format with this id shows a date in this book.
+    pub fn format_shows_date(&self, id: u32) -> bool {
+        matches!(
+            self.formats
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| builtin_format(id)),
+            DateStyle::Date | DateStyle::DateTime
+        )
+    }
+
+    /// The serial a calendar date is stored as in this workbook.
+    pub fn date_serial(&self, y: i64, m: u32, d: u32) -> i64 {
+        let unix = days_from_civil(y, m, d);
+        if self.date1904 {
+            unix + UNIX_DAYS_TO_1904_SYSTEM
+        } else {
+            unix + UNIX_DAYS_TO_1900_SYSTEM
         }
     }
 
@@ -235,26 +309,7 @@ impl Workbook {
                         warnings.note(GRID);
                         continue;
                     }
-                    let kind = attr(c, "t").unwrap_or("n");
-                    let style = attr(c, "s")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        .and_then(|i| self.styles.get(i).copied())
-                        .unwrap_or(DateStyle::No);
-                    let raw = child(c, "v").and_then(|v| v.text()).unwrap_or("");
-                    let value = match kind {
-                        "s" => raw
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|i| self.shared.get(i).cloned())
-                            .unwrap_or_default(),
-                        "b" => match raw {
-                            "1" => "TRUE".to_string(),
-                            _ => "FALSE".to_string(),
-                        },
-                        "inlineStr" => child(c, "is").map(rich_text).unwrap_or_default(),
-                        "str" | "e" => raw.to_string(),
-                        _ => number_value(raw, style, self.date1904),
-                    };
+                    let value = self.value_of(c);
                     let has_formula = if let Some(f) = child(c, "f") {
                         let text = f.text().unwrap_or("").trim();
                         let shared = attr(f, "t") == Some("shared");
@@ -283,6 +338,10 @@ impl Workbook {
                             col,
                             reference,
                             value,
+                            stored: child(c, "v")
+                                .and_then(|v| v.text())
+                                .unwrap_or("")
+                                .to_string(),
                         });
                     }
                 }
@@ -292,6 +351,10 @@ impl Workbook {
                 }
             }
         }
+        // In row order whatever order the file wrote them in: paging and
+        // "shown from its first filled row" both read the first row as
+        // the lowest.
+        rows.sort_by_key(|row| row.r);
         resolve_shared(&mut rows);
         Ok(Sheet {
             name: info.name.clone(),
@@ -375,7 +438,9 @@ fn rich_text(node: Node) -> String {
 
 /// Per cell style index: does its number format show a date, a time, or
 /// both.
-fn date_styles(text: &str) -> Result<Vec<DateStyle>, OfficeError> {
+type StyleTables = (Vec<DateStyle>, HashMap<u32, DateStyle>);
+
+fn date_styles(text: &str) -> Result<StyleTables, OfficeError> {
     let doc = parse_xml(text)?;
     let root = doc.root_element();
     let custom: HashMap<u32, DateStyle> = child(root, "numFmts")
@@ -388,10 +453,15 @@ fn date_styles(text: &str) -> Result<Vec<DateStyle>, OfficeError> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(child(root, "cellXfs")
+    let styles = child(root, "cellXfs")
         .map(|xfs| {
             children(xfs, "xf")
                 .map(|xf| {
+                    // A style that says not to apply its number format
+                    // shows none.
+                    if matches!(attr(xf, "applyNumberFormat"), Some("0" | "false")) {
+                        return DateStyle::No;
+                    }
                     let id: u32 = attr(xf, "numFmtId")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0);
@@ -402,7 +472,13 @@ fn date_styles(text: &str) -> Result<Vec<DateStyle>, OfficeError> {
                 })
                 .collect()
         })
-        .unwrap_or_default())
+        .unwrap_or_default();
+    Ok((styles, custom))
+}
+
+/// Whether a number format code shows a date.
+pub fn code_shows_date(code: &str) -> bool {
+    matches!(classify_format(code), DateStyle::Date | DateStyle::DateTime)
 }
 
 fn builtin_format(id: u32) -> DateStyle {
@@ -508,6 +584,17 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// A calendar date to days since 1970-01-01 (proleptic Gregorian).
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = (u64::from(m) + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
 }
 
 /// "B12" → (2, 12).

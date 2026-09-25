@@ -34,9 +34,6 @@ const MIN_MAX_CHARS: usize = 1_000;
 const MAX_MAX_CHARS: usize = 200_000;
 /// How much of a paragraph the index quotes, to name it by.
 const OPENING_CHARS: usize = 60;
-/// What an index entry grows by when marked cut: the `"cut": true`
-/// field, charged for every piece that carries an entry.
-const CUT_FIELD_CHARS: usize = 11;
 /// How much of a lead (a header row, a heading) is shown when the lead
 /// alone is longer than the largest cap: enough to see what it is,
 /// little enough that what it leads still follows.
@@ -88,7 +85,7 @@ impl Tool for ReadDocument {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. An index entry marked cut shows less than all of its item in this reply. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
+            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Every index entry carries `cut`: true means this reply shows less than all of its item. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
@@ -351,12 +348,7 @@ impl<'r> Reply<'r> {
         } else {
             piece.sep
         };
-        let mark = if piece.entry_cost > 0 {
-            CUT_FIELD_CHARS
-        } else {
-            0
-        };
-        let cost = chars(sep) + chars(&piece.text) + piece.entry_cost + mark;
+        let cost = chars(sep) + chars(&piece.text) + piece.entry_cost;
         if self.used + cost <= self.limit {
             self.content.push_str(sep);
             self.content.push_str(&piece.text);
@@ -371,7 +363,7 @@ impl<'r> Reply<'r> {
         }
         // At the start: this piece lands, at least in part.
         let needed = self.used + cost;
-        let reserved = self.used + chars(sep) + piece.entry_cost + mark;
+        let reserved = self.used + chars(sep) + piece.entry_cost + chars(CUT_MARK);
         let mut room = self.limit.saturating_sub(reserved);
         // The cap a call needs to return this piece whole and as much
         // again, or the largest cap when even that is not enough. A lead
@@ -388,7 +380,7 @@ impl<'r> Reply<'r> {
         };
         // Say which it is: the piece alone is too long, or it does not
         // fit beside what leads it (a sheet list, a header row).
-        let alone = chars(&piece.text) + piece.entry_cost + mark;
+        let alone = chars(&piece.text) + piece.entry_cost;
         if let Some(cap) = larger_cap {
             self.warnings.note(if alone > self.limit {
                 format!(
@@ -463,7 +455,7 @@ fn read_office(request: &Request, deadline: Deadline) -> Result<Value, ToolError
 }
 
 fn paragraph_entry(p: &docx::Paragraph) -> Value {
-    let mut item = json!({"n": p.n, "starts": opening(&p.text)});
+    let mut item = json!({"n": p.n, "starts": opening(&p.text), "cut": false});
     if let Some(style) = &p.style {
         item["style"] = json!(style);
     }
@@ -476,7 +468,8 @@ fn paragraph_entry(p: &docx::Paragraph) -> Value {
     item
 }
 
-/// Mark an index entry as showing less than all of its item.
+/// Mark an index entry as showing less than all of its item. Every entry
+/// is made with `cut: false`, so what it is charged is what it carries.
 fn mark_cut(entry: &mut Value) {
     entry["cut"] = json!(true);
 }
@@ -486,6 +479,7 @@ fn table_entry(t: &docx::Table) -> Value {
         "n": t.n,
         "rows": t.rows.len(),
         "cols": t.rows.iter().map(Vec::len).max().unwrap_or(0),
+        "cut": false,
     })
 }
 
@@ -620,6 +614,7 @@ fn sheet_json(info: &SheetInfo, sheet: &Sheet) -> Value {
         "rows": sheet.max_row,
         "cols": sheet.max_col,
         "formulas": [],
+        "cut": false,
     })
 }
 
@@ -787,7 +782,7 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
 }
 
 fn slide_entry(slide: &crate::office::pptx::Slide) -> Value {
-    let mut v = json!({"n": slide.n, "hidden": slide.hidden, "has_notes": slide.notes.is_some()});
+    let mut v = json!({"n": slide.n, "hidden": slide.hidden, "has_notes": slide.notes.is_some(), "cut": false});
     if let Some(t) = &slide.title {
         v["title"] = json!(t);
     }
@@ -877,7 +872,7 @@ fn read_pdf(
         deadline.check().map_err(|e| failed(name, e))?;
         let text = doc.page_text(p - 1);
         any_text |= !text.trim().is_empty();
-        let entry = json!({"n": p, "chars": chars(&text)});
+        let entry = json!({"n": p, "chars": chars(&text), "cut": false});
         let outcome = reply.offer(Piece {
             position: position(p),
             text: format!("## Page {p}\n\n{}", text.trim()),
@@ -1024,26 +1019,27 @@ mod tests {
     }
 
     /// Everything that scales with the document, measured the way the
-    /// cap promises: the content plus every index array.
+    /// cap promises: the content plus every index entry and the comma
+    /// before it. An array's brackets are not charged to any entry.
     fn returned_chars(v: &Value) -> usize {
         let content = v["content"].as_str().map(chars).unwrap_or(0);
         let index: usize = v
             .as_object()
             .unwrap()
             .iter()
-            .filter(|(k, value)| {
-                *k != "continue" && *k != "warnings" && (value.is_array() || value.is_object())
+            .filter(|(k, value)| *k != "continue" && *k != "warnings" && value.is_array())
+            .map(|(_, value)| match value.as_array().map(Vec::len) {
+                Some(0) => 0,
+                _ => json_chars(value) - 1,
             })
-            .map(|(_, value)| json_chars(value))
             .sum();
         content + index
     }
 
-    /// The cap plus the slack every reply may carry: the cut mark and
-    /// the empty index arrays.
+    /// Every reply stays within the cap its call used, exactly.
     fn within(v: &Value, cap: usize) {
         let got = returned_chars(v);
-        assert!(got <= cap + 8, "{got} over a cap of {cap}");
+        assert!(got <= cap, "{got} over a cap of {cap}");
     }
 
     /// Follow `continue` to the end, collecting every result and the
@@ -1107,11 +1103,14 @@ mod tests {
         assert_eq!(
             v["paragraphs"],
             json!([
-                {"n": 1, "starts": "Report", "style": "heading 1", "heading": 1},
-                {"n": 3, "starts": "Body text."}
+                {"n": 1, "starts": "Report", "style": "heading 1", "heading": 1, "cut": false},
+                {"n": 3, "starts": "Body text.", "cut": false}
             ])
         );
-        assert_eq!(v["tables"], json!([{"n": 4, "rows": 2, "cols": 2}]));
+        assert_eq!(
+            v["tables"],
+            json!([{"n": 4, "rows": 2, "cols": 2, "cut": false}])
+        );
         assert_eq!(
             v["content"],
             "# Report\n\nBody text.\n\n| A | B |\n| --- | --- |\n| 1 | 2 |"
@@ -1465,7 +1464,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             by_number["sheets"],
-            json!([{"n": 2, "name": "Empty", "hidden": false, "rows": 0, "cols": 0, "formulas": []}])
+            json!([{"n": 2, "name": "Empty", "hidden": false, "rows": 0, "cols": 0, "formulas": [], "cut": false}])
         );
 
         let err = run(
@@ -1500,7 +1499,7 @@ mod tests {
         .unwrap();
         assert_eq!(cut["truncated"], true);
         assert_eq!(cut["sheets"][0]["cut"], true);
-        assert!(all["sheets"][0].get("cut").is_none());
+        assert_eq!(all["sheets"][0]["cut"], false);
         let stopped_at = cut["continue"]["from"].as_u64().unwrap();
         assert_eq!(cut["continue"]["sheet"], "Budget");
         assert!(cut["continue"].get("from_sheet").is_none());
@@ -1528,39 +1527,172 @@ mod tests {
     async fn the_cap_holds_on_every_page_at_every_cap() {
         // Every page of a paged table and a paged workbook stays within
         // the cap its call used, cut marks included, at caps that land
-        // the mark at every offset.
+        // the mark at every offset. One row in each is longer than every
+        // cap in the sweep, so each cap cuts, and every row still comes
+        // back whole exactly once across the pages (the tenth review).
         let grant = TempDir::new().unwrap();
+        let long = "L".repeat(1_100);
+        let cell = |text: &str| format!("<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
         let rows: String = (1..=120)
-            .map(|i| format!("<w:tr><w:tc><w:p><w:r><w:t>Row {i}</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value {i}</w:t></w:r></w:p></w:tc></w:tr>"))
+            .map(|i| {
+                let name = if i == 60 {
+                    long.clone()
+                } else {
+                    format!("Row {i}")
+                };
+                format!(
+                    "<w:tr>{}{}</w:tr>",
+                    cell(&name),
+                    cell(&format!("Value {i}"))
+                )
+            })
             .collect();
         let body = format!(
-            "<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Name</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Value</w:t></w:r></w:p></w:tc></w:tr>{rows}</w:tbl>"
+            "<w:tbl><w:tr>{}{}</w:tr>{rows}</w:tbl>",
+            cell("Name"),
+            cell("Value")
         );
         let docx = testkit::write(grant.path(), "sweep.docx", &testkit::docx(&body, &[]));
-        let sheet: String = (1..=80)
-            .map(|r| format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>Item {r}</t></is></c><c r="B{r}"><f>A{r}*2</f><v>{}</v></c></row>"#, r * 2))
-            .collect();
+        let sheet = |label: &str| -> String {
+            (1..=80)
+                .map(|r| {
+                    let text = if r == 40 { long.clone() } else { format!("{label} {r}") };
+                    format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>{text}</t></is></c><c r="B{r}"><f>A{r}*2</f><v>{}</v></c></row>"#, r * 2)
+                })
+                .collect()
+        };
         let xlsx = testkit::write(
             grant.path(),
             "sweep.xlsx",
-            &testkit::xlsx(&[("Budget", &sheet), ("Notes", &sheet)], None, None),
+            &testkit::xlsx(
+                &[("Budget", &sheet("Item")), ("Notes", &sheet("Note"))],
+                None,
+                None,
+            ),
         );
+        let once = |all: &str, line: &str| {
+            let seen = all.lines().filter(|l| *l == line).count();
+            assert_eq!(seen, 1, "{} seen {seen} times", char_prefix(line, 40));
+        };
         let tool = ReadDocument::default();
         let c = ctx(&grant);
         for cap in (1000..1040).step_by(8) {
-            read_all(
+            let (_, all) = read_all(
                 &tool,
                 &c,
                 json!({"path": docx.to_string_lossy(), "max_chars": cap}),
             )
             .await;
-            read_all(
+            for i in 1..=120 {
+                let name = if i == 60 {
+                    long.clone()
+                } else {
+                    format!("Row {i}")
+                };
+                once(&all, &format!("| {name} | Value {i} |"));
+            }
+            let (_, all) = read_all(
                 &tool,
                 &c,
                 json!({"path": xlsx.to_string_lossy(), "max_chars": cap}),
             )
             .await;
+            for label in ["Item", "Note"] {
+                for r in 1..=80 {
+                    let text = if r == 40 {
+                        long.clone()
+                    } else {
+                        format!("{label} {r}")
+                    };
+                    let line = format!("| {r} | {text} | {} |", r * 2);
+                    // The long row is the same on both sheets.
+                    if r == 40 {
+                        assert_eq!(all.lines().filter(|l| *l == line).count(), 2, "cap {cap}");
+                    } else {
+                        once(&all, &line);
+                    }
+                }
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn a_piece_that_fits_with_its_entry_lands_whole() {
+        // The tenth reviewer's paragraph: within eleven characters of the
+        // cap, it was charged for a `cut` key it could only carry if cut,
+        // and so was cut with a warning that it is longer than the cap.
+        let grant = TempDir::new().unwrap();
+        let cap = 1_000;
+        let entry = |text: &str| json!({"n": 1, "starts": opening(text), "cut": false});
+        let mut len = 900;
+        let text = loop {
+            let text = "t".repeat(len);
+            if chars(&text) + json_chars(&entry(&text)) + 1 == cap - 5 {
+                break text;
+            }
+            len += 1;
+        };
+        let body = format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
+        let path = testkit::write(grant.path(), "fits.docx", &testkit::docx(&body, &[]));
+        let v = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy(), "max_chars": cap}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(v["truncated"], false, "{}", v["warnings"]);
+        assert_eq!(v["content"], text);
+        assert_eq!(v["paragraphs"], json!([entry(&text)]));
+        assert_eq!(v["warnings"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn rows_written_out_of_order_are_read_in_row_order() {
+        // The tenth reviewer's sheet: rows in the XML as 3, 1, 2. Its
+        // first row was taken in document order, so a read from row 1
+        // said the sheet was cut and a read from row 2 skipped row 1's
+        // successor.
+        let grant = TempDir::new().unwrap();
+        let row = |r: u32| {
+            format!(r#"<row r="{r}"><c r="A{r}" t="inlineStr"><is><t>R{r}</t></is></c></row>"#)
+        };
+        let xml = format!("{}{}{}", row(3), row(1), row(2));
+        let path = testkit::write(
+            grant.path(),
+            "shuffled.xlsx",
+            &testkit::xlsx(&[("Data", &xml)], None, None),
+        );
+        let tool = ReadDocument::default();
+        let c = ctx(&grant);
+        let whole = run(&tool, &c, json!({"path": path.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(
+            whole["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("| 1 | R1 |\n| 2 | R2 |\n| 3 | R3 |"),
+            "{}",
+            whole["content"]
+        );
+        assert_eq!(whole["sheets"][0]["cut"], false);
+        let rest = run(
+            &tool,
+            &c,
+            json!({"path": path.to_string_lossy(), "from": 2}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            rest["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("|\n| 2 | R2 |\n| 3 | R3 |"),
+            "{}",
+            rest["content"]
+        );
+        assert_eq!(rest["sheets"][0]["cut"], true);
     }
 
     #[tokio::test]
@@ -1593,11 +1725,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(whole["sheets"][0]["name"], "Second");
-        assert!(
-            whole["sheets"][0].get("cut").is_none(),
-            "{}",
-            whole["sheets"][0]
-        );
+        assert_eq!(whole["sheets"][0]["cut"], false, "{}", whole["sheets"][0]);
         let partial = run(
             &tool,
             &c,
@@ -1650,7 +1778,7 @@ mod tests {
         assert_eq!(last_sheets[0]["cut"], true, "{}", last_sheets[0]);
         let notes = last_sheets.last().unwrap();
         assert_eq!(notes["name"], "Notes");
-        assert!(notes.get("cut").is_none(), "{notes}");
+        assert_eq!(notes["cut"], false, "{notes}");
         assert!(all.contains("| 200 | Line item 200 | 200 |"));
         assert!(all.contains("SALARIES SHEET SECRET"));
         assert!(all.contains("Notes here"));
@@ -1981,9 +2109,9 @@ mod tests {
         assert_eq!(
             all["slides"],
             json!([
-                {"n": 1, "hidden": false, "has_notes": false, "title": "One"},
-                {"n": 2, "hidden": false, "has_notes": true, "title": "Two"},
-                {"n": 3, "hidden": false, "has_notes": false, "title": "Three"}
+                {"n": 1, "hidden": false, "has_notes": false, "title": "One", "cut": false},
+                {"n": 2, "hidden": false, "has_notes": true, "title": "Two", "cut": false},
+                {"n": 3, "hidden": false, "has_notes": false, "title": "Three", "cut": false}
             ])
         );
         assert_eq!(
@@ -2030,7 +2158,7 @@ mod tests {
         assert_eq!(all["page_count"], 2);
         assert_eq!(
             all["pages"],
-            json!([{"n": 1, "chars": 13}, {"n": 2, "chars": 13}])
+            json!([{"n": 1, "chars": 13, "cut": false}, {"n": 2, "chars": 13, "cut": false}])
         );
         assert_eq!(
             all["content"],

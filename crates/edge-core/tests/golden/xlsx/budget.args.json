@@ -1,0 +1,35 @@
+{
+  "sheets": [
+    {
+      "name": "Budget",
+      "rows": [
+        ["Item", "Category", "Monthly", "Yearly", "Due"],
+        ["Rent", "Housing", 1850, "=C2*12", "2026-01-01"],
+        ["Groceries", "Food", 620.5, "=C3*12", null],
+        ["Transit", "Travel", 95, "=C4*12", "2026-01-15"],
+        ["Phone", "Utilities", 45.99, "=C5*12", null],
+        ["Total", null, "=SUM(C2:C5)", "=SUM(D2:D5)", null],
+        ["Share of rent", null, "=IFERROR(C2/C6,0)", null, null]
+      ],
+      "column_widths": [18, 14, 12, 12, 12],
+      "number_formats": {"C:D": "#,##0.00", "E": "yyyy-mm-dd"},
+      "bold_rows": [1, 6],
+      "freeze_rows": 1
+    },
+    {
+      "name": "Summary 2026",
+      "rows": [
+        ["Monthly total", "=Budget!C6"],
+        ["Largest item", "=MAX(Budget!C2:C5)"],
+        ["Items over 100", "=COUNTIF(Budget!C2:C5,\">100\")"],
+        ["Rent share", "=ROUND(Budget!C7*100,1)&\"%\""],
+        ["Constant check", "=SUM({1,2,3})"],
+        ["Reviewed", true]
+      ],
+      "column_widths": [20, 14],
+      "number_formats": {},
+      "bold_rows": [],
+      "freeze_rows": 0
+    }
+  ]
+}

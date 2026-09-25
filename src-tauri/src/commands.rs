@@ -632,10 +632,20 @@ fn build_runtime(
         AppError::Message("No model is configured yet. Add one in Settings.".into())
     })?;
 
-    let api_key = if model.has_api_key {
-        state.secrets.get(&model_account(&model.id)).ok()
+    // A key that cannot be read stops the run at its first model call, not
+    // here: approvals and answers build this runtime too, and a card must
+    // stay answerable while the key is unreadable.
+    let model_provider: Arc<dyn edge_core::provider::Provider> = if model.has_api_key {
+        match state.secrets.get(&model_account(&model.id)) {
+            Ok(key) => Arc::new(OpenAiCompat::new(model.base_url.clone(), Some(key))),
+            Err(e) => Arc::new(edge_core::provider::Unavailable(format!(
+                "The API key for {} could not be read from your keychain ({e}). \
+                 Replace it in Settings › Models.",
+                model.label
+            ))),
+        }
     } else {
-        None
+        Arc::new(OpenAiCompat::new(model.base_url.clone(), None))
     };
 
     let guard = task_guard(state, &meta)?;
@@ -687,6 +697,9 @@ fn build_runtime(
     let events = events.unwrap_or(tx);
 
     let mut registry = ToolRegistry::standard().with_skills(state.skills.clone());
+    if let Some(engine) = state.docengine() {
+        registry = registry.with_docengine(engine);
+    }
     let provider = meta
         .search_provider_id
         .as_deref()
@@ -709,7 +722,7 @@ fn build_runtime(
     Ok(SessionRuntime::load(
         session_id,
         state.sessions.clone(),
-        Arc::new(OpenAiCompat::new(model.base_url.clone(), api_key)),
+        model_provider,
         Arc::new(registry),
         ctx,
         PermissionGate::new(meta.permission_mode),
@@ -1321,8 +1334,9 @@ pub async fn reveal_path(
 #[tauri::command]
 pub fn save_model_config(
     state: State<'_, AppState>,
-    config: ModelConfig,
+    mut config: ModelConfig,
 ) -> AppResult<AppSettings> {
+    config.base_url = edge_core::provider::openai_compat::base_url(&config.base_url);
     state.update_settings(|s| {
         s.upsert_model(config);
         s.clone()
@@ -1518,7 +1532,7 @@ pub async fn add_custom_endpoint(
     state: State<'_, AppState>,
     base_url: String,
 ) -> AppResult<Vec<String>> {
-    let base = base_url.trim().trim_end_matches('/').to_string();
+    let base = edge_core::provider::openai_compat::base_url(&base_url);
     if base.is_empty() {
         return Err(AppError::Message("Enter a base URL.".into()));
     }

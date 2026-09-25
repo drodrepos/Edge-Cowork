@@ -374,6 +374,14 @@ fn every_bundled_skill_is_usable() {
         assert_eq!(summary.problem, None, "{}", summary.name);
     }
     assert!(catalog.get("create-skill").is_some());
+    assert!(catalog.get("xlsx").is_some());
+    for message in ["Make me a budget spreadsheet.", "Add a row to costs.xlsx"] {
+        assert_eq!(
+            catalog.hints_for(message).mentioned,
+            vec!["xlsx"],
+            "{message}"
+        );
+    }
     for skill in &catalog.skills {
         let body = read_body(skill).unwrap();
         assert!(body.lines().count() < 500, "{}", skill.name);

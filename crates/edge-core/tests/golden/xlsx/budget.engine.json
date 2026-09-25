@@ -1,0 +1,242 @@
+{
+  "sheets": [
+    {
+      "bold_rows": [
+        1,
+        6
+      ],
+      "formats": [
+        {
+          "col": 3,
+          "format": "#,##0.00"
+        },
+        {
+          "col": 4,
+          "format": "#,##0.00"
+        },
+        {
+          "col": 5,
+          "format": "yyyy-mm-dd"
+        }
+      ],
+      "freeze_rows": 1,
+      "name": "Budget",
+      "rows": [
+        [
+          {
+            "t": "s",
+            "v": "Item"
+          },
+          {
+            "t": "s",
+            "v": "Category"
+          },
+          {
+            "t": "s",
+            "v": "Monthly"
+          },
+          {
+            "t": "s",
+            "v": "Yearly"
+          },
+          {
+            "t": "s",
+            "v": "Due"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Rent"
+          },
+          {
+            "t": "s",
+            "v": "Housing"
+          },
+          {
+            "t": "n",
+            "v": 1850
+          },
+          {
+            "t": "f",
+            "v": "C2*12"
+          },
+          {
+            "f": "yyyy-mm-dd",
+            "t": "d",
+            "v": "2026-01-01"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Groceries"
+          },
+          {
+            "t": "s",
+            "v": "Food"
+          },
+          {
+            "t": "n",
+            "v": 620.5
+          },
+          {
+            "t": "f",
+            "v": "C3*12"
+          },
+          null
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Transit"
+          },
+          {
+            "t": "s",
+            "v": "Travel"
+          },
+          {
+            "t": "n",
+            "v": 95
+          },
+          {
+            "t": "f",
+            "v": "C4*12"
+          },
+          {
+            "f": "yyyy-mm-dd",
+            "t": "d",
+            "v": "2026-01-15"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Phone"
+          },
+          {
+            "t": "s",
+            "v": "Utilities"
+          },
+          {
+            "t": "n",
+            "v": 45.99
+          },
+          {
+            "t": "f",
+            "v": "C5*12"
+          },
+          null
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Total"
+          },
+          null,
+          {
+            "t": "f",
+            "v": "SUM(C2:C5)"
+          },
+          {
+            "t": "f",
+            "v": "SUM(D2:D5)"
+          },
+          null
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Share of rent"
+          },
+          null,
+          {
+            "t": "f",
+            "v": "IFERROR(C2/C6,0)"
+          },
+          null,
+          null
+        ]
+      ],
+      "widths": [
+        18.0,
+        14.0,
+        12.0,
+        12.0,
+        12.0
+      ]
+    },
+    {
+      "bold_rows": [],
+      "formats": [],
+      "freeze_rows": 0,
+      "name": "Summary 2026",
+      "rows": [
+        [
+          {
+            "t": "s",
+            "v": "Monthly total"
+          },
+          {
+            "t": "f",
+            "v": "Budget!C6"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Largest item"
+          },
+          {
+            "t": "f",
+            "v": "MAX(Budget!C2:C5)"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Items over 100"
+          },
+          {
+            "t": "f",
+            "v": "COUNTIF(Budget!C2:C5,\">100\")"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Rent share"
+          },
+          {
+            "t": "f",
+            "v": "ROUND(Budget!C7*100,1)&\"%\""
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Constant check"
+          },
+          {
+            "t": "f",
+            "v": "SUM({1,2,3})"
+          }
+        ],
+        [
+          {
+            "t": "s",
+            "v": "Reviewed"
+          },
+          {
+            "t": "b",
+            "v": true
+          }
+        ]
+      ],
+      "widths": [
+        20.0,
+        14.0
+      ]
+    }
+  ]
+}

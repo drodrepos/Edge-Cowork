@@ -9,6 +9,7 @@ pub mod fs;
 pub mod interaction;
 pub mod shell;
 pub mod skills;
+pub mod spreadsheet;
 pub mod trash;
 pub mod web;
 
@@ -205,6 +206,14 @@ pub trait Tool: Send + Sync {
     fn preview(&self, _args: &Value) -> Option<String> {
         None
     }
+    /// Why this call would certainly fail, found BEFORE any card or backup:
+    /// arguments the tool refuses, a file it will not replace. The runtime
+    /// records the error as the call's result and asks nothing, so a user
+    /// never approves a call that cannot run. Everything checked here is
+    /// checked again when the call runs.
+    async fn check(&self, _args: &Value, _ctx: &ToolCtx) -> Result<(), ToolError> {
+        Ok(())
+    }
     /// A boundary this call cannot honor, discovered BEFORE the card is
     /// shown: `Some(reason)` routes the request to the escalation card,
     /// where approving lifts the boundary explicitly. `None` for tools
@@ -236,6 +245,8 @@ impl ToolRegistry {
         let mut r = Self::new();
         r.register(Arc::new(fs::ReadFile));
         r.register(Arc::new(document::ReadDocument::default()));
+        r.register(Arc::new(spreadsheet::CreateXlsx { engine: None }));
+        r.register(Arc::new(spreadsheet::EditXlsx));
         r.register(Arc::new(fs::WriteFile));
         r.register(Arc::new(fs::EditFile));
         r.register(Arc::new(fs::ListDir));

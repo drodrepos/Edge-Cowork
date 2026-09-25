@@ -1,0 +1,39 @@
+{
+  "sheets": [
+    {
+      "name": "Schedule",
+      "rows": [
+        [
+          "Task",
+          "Starts",
+          "Cost",
+          "Day",
+          "Paid"
+        ],
+        [
+          "Standup",
+          0.375,
+          1500,
+          46037,
+          "2026-01-20"
+        ],
+        [
+          "Review",
+          0.6041666666666666,
+          250.5,
+          46038,
+          null
+        ]
+      ],
+      "number_formats": {
+        "B": "h:mm",
+        "C": "#,##0 USD",
+        "D": "yyyy-mm-dd",
+        "E": "#,##0.00"
+      },
+      "bold_rows": [
+        1
+      ]
+    }
+  ]
+}
