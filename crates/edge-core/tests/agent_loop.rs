@@ -8356,6 +8356,9 @@ impl edge_core::docengine::DocEngine for GoldenEngine {
     async fn xlsx_create(&self, _spec: &serde_json::Value) -> Result<Vec<u8>, String> {
         Ok(self.0.clone())
     }
+    async fn docx_create(&self, _spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+        Err("not in these tests".into())
+    }
 }
 
 /// Spreadsheets end to end: a workbook is created on one card and edited
@@ -8632,4 +8635,126 @@ async fn a_card_is_answered_while_the_models_key_cannot_be_read() {
         }
     }
     assert_eq!(shown, [reason], "the run's error banner carries the reason");
+}
+
+/// The live run of 2026-09-28: a model sent the same refused edit_docx
+/// call over and over until the user pressed Stop. Once a tool has failed
+/// the same way three times since the user last wrote, the model gets one
+/// turn with no tools, told why, and the run ends with its explanation.
+/// The count is read from the log, so it survives the rebuilt runtime that
+/// answers a card between the attempts.
+#[tokio::test]
+async fn a_tool_failing_the_same_way_three_times_ends_the_run_with_an_explanation() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let missing = json!({"path": g.join("gone.txt").to_string_lossy()});
+        vec![
+            MockTurn::tool_call("r1", "read_file", &missing),
+            MockTurn::tool_call("r2", "read_file", &missing),
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({"path": g.join("note.md").to_string_lossy(), "content": "x"}),
+            ),
+            MockTurn::tool_call("r3", "read_file", &missing),
+            MockTurn::text("I could not find gone.txt in the working folder."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("read gone.txt").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let request_id = h.parked_request_id();
+    let status = h.user_resolves(Some(&request_id), true).await.unwrap();
+    assert_eq!(status, SessionStatus::Idle);
+
+    let requests = h.server.requests().await;
+    assert_eq!(requests.len(), 5, "no fourth read was asked for");
+    let last = &requests[4];
+    assert_eq!(last["tool_choice"], "none");
+    assert!(!tool_names(last).is_empty(), "the tools stay listed");
+    let note = last["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        note.contains(
+            "Note from the app: the same call to read_file failed 3 times with the same error"
+        ),
+        "{note}"
+    );
+    for earlier in &requests[..4] {
+        assert!(earlier.get("tool_choice").is_none());
+    }
+    // The note reached the model only; the log holds the explanation.
+    let entries = h.entries();
+    assert!(!format!("{entries:?}").contains("Note from the app"));
+    assert!(matches!(
+        entries.iter().rev().find(|e| matches!(e, SessionEntry::Assistant { .. })),
+        Some(SessionEntry::Assistant { content: Some(text), .. }) if text.starts_with("I could not find gone.txt")
+    ));
+    h.assert_no_rejections().await;
+}
+
+/// A model that answers the explanation turn with a call anyway: the call
+/// is recorded as not run, and the run ends.
+#[tokio::test]
+async fn a_call_sent_instead_of_the_explanation_is_not_run() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let missing = json!({"path": g.join("gone.txt").to_string_lossy()});
+        vec![
+            MockTurn::tool_call("r1", "read_file", &missing),
+            MockTurn::tool_call("r2", "read_file", &missing),
+            MockTurn::tool_call("r3", "read_file", &missing),
+            MockTurn::tool_call("r4", "read_file", &missing),
+        ]
+    })
+    .await;
+    h.rt.send_message("read gone.txt").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(h.server.requests().await.len(), 4);
+    assert_eq!(h.tool_status("r4"), ToolResultStatus::Error);
+    assert!(
+        h.tool_result("r4")
+            .contains("Not run: read_file had failed the same way 3 times")
+    );
+    assert_eq!(run_ended_events(&h.entries()), 1);
+    // The row reads as the tool names it, and the user hears why the task
+    // stopped, since the model gave no words (the review's reproduction:
+    // a local server that ignores the text-only request).
+    let events = h.drain_events();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::ToolFinished { call_id, summary, tier: Some(RiskTier::Read), .. }
+            if call_id == "r4" && summary.starts_with("Read ")
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Error { message, .. } if message.starts_with("The task stopped: the same step failed 3 times")
+    )));
+}
+
+/// The review's reproduction: a model that answers the explanation turn
+/// with no words at all. The user still hears why the task stopped.
+#[tokio::test]
+async fn an_empty_explanation_still_tells_the_user_why_the_task_stopped() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let missing = json!({"path": g.join("gone.txt").to_string_lossy()});
+        vec![
+            MockTurn::tool_call("r1", "read_file", &missing),
+            MockTurn::tool_call("r2", "read_file", &missing),
+            MockTurn::tool_call("r3", "read_file", &missing),
+            MockTurn::text(""),
+        ]
+    })
+    .await;
+    h.rt.send_message("read gone.txt").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(h.server.requests().await.len(), 4);
+    assert!(h.drain_events().iter().any(|e| matches!(
+        e,
+        AgentEvent::Error { message, .. } if message.starts_with("The task stopped: the same step failed 3 times")
+    )));
 }

@@ -382,6 +382,24 @@ fn every_bundled_skill_is_usable() {
             "{message}"
         );
     }
+    assert!(catalog.get("docx").is_some());
+    for message in [
+        "Write this up as a Word document.",
+        "Fix the date in plan.docx",
+        "Draft a memo to the team.",
+    ] {
+        assert_eq!(
+            catalog.hints_for(message).mentioned,
+            vec!["docx"],
+            "{message}"
+        );
+    }
+    assert!(
+        catalog
+            .hints_for("Summarize report.pdf")
+            .mentioned
+            .is_empty()
+    );
     for skill in &catalog.skills {
         let body = read_body(skill).unwrap();
         assert!(body.lines().count() < 500, "{}", skill.name);

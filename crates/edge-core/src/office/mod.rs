@@ -12,8 +12,11 @@
 
 pub mod delimited;
 pub mod docx;
+pub mod docx_edit;
 pub mod formula;
+pub mod markdown;
 pub mod pdf;
+pub mod picture;
 pub mod pptx;
 #[cfg(test)]
 pub(crate) mod testkit;
@@ -681,6 +684,55 @@ where
     node.children().filter(|c| c.is_element())
 }
 
+/// Text made safe to write inside an element or an attribute's quotes.
+pub(crate) fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#13;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The qualified name an element was written with (`c`, or `x:c`).
+pub(crate) fn qname<'t>(text: &'t str, node: Node) -> &'t str {
+    let from = node.range().start + 1;
+    let rest = &text[from..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The prefix of a qualified name with its colon (`x:`), or nothing.
+pub(crate) fn prefix_of(qname: &str) -> &str {
+    qname
+        .rsplit_once(':')
+        .map(|(p, _)| &qname[..p.len() + 1])
+        .unwrap_or("")
+}
+
+/// Where an element's start tag ends: just past its `>`, quotes skipped.
+pub(crate) fn start_tag_end(text: &str, from: usize) -> usize {
+    let mut quote: Option<char> = None;
+    for (i, c) in text[from..].char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '"' | '\'') => quote = Some(c),
+            (None, '>') => return from + i + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
 /// Plain-word notes about what a read left out, each said once.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Warnings(Vec<String>);
@@ -705,11 +757,21 @@ impl Warnings {
     }
 }
 
-/// A pipe-table cell: no pipes, no line breaks.
+/// A pipe-table cell: pipes escaped, and each line break shown as
+/// `<br>`, the form markdown tables use and the edit tools take back.
 pub(crate) fn table_cell(text: &str) -> String {
     text.replace('|', "\\|")
-        .replace("\r\n", " ")
-        .replace(['\n', '\r'], " ")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+/// A cell's new text as the lines it holds: `<br>` in any of its
+/// spellings, and line breaks, separate them.
+pub(crate) fn cell_lines(text: &str) -> Vec<String> {
+    static BREAK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)<br\s*/?>|\r\n|\r|\n").expect("a fixed pattern")
+    });
+    BREAK.split(text).map(str::to_string).collect()
 }
 
 /// One pipe-table row, padded to `width` cells.
@@ -1008,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn a_markdown_table_has_a_header_and_escapes_pipes() {
+    fn a_markdown_table_escapes_pipes_and_shows_line_breaks_as_br() {
         let rows = vec![
             vec!["Item".to_string(), "Cost".to_string()],
             vec!["a|b".to_string(), "1\n2".to_string()],
@@ -1016,7 +1078,7 @@ mod tests {
         ];
         assert_eq!(
             markdown_table(&rows),
-            "| Item | Cost |\n| --- | --- |\n| a\\|b | 1 2 |\n| short |  |\n"
+            "| Item | Cost |\n| --- | --- |\n| a\\|b | 1<br>2 |\n| short |  |\n"
         );
         assert_eq!(markdown_table(&[]), "");
     }

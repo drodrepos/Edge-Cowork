@@ -23,6 +23,7 @@ fn request() -> ChatRequest {
         temperature: Some(0.7),
         context_window: None,
         reasoning_effort: None,
+        text_only: false,
     }
 }
 

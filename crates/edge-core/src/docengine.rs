@@ -11,4 +11,6 @@ pub trait DocEngine: Send + Sync {
     /// A new workbook built from `spec`, as the file's bytes. `Err` is a
     /// sentence saying why not.
     async fn xlsx_create(&self, spec: &Value) -> Result<Vec<u8>, String>;
+    /// A new Word document built from `spec`, likewise.
+    async fn docx_create(&self, spec: &Value) -> Result<Vec<u8>, String>;
 }

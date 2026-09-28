@@ -273,8 +273,10 @@ impl Reader {
         }
     }
 
-    fn read_body(&mut self, node: Node, blocks: &mut Vec<Block>) {
-        for c in elements(node) {
+    fn read_body(&mut self, body: Node, blocks: &mut Vec<Block>) {
+        let mut nodes = Vec::new();
+        body_nodes(body, &mut nodes);
+        for c in nodes {
             match c.tag_name().name() {
                 "p" => {
                     self.next += 1;
@@ -286,14 +288,7 @@ impl Reader {
                     let rows = self.table(c);
                     blocks.push(Block::Table(Table { n: self.next, rows }));
                 }
-                "sdt" => {
-                    if let Some(content) = child(c, "sdtContent") {
-                        self.read_body(content, blocks);
-                    }
-                }
-                "customXml" => self.read_body(c, blocks),
-                "altChunk" => self.warnings.note(EMBEDDED),
-                _ => {}
+                _ => self.warnings.note(EMBEDDED),
             }
         }
     }
@@ -445,6 +440,33 @@ impl Reader {
         }
         Ok(())
     }
+}
+
+/// The body's paragraphs and tables in reading order, those inside content
+/// controls and custom XML included, and content embedded from another
+/// file (`altChunk`), which takes no number. Block numbers count the
+/// paragraphs and tables here, so the reader and the edits agree on them.
+pub(crate) fn body_nodes<'a, 'i>(node: Node<'a, 'i>, out: &mut Vec<Node<'a, 'i>>) {
+    for c in elements(node) {
+        match c.tag_name().name() {
+            "p" | "tbl" | "altChunk" => out.push(c),
+            "sdt" => {
+                if let Some(content) = child(c, "sdtContent") {
+                    body_nodes(content, out);
+                }
+            }
+            "customXml" => body_nodes(c, out),
+            _ => {}
+        }
+    }
+}
+
+/// The body's numbered blocks: block `n` is at index `n - 1`.
+pub(crate) fn numbered_nodes<'a, 'i>(body: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
+    let mut nodes = Vec::new();
+    body_nodes(body, &mut nodes);
+    nodes.retain(|n| n.tag_name().name() != "altChunk");
+    nodes
 }
 
 /// One side part's text, within the bytes `left` for all of them. A
@@ -818,6 +840,6 @@ mod tests {
             panic!()
         };
         assert_eq!(t.rows, vec![vec!["Outer\nin ner"]]);
-        assert_eq!(d.blocks[1].markdown(), "| Outer in ner |\n| --- |");
+        assert_eq!(d.blocks[1].markdown(), "| Outer<br>in ner |\n| --- |");
     }
 }

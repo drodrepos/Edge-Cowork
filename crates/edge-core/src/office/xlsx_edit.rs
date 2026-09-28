@@ -13,7 +13,10 @@ use roxmltree::Node;
 
 use super::formula::{self, Here, Scope, Verdict};
 use super::xlsx::{MAX_COLS, MAX_ROWS, SheetInfo, Workbook, col_letters, parse_ref};
-use super::{OfficeError, Package, PartChanges, attr, child, children, elements, parse_xml};
+use super::{
+    OfficeError, Package, PartChanges, attr, child, children, elements, escape, parse_xml,
+    prefix_of, qname, start_tag_end, table_cell,
+};
 
 /// The most characters a cell holds, and a formula may run to.
 pub const MAX_TEXT_CHARS: usize = 32_767;
@@ -140,53 +143,6 @@ pub fn check_text(cell: &str, text: &str) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\r' => out.push_str("&#13;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// The qualified name an element was written with (`c`, or `x:c`).
-fn qname<'t>(text: &'t str, node: Node) -> &'t str {
-    let from = node.range().start + 1;
-    let rest = &text[from..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
-        .unwrap_or(rest.len());
-    &rest[..end]
-}
-
-fn prefix_of(qname: &str) -> &str {
-    qname
-        .rsplit_once(':')
-        .map(|(p, _)| &qname[..p.len() + 1])
-        .unwrap_or("")
-}
-
-/// Where an element's start tag ends: just past its `>`, quotes skipped.
-fn start_tag_end(text: &str, from: usize) -> usize {
-    let mut quote: Option<char> = None;
-    for (i, c) in text[from..].char_indices() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), _) => {}
-            (None, '"' | '\'') => quote = Some(c),
-            (None, '>') => return from + i + 1,
-            _ => {}
-        }
-    }
-    text.len()
 }
 
 /// A start tag with one attribute taken out, if it is there.
@@ -1232,7 +1188,9 @@ fn splice(text: &str, mut splices: Vec<(Range<usize>, String)>) -> String {
 
 fn expect_matches(expect: &str, shown: &str, formula: Option<&str>) -> bool {
     let expect = expect.trim();
-    if expect == shown.trim() {
+    // As the cell holds it, or as read_document's grid shows it: line
+    // breaks as <br>, pipes escaped.
+    if expect == shown.trim() || expect == table_cell(shown).trim() {
         return true;
     }
     if let Some(f) = formula {

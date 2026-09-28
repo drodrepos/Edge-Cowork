@@ -58,6 +58,9 @@ impl DocEngine for FakeEngine {
         }
         self.reply.clone()
     }
+    async fn docx_create(&self, _spec: &Value) -> Result<Vec<u8>, String> {
+        Err("not in these tests".into())
+    }
 }
 
 fn golden(case: &str) -> (Value, Vec<u8>) {
@@ -275,10 +278,7 @@ async fn a_spec_with_problems_refuses_the_whole_call_before_the_engine_runs() {
         .await
         .unwrap_err(),
     );
-    assert_eq!(
-        err,
-        "invalid arguments: notes.csv is not an .xlsx file name"
-    );
+    assert_eq!(err, "invalid arguments: notes.csv does not end in .xlsx");
 }
 
 #[tokio::test]
@@ -536,4 +536,33 @@ async fn a_change_made_in_the_users_program_survives_the_next_edit() {
     assert!(part(&path, "xl/worksheets/sheet1.xml").contains("user note"));
     assert_eq!(part(&path, "xl/user-part.xml"), "<mine/>");
     assert!(part(&path, "xl/worksheets/sheet1.xml").contains("Mortgage"));
+}
+
+/// The review's reproduction: a cell holding an address typed with
+/// Alt-Return reads as "12 Main St<br>Springfield"; a model copies that
+/// form into the new value, and the cell gets a line break, not "<br>".
+#[tokio::test]
+async fn a_value_copied_from_the_grid_keeps_its_line_break() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve">12 Main St
+Springfield</t></is></c></row>"#;
+    let path = testkit::write(
+        grant.path(),
+        "address.xlsx",
+        &testkit::xlsx(&[("Budget", rows)], None, None),
+    );
+    run(
+        &EditXlsx,
+        &c,
+        json!({
+            "path": path.to_string_lossy(),
+            "changes": [{"sheet": "Budget", "cell": "A1", "expect": "12 Main St<br>Springfield", "value": "14 Main St<br/>Springfield"}]
+        }),
+    )
+    .await
+    .unwrap();
+    let sheet = part(&path, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("14 Main St\nSpringfield"), "{sheet}");
+    assert!(!sheet.contains("br"), "{sheet}");
 }

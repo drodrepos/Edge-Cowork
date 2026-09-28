@@ -722,7 +722,16 @@ impl SessionRuntime {
                 return Ok(RunOutcome::Quiet);
             }
 
-            match self.stream_one_turn(&replayed).await? {
+            // A model sending the same failing call again and again would
+            // go on until Stop. Read from the log, so a card answered by a
+            // rebuilt runtime in between still counts: once one call has
+            // failed the same way three times since the user last wrote,
+            // the model gets one turn to explain, with no tools.
+            if let Some(stuck) = repeated_failure(&entries) {
+                return self.explain_and_stop(&replayed, &stuck).await;
+            }
+
+            match self.stream_one_turn(&replayed, None).await? {
                 TurnResult::Text => continue, // loop re-checks; will go quiet
                 TurnResult::Calls(calls) => match self.dispatch_calls(calls).await? {
                     DispatchOutcome::AllDone => continue,
@@ -790,9 +799,69 @@ impl SessionRuntime {
         Ok(SessionStatus::Idle)
     }
 
+    /// The turn after a tool failed the same way three times: the model is
+    /// told so, asked for text only, and the run ends with what it says.
+    /// A call it sends anyway is recorded as not run.
+    async fn explain_and_stop(
+        &mut self,
+        replayed: &ReplayState,
+        stuck: &Stuck,
+    ) -> Result<RunOutcome, RuntimeError> {
+        let note = format!(
+            "Note from the app: the same call to {} failed {REPEATS} times with the same error ({}). Do not call any tool now. Tell the user in plain words what you were trying to do, what went wrong, and what they could do next.",
+            stuck.tool, stuck.message
+        );
+        match self.stream_one_turn(replayed, Some(&note)).await? {
+            TurnResult::Text => {
+                // A reply of no words (a model that only thought) leaves
+                // the user with nothing; say it here instead.
+                let said = self.store.last_entry_matching(&self.meta.id, |e| {
+                    matches!(e, SessionEntry::Assistant { .. })
+                })?;
+                let silent = !matches!(
+                    said,
+                    Some(SessionEntry::Assistant { content: Some(text), .. }) if !text.trim().is_empty()
+                );
+                if silent {
+                    self.say_stopped(stuck);
+                }
+                Ok(RunOutcome::Quiet)
+            }
+            TurnResult::Calls(calls) => {
+                for call in &calls {
+                    let tool = self.registry.get(&call.name);
+                    self.refuse_call(
+                        call,
+                        tool.as_ref()
+                            .map(|t| t.summarize(&call.arguments))
+                            .unwrap_or_else(|| call.name.clone()),
+                        json!({"error": {"type": "not_run", "message": format!("Not run: {} had failed the same way {REPEATS} times, so the run stopped.", stuck.tool)}}),
+                        tool.as_ref().map(|t| t.tier()),
+                    )?;
+                }
+                // The model answered with a call instead of the words the
+                // user needed; say it here, since nothing else will.
+                self.say_stopped(stuck);
+                Ok(RunOutcome::Ended(self.finish_run()?))
+            }
+            TurnResult::Stopped(status) => Ok(RunOutcome::Ended(status)),
+        }
+    }
+
+    fn say_stopped(&self, stuck: &Stuck) {
+        self.emit(AgentEvent::Error {
+            message: format!(
+                "The task stopped: the same step failed {REPEATS} times with the same problem ({}). Try asking in a different way, or make the change yourself.",
+                stuck.message
+            ),
+            recoverable: true,
+        });
+    }
+
     async fn stream_one_turn(
         &mut self,
         replayed: &ReplayState,
+        note: Option<&str>,
     ) -> Result<TurnResult, RuntimeError> {
         let today = prompt::today_local();
         let catalog = crate::skills::load(&self.config.skills);
@@ -818,6 +887,15 @@ impl SessionRuntime {
         });
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(replayed.messages.clone());
+        // The note rides on the newest message, never logged: a system
+        // message in the middle of a history is refused by some providers.
+        if let Some(note) = note
+            && let Some(last) = messages.last_mut()
+        {
+            let content = last.content.get_or_insert_with(String::new);
+            content.push_str("\n\n");
+            content.push_str(note);
+        }
 
         let request = ChatRequest {
             model: self.config.model.clone(),
@@ -826,6 +904,7 @@ impl SessionRuntime {
             temperature: self.config.temperature,
             context_window: None,
             reasoning_effort: self.config.thinking.effort().map(String::from),
+            text_only: note.is_some(),
         };
 
         // What this request contains, by its newest user message: stamped
@@ -2517,6 +2596,106 @@ impl SessionRuntime {
     }
 }
 
+/// How many times one call may fail the same way before the model is
+/// stopped and asked to explain.
+const REPEATS: usize = 3;
+
+/// A call failing the same way over and over.
+#[derive(Debug, PartialEq)]
+struct Stuck {
+    tool: String,
+    message: String,
+}
+
+/// The call that has failed [`REPEATS`] times since the user last wrote
+/// (or the last run ended): the same tool, the same arguments, the same
+/// error. Other calls between the attempts do not hide it, alternating
+/// between two failing calls does not either, and calls with different
+/// arguments — three pages that cannot be read — never add up. A success
+/// from the tool clears its count; a card the user declined is neither.
+fn repeated_failure(entries: &[SessionEntry]) -> Option<Stuck> {
+    let since = entries
+        .iter()
+        .rposition(|e| {
+            matches!(e, SessionEntry::User { .. })
+                || matches!(e, SessionEntry::Event { kind, .. } if kind == replay::RUN_ENDED)
+        })
+        .map_or(0, |i| i + 1);
+    let scope = &entries[since..];
+    let arguments: std::collections::HashMap<&str, &Value> = scope
+        .iter()
+        .filter_map(|e| match e {
+            SessionEntry::Assistant { tool_calls, .. } => Some(tool_calls),
+            _ => None,
+        })
+        .flatten()
+        .map(|c| (c.id.as_str(), &c.arguments))
+        .collect();
+    let mut counts: Vec<(&str, Option<&Value>, &Value, usize)> = Vec::new();
+    for entry in scope {
+        let SessionEntry::Tool {
+            call_id,
+            name,
+            status,
+            result,
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        match status {
+            ToolResultStatus::Ok => counts.retain(|(tool, ..)| tool != name),
+            ToolResultStatus::Denied => {}
+            ToolResultStatus::Error => {
+                let Some(error) = result.get("error") else {
+                    continue;
+                };
+                let args = arguments.get(call_id.as_str()).copied();
+                let count = match counts
+                    .iter_mut()
+                    .find(|(tool, a, e, _)| tool == name && *a == args && *e == error)
+                {
+                    Some(found) => {
+                        found.3 += 1;
+                        found.3
+                    }
+                    None => {
+                        counts.push((name.as_str(), args, error, 1));
+                        1
+                    }
+                };
+                if count >= REPEATS {
+                    return Some(Stuck {
+                        tool: name.clone(),
+                        message: first_reason(
+                            &error
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| error.to_string()),
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The first reason a tool's error gives, without the call-again
+/// instructions a whole-call refusal opens with: said to the model when
+/// it may call no tool, and to the user.
+fn first_reason(message: &str) -> String {
+    let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or_default();
+    let reason = if first.starts_with("Nothing was written.") {
+        lines.next().unwrap_or(first)
+    } else {
+        first
+    };
+    reason.trim_start_matches("- ").to_string()
+}
+
 /// Anything left for the model to react to? User input, or fresh tool
 /// results — i.e. the last wire message isn't the model's.
 fn turn_needed(replayed: &ReplayState) -> bool {
@@ -2598,5 +2777,155 @@ mod streamed_tests {
         s.text.push_str("hi");
         s.thinking_over();
         assert_eq!(s.record(), (None, None));
+    }
+}
+
+#[cfg(test)]
+mod repeated_failure_tests {
+    use super::*;
+
+    const ERR: ToolResultStatus = ToolResultStatus::Error;
+    const OK: ToolResultStatus = ToolResultStatus::Ok;
+
+    /// One call and its result, as the log holds them.
+    fn call(name: &str, args: Value, status: ToolResultStatus, message: &str) -> [SessionEntry; 2] {
+        let id = new_id();
+        [
+            SessionEntry::Assistant {
+                id: new_id(),
+                ts: 0,
+                content: None,
+                tool_calls: vec![ToolCall {
+                    id: id.clone(),
+                    name: name.into(),
+                    arguments: args,
+                }],
+                model: "m".into(),
+                usage: None,
+                stop: None,
+                interrupted: false,
+                answers_through: None,
+                thinking: None,
+                thinking_ms: None,
+            },
+            SessionEntry::Tool {
+                call_id: id,
+                ts: 0,
+                name: name.into(),
+                status,
+                result: match status {
+                    ToolResultStatus::Ok => json!({"ok": true}),
+                    _ => json!({"error": {"type": "failed", "message": message}}),
+                },
+            },
+        ]
+    }
+
+    fn user() -> SessionEntry {
+        SessionEntry::User {
+            id: new_id(),
+            ts: 0,
+            content: "go".into(),
+            queued: false,
+            skill_hints: Default::default(),
+        }
+    }
+
+    fn log(calls: Vec<[SessionEntry; 2]>) -> Vec<SessionEntry> {
+        std::iter::once(user())
+            .chain(calls.into_iter().flatten())
+            .collect()
+    }
+
+    fn edit(table: i64) -> [SessionEntry; 2] {
+        call("edit_docx", json!({"table": table}), ERR, "no table 0")
+    }
+
+    #[test]
+    fn one_call_failing_three_times_is_stuck_whatever_ran_between() {
+        let stuck = Some(Stuck {
+            tool: "edit_docx".into(),
+            message: "no table 0".into(),
+        });
+        let reads = log(vec![
+            edit(0),
+            call("read_document", json!({}), OK, ""),
+            edit(0),
+            edit(0),
+        ]);
+        assert_eq!(repeated_failure(&reads), stuck);
+        assert_eq!(repeated_failure(&reads[..7]), None, "two are not three");
+        // The review's reproduction: every failing edit paired with a plan
+        // update in the same turn, so the newest result is never the edit.
+        let paired = log(vec![
+            edit(0),
+            call("update_plan", json!({}), OK, ""),
+            edit(0),
+            call("update_plan", json!({}), OK, ""),
+            edit(0),
+            call("update_plan", json!({}), OK, ""),
+        ]);
+        assert_eq!(repeated_failure(&paired), stuck);
+        // Alternating between two failing forms of the call.
+        let alternating = log(vec![edit(0), edit(-1), edit(0), edit(-1), edit(0)]);
+        assert_eq!(repeated_failure(&alternating), stuck);
+    }
+
+    /// The review's reproduction: a whole-call refusal opens with
+    /// instructions to send the call again, which the no-tools note and the
+    /// user's message must not repeat.
+    #[test]
+    fn only_the_first_reason_of_a_refusal_is_quoted() {
+        let refusal = "Nothing was written. Fix these and send the whole call again:\n- paragraph 4 does not hold what was expected\n- change 2: give paragraph";
+        let log = log(vec![
+            call("edit_docx", json!({"a": 1}), ERR, refusal),
+            call("edit_docx", json!({"a": 1}), ERR, refusal),
+            call("edit_docx", json!({"a": 1}), ERR, refusal),
+        ]);
+        assert_eq!(
+            repeated_failure(&log).unwrap().message,
+            "paragraph 4 does not hold what was expected"
+        );
+        assert_eq!(first_reason("no such file"), "no such file");
+    }
+
+    #[test]
+    fn different_targets_failing_alike_never_add_up() {
+        // The review's reproduction: three pages that cannot be read, the
+        // error naming none of them.
+        let pages = log(["a", "b", "c", "d"]
+            .iter()
+            .map(|u| {
+                call(
+                    "web_fetch",
+                    json!({"url": format!("https://example.com/{u}")}),
+                    ERR,
+                    "the page could not be read: CRAWL_NOT_FOUND (HTTP 404)",
+                )
+            })
+            .collect());
+        assert_eq!(repeated_failure(&pages), None);
+    }
+
+    #[test]
+    fn a_success_or_a_new_message_starts_over_and_a_declined_card_is_neither() {
+        let ok = call("edit_docx", json!({"table": 1}), OK, "");
+        assert_eq!(
+            repeated_failure(&log(vec![edit(0), edit(0), ok, edit(0)])),
+            None
+        );
+        let mut split = log(vec![edit(0), edit(0)]);
+        split.push(user());
+        split.extend(edit(0));
+        assert_eq!(repeated_failure(&split), None);
+        let declined = call(
+            "edit_docx",
+            json!({"table": 0}),
+            ToolResultStatus::Denied,
+            "no",
+        );
+        assert!(repeated_failure(&log(vec![edit(0), declined, edit(0), edit(0)])).is_some());
+        let other = call("edit_docx", json!({"table": 0}), ERR, "no paragraph 9");
+        assert_eq!(repeated_failure(&log(vec![edit(0), other, edit(0)])), None);
     }
 }

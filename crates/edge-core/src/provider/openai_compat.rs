@@ -126,6 +126,9 @@ impl OpenAiCompat {
                     })
                     .collect::<Vec<_>>()
             );
+            if req.text_only {
+                body["tool_choice"] = json!("none");
+            }
         }
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);

@@ -1,0 +1,344 @@
+{
+  "blocks": [
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "t": "text",
+          "v": "Quarterly report"
+        }
+      ],
+      "style": "h1",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "t": "text",
+          "v": "This quarter "
+        },
+        {
+          "b": true,
+          "t": "text",
+          "v": "revenue rose 12%"
+        },
+        {
+          "t": "text",
+          "v": ", driven by "
+        },
+        {
+          "i": true,
+          "t": "text",
+          "v": "new customers"
+        },
+        {
+          "t": "text",
+          "v": " and "
+        },
+        {
+          "s": true,
+          "t": "text",
+          "v": "one-off"
+        },
+        {
+          "t": "text",
+          "v": " recurring sales. See "
+        },
+        {
+          "link": "https://example.com/dashboard",
+          "t": "text",
+          "v": "the dashboard"
+        },
+        {
+          "t": "text",
+          "v": " or run "
+        },
+        {
+          "code": true,
+          "t": "text",
+          "v": "report --all"
+        },
+        {
+          "t": "text",
+          "v": "."
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "t": "text",
+          "v": "Highlights"
+        }
+      ],
+      "style": "h2",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": {
+        "level": 0,
+        "list": 0
+      },
+      "runs": [
+        {
+          "t": "text",
+          "v": "Three new regions"
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": {
+        "level": 1,
+        "list": 1
+      },
+      "runs": [
+        {
+          "t": "text",
+          "v": "North"
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": {
+        "level": 1,
+        "list": 1
+      },
+      "runs": [
+        {
+          "t": "text",
+          "v": "South"
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": {
+        "level": 0,
+        "list": 0
+      },
+      "runs": [
+        {
+          "t": "text",
+          "v": "Churn down to 2%"
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": {
+        "level": 0,
+        "list": 2
+      },
+      "runs": [
+        {
+          "t": "text",
+          "v": "Close the books"
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": {
+        "level": 0,
+        "list": 2
+      },
+      "runs": [
+        {
+          "t": "text",
+          "v": "Send the summary"
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "align": [
+        "left",
+        "right",
+        "center"
+      ],
+      "rows": [
+        [
+          [
+            {
+              "t": "text",
+              "v": "Region"
+            }
+          ],
+          [
+            {
+              "t": "text",
+              "v": "Sales"
+            }
+          ],
+          [
+            {
+              "t": "text",
+              "v": "Change"
+            }
+          ]
+        ],
+        [
+          [
+            {
+              "t": "text",
+              "v": "North"
+            }
+          ],
+          [
+            {
+              "t": "text",
+              "v": "1,200"
+            }
+          ],
+          [
+            {
+              "t": "text",
+              "v": "+5%"
+            }
+          ]
+        ],
+        [
+          [
+            {
+              "t": "text",
+              "v": "South"
+            }
+          ],
+          [
+            {
+              "t": "text",
+              "v": "900"
+            }
+          ],
+          [
+            {
+              "b": true,
+              "t": "text",
+              "v": "-2%"
+            }
+          ]
+        ]
+      ],
+      "t": "table"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "t": "text",
+          "v": "Growth came from existing accounts."
+        }
+      ],
+      "style": "quote",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "code": true,
+          "t": "text",
+          "v": "total = sum(sales)"
+        },
+        {
+          "t": "br"
+        },
+        {
+          "code": true,
+          "t": "text",
+          "v": "print(total)"
+        }
+      ],
+      "style": "code",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "alt": "A small dot",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          "h": 1,
+          "t": "img",
+          "type": "png",
+          "w": 1
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    },
+    {
+      "t": "rule"
+    },
+    {
+      "t": "pagebreak"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "t": "text",
+          "v": "Next steps"
+        }
+      ],
+      "style": "h2",
+      "t": "p"
+    },
+    {
+      "indent": 0,
+      "item": null,
+      "runs": [
+        {
+          "t": "text",
+          "v": "Plan the next quarter."
+        }
+      ],
+      "style": "normal",
+      "t": "p"
+    }
+  ],
+  "lists": [
+    {
+      "ordered": false,
+      "start": 1
+    },
+    {
+      "ordered": false,
+      "start": 1
+    },
+    {
+      "ordered": true,
+      "start": 1
+    }
+  ],
+  "page": {
+    "height": 15840,
+    "margin": 1440,
+    "width": 12240
+  }
+}

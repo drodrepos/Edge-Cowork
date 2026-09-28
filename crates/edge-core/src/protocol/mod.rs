@@ -95,6 +95,10 @@ pub struct ChatRequest {
     pub context_window: Option<u32>,
     /// Sent as `reasoning_effort` when set.
     pub reasoning_effort: Option<String>,
+    /// Ask for text only (`tool_choice: none`). The tools stay listed: the
+    /// history holds calls to them, and some providers refuse a history
+    /// whose tools are not defined.
+    pub text_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]

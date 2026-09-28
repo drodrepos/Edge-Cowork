@@ -1102,3 +1102,23 @@ fn an_attribute_is_replaced_whatever_space_comes_before_it() {
         r#"<row r="1" spans="1:2">"#
     );
 }
+
+/// A cell holding a line break (Alt-Return in the spreadsheet program) or
+/// a pipe is matched as read_document's grid shows it: <br> between the
+/// lines, the pipe escaped.
+#[test]
+fn a_cell_is_matched_as_the_grid_shows_it() {
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve">Rent
+due 1st</t></is></c><c r="B1" t="inlineStr"><is><t>in|out</t></is></c></row>"#;
+    let bytes = book(&sheet_xml(rows), "");
+    run(
+        &bytes,
+        &[
+            set("A1", "Rent<br>due 1st", Content::Text("Rent".into())),
+            set("B1", "in\\|out", Content::Text("both".into())),
+        ],
+        &[],
+    )
+    .unwrap();
+    assert!(refused(&bytes, &[set("A1", "Rent due 1st", Content::Empty)], &[])[0].contains("A1"));
+}

@@ -2356,6 +2356,8 @@ mod tests {
                 "read_document",
                 "create_xlsx",
                 "edit_xlsx",
+                "create_docx",
+                "edit_docx",
                 "write_file",
                 "edit_file",
                 "list_dir",
@@ -2368,7 +2370,7 @@ mod tests {
                 "update_plan"
             ]
         );
-        assert_eq!(r.defs().len(), 14);
+        assert_eq!(r.defs().len(), 16);
         assert!(r.get("read_file").is_some());
         assert!(r.get("nonexistent").is_none());
     }

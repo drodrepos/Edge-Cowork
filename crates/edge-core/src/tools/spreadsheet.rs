@@ -4,13 +4,16 @@
 //! never computed: the user's spreadsheet program computes them on open.
 
 use std::collections::HashSet;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
+use super::office_file::{
+    Scratch, TIMEOUT, already_exists, failed, office_path, refuse_if_open, refused, scratch,
+    without_credit, write_new,
+};
 use super::{ExecOpts, Tool, ToolCtx, ToolError, ToolRegistry, display_name, opt_str, req_str};
 use crate::docengine::DocEngine;
 use crate::office::formula::{Here, Scope};
@@ -18,7 +21,7 @@ use crate::office::xlsx::{MAX_COLS, MAX_ROWS, Workbook, col_letters, parse_ref};
 use crate::office::xlsx_edit::{
     self, Append, Change, Content, EditError, Unchecked, check_text, prepare_formula,
 };
-use crate::office::{Deadline, Format, OfficeError, Package, attr, child, elements, parse_xml};
+use crate::office::{Deadline, Format, Package, attr, cell_lines, child, parse_xml};
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
 use crate::tools::fs::schema;
@@ -26,7 +29,6 @@ use crate::tools::fs::schema;
 pub const CREATE_XLSX: &str = "create_xlsx";
 pub const EDIT_XLSX: &str = "edit_xlsx";
 
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_SHEETS: usize = 255;
 const MAX_CELLS: usize = 500_000;
 /// The format a created date takes when its column's format shows none.
@@ -36,37 +38,18 @@ const VALUES_NOTE: &str = "Formulas have no values in the file until it is opene
 const UNCHECKED_NOTE: &str = "The formulas under unchecked_formulas use syntax the checker does not read; they were written as given. Tell the user which ones could not be verified.";
 
 impl ToolRegistry {
-    /// `create_xlsx` with the engine that builds its files. The standard
-    /// set carries it without one, so a task read back from its log still
-    /// knows what the tool changed.
+    /// The tools that create files, with the engine that builds them. The
+    /// standard set carries them without one, so a task read back from
+    /// its log still knows what each tool changed.
     pub fn with_docengine(mut self, engine: Arc<dyn DocEngine>) -> Self {
         self.register(Arc::new(CreateXlsx {
+            engine: Some(engine.clone()),
+        }));
+        self.register(Arc::new(super::word::CreateDocx {
             engine: Some(engine),
         }));
         self
     }
-}
-
-fn failed(name: &str, e: OfficeError) -> ToolError {
-    ToolError::Failed(format!("{name} {e}"))
-}
-
-fn refused(lines: Vec<String>) -> ToolError {
-    const SHOWN: usize = 20;
-    let more = lines.len().saturating_sub(SHOWN);
-    let mut text = format!(
-        "Nothing was written. Fix these and send the whole call again:\n- {}",
-        lines
-            .iter()
-            .take(SHOWN)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\n- ")
-    );
-    if more > 0 {
-        text.push_str(&format!("\n- and {more} more"));
-    }
-    ToolError::Failed(text)
 }
 
 fn unchecked_json(list: &[Unchecked]) -> Value {
@@ -107,7 +90,9 @@ fn content_of(value: &Value, label: &str) -> Result<Content, String> {
         Value::String(s) if s.starts_with('=') => Content::Formula(s.clone()),
         Value::String(s) => match iso_date(s) {
             Some((y, m, d)) => Content::Date { y, m, d },
-            None => Content::Text(s.clone()),
+            // read_document's grid shows a line break in a cell as <br>;
+            // written back, it is a line break again.
+            None => Content::Text(cell_lines(s).join("\n")),
         },
         _ => {
             return Err(format!(
@@ -117,28 +102,8 @@ fn content_of(value: &Value, label: &str) -> Result<Content, String> {
     })
 }
 
-/// The lock file an office program leaves beside a workbook it has open,
-/// if there is one.
-fn lock_beside(path: &Path) -> Option<String> {
-    let (dir, name) = (path.parent()?, path.file_name()?.to_str()?);
-    [format!("~${name}"), format!(".~lock.{name}#")]
-        .into_iter()
-        .find(|lock| dir.join(lock).exists())
-}
-
 fn xlsx_path(ctx: &ToolCtx, raw: &str) -> Result<PathBuf, ToolError> {
-    let path = ctx.guard.resolve(raw)?;
-    let is_xlsx = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("xlsx"));
-    if !is_xlsx {
-        return Err(ToolError::InvalidArgs(format!(
-            "{} is not an .xlsx file name",
-            display_name(raw)
-        )));
-    }
-    Ok(path)
+    office_path(ctx, raw, "xlsx")
 }
 
 // ------------------------------------------------------------- create_xlsx
@@ -147,12 +112,8 @@ pub struct CreateXlsx {
     pub engine: Option<Arc<dyn DocEngine>>,
 }
 
-fn already_exists(path: &Path, name: &str) -> Option<ToolError> {
-    path.symlink_metadata().is_ok().then(|| {
-        ToolError::Failed(format!(
-            "{name} already exists. create_xlsx makes new files only: choose another name, or use edit_xlsx to change this one."
-        ))
-    })
+fn exists_already(path: &Path, name: &str) -> Option<ToolError> {
+    already_exists(path, name, CREATE_XLSX, EDIT_XLSX)
 }
 
 impl CreateXlsx {
@@ -165,7 +126,7 @@ impl CreateXlsx {
     ) -> Result<(PathBuf, Planned, Arc<dyn DocEngine>), ToolError> {
         let raw = req_str(args, "path")?;
         let path = xlsx_path(ctx, raw)?;
-        if let Some(e) = already_exists(&path, display_name(raw)) {
+        if let Some(e) = exists_already(&path, display_name(raw)) {
             return Err(e);
         }
         let planned = plan(args)?;
@@ -486,45 +447,6 @@ fn plan(args: &Value) -> Result<Planned, ToolError> {
     })
 }
 
-/// The engine's file with its metadata claiming no author and naming no
-/// program: the user directed what went into it.
-fn without_credit(pkg: &mut Package) -> Result<Vec<u8>, OfficeError> {
-    let mut changes = Vec::new();
-    if let Some(app) = pkg.part("docProps/app.xml")? {
-        let doc = parse_xml(&app)?;
-        if let Some(node) =
-            elements(doc.root_element()).find(|n| n.tag_name().name() == "Application")
-        {
-            let r = node.range();
-            changes.push((
-                "docProps/app.xml".to_string(),
-                Some(format!("{}{}", &app[..r.start], &app[r.end..]).into_bytes()),
-            ));
-        }
-    }
-    if let Some(core) = pkg.part("docProps/core.xml")? {
-        let doc = parse_xml(&core)?;
-        let mut spans: Vec<(std::ops::Range<usize>, String)> = elements(doc.root_element())
-            .filter(|n| matches!(n.tag_name().name(), "creator" | "lastModifiedBy"))
-            .map(|n| {
-                let r = n.range();
-                let q: String = core[r.start + 1..]
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/')
-                    .collect();
-                (r, format!("<{q}></{q}>"))
-            })
-            .collect();
-        spans.sort_by_key(|span| std::cmp::Reverse(span.0.start));
-        let mut text = core.clone();
-        for (range, with) in spans {
-            text.replace_range(range, &with);
-        }
-        changes.push(("docProps/core.xml".to_string(), Some(text.into_bytes())));
-    }
-    pkg.rewrite(&changes)
-}
-
 /// Read the finished file back with the core's own reader and hold it to
 /// the spec: every sheet in order, every cell, every formula, nothing
 /// extra, and the mark that makes the program compute on open.
@@ -606,23 +528,6 @@ fn verify(
     Ok(())
 }
 
-fn scratch(ctx: &ToolCtx, what: &str) -> Result<PathBuf, ToolError> {
-    std::fs::create_dir_all(&ctx.tmp_dir).map_err(|e| ToolError::Io(e.to_string()))?;
-    Ok(ctx
-        .tmp_dir
-        .join(format!("{what}-{}.xlsx", ulid::Ulid::new())))
-}
-
-struct Scratch(Vec<PathBuf>);
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        for p in &self.0 {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-}
-
 #[async_trait]
 impl Tool for CreateXlsx {
     fn name(&self) -> &'static str {
@@ -683,14 +588,14 @@ impl Tool for CreateXlsx {
         let raw = req_str(&args, "path")?;
         let (path, planned, engine) = self.prepare(&args, ctx)?;
         let name = display_name(raw).to_string();
-        let exists = |path: &Path| already_exists(path, &name);
+        let exists = |path: &Path| exists_already(path, &name);
         let built = engine
             .xlsx_create(&planned.spec)
             .await
             .map_err(|e| ToolError::Failed(format!("{name} was not created: {e}")))?;
 
-        let first = scratch(ctx, "built")?;
-        let last = scratch(ctx, "final")?;
+        let first = scratch(ctx, "built", "xlsx")?;
+        let last = scratch(ctx, "final", "xlsx")?;
         let _cleanup = Scratch(vec![first.clone(), last.clone()]);
         std::fs::write(&first, &built).map_err(|e| ToolError::Io(e.to_string()))?;
         let bytes = tokio::task::spawn_blocking({
@@ -709,23 +614,7 @@ impl Tool for CreateXlsx {
         .map_err(|e| ToolError::Failed(format!("{name} was not created: {e}")))?
         .map_err(|e| ToolError::Failed(format!("{name} was not created: {e}")))?;
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| ToolError::Io(e.to_string()))?;
-        }
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(exists(&path).unwrap_or_else(|| ToolError::Io(e.to_string())));
-            }
-            Err(e) => return Err(ToolError::Io(format!("{raw}: {e}"))),
-        };
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| ToolError::Io(format!("{raw}: {e}")))?;
+        write_new(&path, raw, &bytes, exists)?;
 
         let mut result = json!({
             "path": path.to_string_lossy(),
@@ -870,11 +759,7 @@ async fn prepare_edit(
     let name = display_name(raw).to_string();
     let path = xlsx_path(ctx, raw)?;
     let edits = edits(args)?;
-    if let Some(lock) = lock_beside(&path) {
-        return Err(ToolError::Failed(format!(
-            "{name} is open in another program: its lock file, {lock}, is beside it. Ask the user to close it there, then try again. Do not remove the lock file yourself: if the user says the file is not open anywhere, tell them a program that quit unexpectedly left {lock} behind, and that they can remove it."
-        )));
-    }
+    refuse_if_open(&path, &name)?;
     let work_path = path.clone();
     let work_name = name.clone();
     let done = tokio::task::spawn_blocking(move || -> Result<xlsx_edit::Edited, ToolError> {

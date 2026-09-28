@@ -7,11 +7,13 @@
 pub mod document;
 pub mod fs;
 pub mod interaction;
+mod office_file;
 pub mod shell;
 pub mod skills;
 pub mod spreadsheet;
 pub mod trash;
 pub mod web;
+pub mod word;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -247,6 +249,8 @@ impl ToolRegistry {
         r.register(Arc::new(document::ReadDocument::default()));
         r.register(Arc::new(spreadsheet::CreateXlsx { engine: None }));
         r.register(Arc::new(spreadsheet::EditXlsx));
+        r.register(Arc::new(word::CreateDocx { engine: None }));
+        r.register(Arc::new(word::EditDocx));
         r.register(Arc::new(fs::WriteFile));
         r.register(Arc::new(fs::EditFile));
         r.register(Arc::new(fs::ListDir));

@@ -1,16 +1,24 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { buildDocx, type DocxSpec } from "./docx";
 import { buildXlsx, type XlsxSpec } from "./xlsx";
 
-interface Request {
-  id: string;
-  op: "xlsx_create";
-  spec: XlsxSpec;
+type Request =
+  | { id: string; op: "xlsx_create"; spec: XlsxSpec }
+  | { id: string; op: "docx_create"; spec: DocxSpec };
+
+function build(request: Request): Promise<Uint8Array> {
+  switch (request.op) {
+    case "xlsx_create":
+      return buildXlsx(request.spec);
+    case "docx_create":
+      return buildDocx(request.spec);
+  }
 }
 
 await listen<Request>("docengine://request", async ({ payload }) => {
   try {
-    const bytes = await buildXlsx(payload.spec);
+    const bytes = await build(payload);
     await invoke("docengine_reply", bytes, {
       headers: { "x-request": payload.id },
     });

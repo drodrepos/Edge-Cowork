@@ -1,0 +1,5 @@
+{
+  "path": "report.docx",
+  "page_size": "letter",
+  "content": "# Quarterly report\n\nThis quarter **revenue rose 12%**, driven by *new customers* and ~~one-off~~ recurring sales. See [the dashboard](https://example.com/dashboard) or run `report --all`.\n\n## Highlights\n\n- Three new regions\n  - North\n  - South\n- Churn down to 2%\n\n1. Close the books\n2. Send the summary\n\n| Region | Sales | Change |\n|:-------|------:|:------:|\n| North | 1,200 | +5% |\n| South | 900 | **-2%** |\n\n> Growth came from existing accounts.\n\n```\ntotal = sum(sales)\nprint(total)\n```\n\n![A small dot](dot.png)\n\n---\n\n\\newpage\n\n## Next steps\n\nPlan the next quarter.\n"
+}
