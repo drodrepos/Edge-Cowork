@@ -16,8 +16,8 @@ use roxmltree::Node;
 use super::docx::{self, Block, numbered_nodes};
 use super::xlsx_edit::EditError;
 use super::{
-    OfficeError, Package, attr, cell_lines, child, children, elements, escape, parse_xml,
-    prefix_of, qname, start_tag_end, table_cell,
+    OfficeError, Package, attr, cell_lines, child, children, elements, escape, fold, loose,
+    opening, parse_xml, prefix_of, qname, replaced, start_tag_end, table_cell,
 };
 
 pub const MAX_CHANGES: usize = 200;
@@ -93,15 +93,6 @@ pub struct Edited {
 
 fn refused(line: impl Into<String>) -> EditError {
     EditError::Refused(vec![line.into()])
-}
-
-fn opening(text: &str) -> String {
-    let flat = text.replace('\n', " ");
-    let mut out: String = flat.chars().take(120).collect();
-    if flat.chars().count() > 120 {
-        out.push('…');
-    }
-    out
 }
 
 /// A paragraph style's name compared the way people write it.
@@ -476,29 +467,6 @@ fn cell_matches(expect: &str, now: &str) -> bool {
     e == loose(now) || e == loose(&table_cell(now))
 }
 
-/// Text as `expect` is compared: typography folded, and every run of
-/// spaces and line breaks one space, so a paragraph quoted in a refusal
-/// on one line still matches when it is copied back.
-fn loose(text: &str) -> String {
-    fold(text).split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Text with Word's typographic characters as their plain forms: curly
-/// quotes and apostrophes, non-breaking and narrow spaces, dashes. One
-/// character for one, so a position in the folded text is the same
-/// position in the text.
-fn fold(text: &str) -> String {
-    text.chars()
-        .map(|c| match c {
-            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' => '\'',
-            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => '"',
-            '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
-            '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
-            c => c,
-        })
-        .collect()
-}
-
 #[derive(Default)]
 struct Planned {
     before: Vec<String>,
@@ -853,19 +821,6 @@ fn rebuild_cells(
         own.replace_range(range, &with);
     }
     Ok(own)
-}
-
-fn replaced(text: &str, spans: &[(usize, usize, String)]) -> String {
-    let mut out = String::new();
-    for (i, c) in text.chars().enumerate() {
-        if let Some((_, _, with)) = spans.iter().find(|(s, _, _)| *s == i) {
-            out.push_str(with);
-        }
-        if !spans.iter().any(|(s, e, _)| (*s..*e).contains(&i)) {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn expected_blocks(

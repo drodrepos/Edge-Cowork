@@ -10,15 +10,15 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use super::office_file::{
-    Scratch, TIMEOUT, already_exists, failed, office_path, refuse_if_open, refused, scratch,
-    without_credit, write_new,
+    Pictures, Scratch, TIMEOUT, already_exists, failed, office_path, picture_raw, quoted,
+    refuse_if_open, refused, scratch, text_run_json, without_credit, write_new,
 };
 use super::{ExecOpts, Tool, ToolCtx, ToolError, display_name, opt_str, req_str};
 use crate::docengine::DocEngine;
 use crate::office::docx::{self, Block};
 use crate::office::docx_edit::{self, Change, Edited, Expected, Op};
 use crate::office::markdown::{self, Doc, Run, Style};
-use crate::office::picture::{self, MAX_PICTURE_BYTES, MAX_PICTURES_BYTES};
+use crate::office::picture;
 use crate::office::xlsx_edit::EditError;
 use crate::office::{Deadline, Format, Package};
 use crate::permission::RiskTier;
@@ -67,18 +67,6 @@ struct Planned {
     pictures: usize,
 }
 
-/// Where a picture the markdown names is: a path inside a working
-/// folder, or a name beside the new document.
-fn picture_raw(src: &str, doc_raw: &str) -> String {
-    if Path::new(src).is_absolute() {
-        return src.to_string();
-    }
-    match Path::new(doc_raw).parent() {
-        Some(dir) => dir.join(src).to_string_lossy().into_owned(),
-        None => src.to_string(),
-    }
-}
-
 fn picture_sources(doc: &Doc) -> Vec<String> {
     let mut out = Vec::new();
     let mut take = |runs: &[Run]| {
@@ -98,107 +86,33 @@ fn picture_sources(doc: &Doc) -> Vec<String> {
     out
 }
 
-struct Pictures<'c> {
-    ctx: &'c ToolCtx,
-    doc_raw: &'c str,
-    total: u64,
-    problems: Vec<String>,
-}
-
-impl Pictures<'_> {
-    /// The picture's run for the engine, fitted to `max_width` pixels, or
-    /// nothing when it cannot be placed (the reason is kept).
-    fn run(&mut self, src: &str, alt: &str, max_width: u32, max_height: u32) -> Option<Value> {
-        let lower = src.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") || lower.contains("://") {
-            self.problems.push(format!(
-                "the picture {src}: pictures come from files in a working folder, not from the web"
-            ));
-            return None;
-        }
-        let raw = picture_raw(src, self.doc_raw);
-        let path = match self.ctx.guard.resolve(&raw) {
-            Ok(p) => p,
-            Err(e) => {
-                self.problems.push(format!("the picture {src}: {e}"));
-                return None;
-            }
-        };
-        let size = match std::fs::metadata(&path) {
-            Ok(m) if m.is_file() => m.len(),
-            _ => {
-                self.problems.push(format!(
-                    "the picture {src} is not a file in a working folder"
-                ));
-                return None;
-            }
-        };
-        if size > MAX_PICTURE_BYTES {
-            self.problems.push(format!(
-                "the picture {src} is over {} MB; make a smaller copy first",
-                MAX_PICTURE_BYTES / (1024 * 1024)
-            ));
-            return None;
-        }
-        self.total += size;
-        if self.total > MAX_PICTURES_BYTES {
-            self.problems.push(format!(
-                "the pictures come to over {} MB together; use fewer or smaller ones",
-                MAX_PICTURES_BYTES / (1024 * 1024)
-            ));
-            return None;
-        }
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.problems.push(format!("the picture {src}: {e}"));
-                return None;
-            }
-        };
-        let measured = match picture::measure(&bytes) {
-            Ok(m) => m,
-            Err(why) => {
-                self.problems.push(format!("the picture {src} {why}"));
-                return None;
-            }
-        };
-        let (w, h) = picture::fit(measured.width, measured.height, max_width, max_height);
-        Some(json!({
-            "t": "img",
-            "data": picture::base64(&bytes),
-            "type": measured.kind.short(),
-            "w": w,
-            "h": h,
-            "alt": alt,
-        }))
-    }
+/// The picture's run for the engine, fitted to `max_width` pixels, or
+/// nothing when it cannot be placed (the reason is kept).
+fn picture_run(
+    pictures: &mut Pictures,
+    src: &str,
+    alt: &str,
+    max_width: u32,
+    max_height: u32,
+) -> Option<Value> {
+    let loaded = pictures.load(src)?;
+    let (w, h) = picture::fit(loaded.width, loaded.height, max_width, max_height);
+    Some(json!({
+        "t": "img",
+        "data": loaded.data,
+        "type": loaded.kind,
+        "w": w,
+        "h": h,
+        "alt": alt,
+    }))
 }
 
 fn runs_json(runs: &[Run], pictures: &mut Pictures, max_width: u32, max_height: u32) -> Value {
     json!(
         runs.iter()
             .filter_map(|r| match r {
-                Run::Text {
-                    text,
-                    bold,
-                    italic,
-                    strike,
-                    code,
-                    link,
-                } => {
-                    let mut v = json!({"t": "text", "v": text});
-                    for (key, on) in [("b", bold), ("i", italic), ("s", strike), ("code", code)] {
-                        if *on {
-                            v[key] = json!(true);
-                        }
-                    }
-                    if let Some(link) = link {
-                        v["link"] = json!(link);
-                    }
-                    Some(v)
-                }
-                Run::Break => Some(json!({"t": "br"})),
-                Run::Image { src, alt } => pictures.run(src, alt, max_width, max_height),
+                Run::Image { src, alt } => picture_run(pictures, src, alt, max_width, max_height),
+                r => text_run_json(r),
             })
             .collect::<Vec<_>>()
     )
@@ -229,12 +143,7 @@ fn plan(args: &Value, ctx: &ToolCtx, doc_raw: &str) -> Result<Planned, ToolError
     }
     let text_width = (width - 2 * MARGIN) / TWIPS_PER_PIXEL;
     let text_height = (height - 2 * MARGIN) / TWIPS_PER_PIXEL * 9 / 10;
-    let mut pictures = Pictures {
-        ctx,
-        doc_raw,
-        total: 0,
-        problems: Vec::new(),
-    };
+    let mut pictures = Pictures::new(ctx, doc_raw);
     let mut blocks = Vec::new();
     let mut made = Vec::new();
     let (mut headings, mut tables, mut count) = (0, 0, 0);
@@ -705,16 +614,6 @@ fn verify_edit(path: &Path, expected: &[Expected]) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-fn quoted(text: &str) -> String {
-    let flat = text.replace('\n', " ");
-    let short: String = flat.chars().take(80).collect();
-    if flat.chars().count() > 80 {
-        format!("\"{short}…\"")
-    } else {
-        format!("\"{short}\"")
-    }
 }
 
 #[async_trait]

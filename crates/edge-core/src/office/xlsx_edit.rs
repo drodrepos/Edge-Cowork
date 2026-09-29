@@ -15,7 +15,7 @@ use super::formula::{self, Here, Scope, Verdict};
 use super::xlsx::{MAX_COLS, MAX_ROWS, SheetInfo, Workbook, col_letters, parse_ref};
 use super::{
     OfficeError, Package, PartChanges, attr, child, children, elements, escape, parse_xml,
-    prefix_of, qname, start_tag_end, table_cell,
+    prefix_of, qname, splice, start_tag_end, table_cell,
 };
 
 /// The most characters a cell holds, and a formula may run to.
@@ -1175,15 +1175,6 @@ fn rebuild_row(text: &str, row: &RowIndex, changed: Vec<(u32, Next)>) -> String 
         .collect();
     let cells: String = body.into_iter().map(|(_, x)| x).collect();
     format!("{tag}{cells}{others}</{q}>")
-}
-
-fn splice(text: &str, mut splices: Vec<(Range<usize>, String)>) -> String {
-    splices.sort_by(|a, b| b.0.start.cmp(&a.0.start).then(b.0.end.cmp(&a.0.end)));
-    let mut out = text.to_string();
-    for (range, with) in splices {
-        out.replace_range(range, &with);
-    }
-    out
 }
 
 fn expect_matches(expect: &str, shown: &str, formula: Option<&str>) -> bool {

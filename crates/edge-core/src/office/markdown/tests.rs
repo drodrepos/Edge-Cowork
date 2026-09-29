@@ -228,3 +228,59 @@ fn a_picture_named_with_parentheses_is_named_whole_in_the_refusal() {
         Block::Para(p) if matches!(p.runs.as_slice(), [Run::Image { src, .. }] if src == "chart (1).png")
     ));
 }
+
+fn text_run(text: &str) -> Run {
+    Run::Text {
+        text: text.into(),
+        bold: false,
+        italic: false,
+        strike: false,
+        code: false,
+        link: None,
+    }
+}
+
+#[test]
+fn a_line_of_slide_text_keeps_what_would_start_a_block() {
+    for line in [
+        "1. Close the books",
+        "2) Hire",
+        "- a dash",
+        "* a star",
+        "+ a plus",
+        "# not a heading",
+        "> not a quote",
+        "---",
+        "***",
+        "```",
+    ] {
+        assert_eq!(inline(line).unwrap(), vec![text_run(line)], "{line}");
+    }
+    assert_eq!(inline("#hashtag").unwrap(), vec![text_run("#hashtag")]);
+}
+
+#[test]
+fn a_line_of_slide_text_takes_emphasis_links_and_breaks() {
+    let runs = inline("**Revenue** up [12%](https://example.com)\nsecond").unwrap();
+    assert_eq!(runs_text(&runs), "Revenue up 12%\nsecond");
+    assert!(matches!(&runs[0], Run::Text { text, bold: true, .. } if text == "Revenue"));
+    assert!(matches!(&runs[2], Run::Text { link: Some(l), .. } if l == "https://example.com"));
+    assert!(matches!(runs[3], Run::Break));
+    assert_eq!(
+        inline("    four spaces in").unwrap(),
+        vec![text_run("four spaces in")]
+    );
+    assert_eq!(inline("***both***").unwrap().len(), 1);
+}
+
+#[test]
+fn a_line_of_slide_text_refuses_html_and_pictures() {
+    assert_eq!(
+        inline("<b>x</b>").unwrap_err(),
+        vec!["HTML is not supported; write the content as markdown".to_string()]
+    );
+    assert_eq!(
+        inline("see ![chart](c.png)").unwrap_err(),
+        vec!["the picture c.png: a picture goes on a picture slide, not in text".to_string()]
+    );
+}

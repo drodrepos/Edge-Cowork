@@ -10,6 +10,7 @@ pub mod interaction;
 mod office_file;
 pub mod shell;
 pub mod skills;
+pub mod slides;
 pub mod spreadsheet;
 pub mod trash;
 pub mod web;
@@ -251,6 +252,8 @@ impl ToolRegistry {
         r.register(Arc::new(spreadsheet::EditXlsx));
         r.register(Arc::new(word::CreateDocx { engine: None }));
         r.register(Arc::new(word::EditDocx));
+        r.register(Arc::new(slides::CreatePptx { engine: None }));
+        r.register(Arc::new(slides::EditPptx));
         r.register(Arc::new(fs::WriteFile));
         r.register(Arc::new(fs::EditFile));
         r.register(Arc::new(fs::ListDir));

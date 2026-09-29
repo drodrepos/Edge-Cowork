@@ -8359,6 +8359,9 @@ impl edge_core::docengine::DocEngine for GoldenEngine {
     async fn docx_create(&self, _spec: &serde_json::Value) -> Result<Vec<u8>, String> {
         Err("not in these tests".into())
     }
+    async fn pptx_create(&self, _spec: &serde_json::Value) -> Result<Vec<u8>, String> {
+        Err("not in these tests".into())
+    }
 }
 
 /// Spreadsheets end to end: a workbook is created on one card and edited

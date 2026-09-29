@@ -600,5 +600,73 @@ pub fn parse(markdown: &str) -> Result<Doc, Vec<String>> {
     }
 }
 
+/// A line of slide text: bold, italic, struck, code, and linked words,
+/// with the text kept as written — a leading `1.`, `-`, `#`, or `>`
+/// stays text, since the line is never a list, heading, or quote. Line
+/// breaks in `text` become breaks. Pictures are refused: they go where
+/// the caller places them.
+pub fn inline(text: &str) -> Result<Vec<Run>, Vec<String>> {
+    static BLOCK_START: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(#{1,6}(\s|$)|>|[-+*](\s|$)|\d{1,9}[.)](\s|$)|```|~~~|=+\s*$)")
+            .expect("a fixed pattern")
+    });
+    static RULE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^([-*_])(\s*[-*_]){2,}\s*$").expect("a fixed pattern")
+    });
+    let mut runs = Vec::new();
+    let mut problems = Vec::new();
+    for (i, line) in text.split('\n').enumerate() {
+        let line = line.trim_end_matches('\r').trim_start();
+        if i > 0 {
+            runs.push(Run::Break);
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+        let escaped = if RULE.is_match(line) || BLOCK_START.is_match(line) {
+            // A number's marker is escaped after its digits, the only
+            // place markdown takes the escape.
+            format!("{}\\{}", &line[..digits], &line[digits..])
+        } else {
+            line.to_string()
+        };
+        match parse(&escaped) {
+            Ok(doc) => {
+                for block in doc.blocks {
+                    match block {
+                        Block::Para(p) => {
+                            for run in p.runs {
+                                match run {
+                                    Run::Image { src, .. } => problem_once(
+                                        &mut problems,
+                                        format!(
+                                            "the picture {src}: a picture goes on a picture slide, not in text"
+                                        ),
+                                    ),
+                                    run => runs.push(run),
+                                }
+                            }
+                        }
+                        _ => {
+                            problem_once(&mut problems, format!("\"{line}\" is not a line of text"))
+                        }
+                    }
+                }
+            }
+            Err(found) => {
+                for p in found {
+                    problem_once(&mut problems, p);
+                }
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(runs)
+    } else {
+        Err(problems)
+    }
+}
+
 #[cfg(test)]
 mod tests;

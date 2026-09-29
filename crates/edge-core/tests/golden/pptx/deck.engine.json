@@ -1,0 +1,705 @@
+{
+  "palette": {
+    "accent": "1F6FB2",
+    "accent_on_dark": "7FB3E6",
+    "band": "EEF3F8",
+    "body_font": "Arial",
+    "chart": [
+      "1F6FB2",
+      "BE8734",
+      "2A9D8F",
+      "7A8699",
+      "C8553D",
+      "6A4C93",
+      "2F4B26",
+      "8A5A44"
+    ],
+    "dark": "14213D",
+    "heading_font": "Georgia",
+    "ink": "1B2430",
+    "light": "FFFFFF",
+    "muted": "5B6573",
+    "muted_on_dark": "B8C2D1",
+    "paper": "FFFFFF"
+  },
+  "slides": [
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Quarterly review"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Third quarter, 2026"
+                }
+              ]
+            }
+          ],
+          "slot": "subtitle"
+        }
+      ],
+      "layout": "title",
+      "notes": "Welcome everyone.\n\nKeep it short."
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Where we stand"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Results and what drove them"
+                }
+              ]
+            }
+          ],
+          "slot": "subtitle"
+        }
+      ],
+      "layout": "section"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Highlights"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "b": true,
+                  "t": "text",
+                  "v": "Revenue"
+                },
+                {
+                  "t": "text",
+                  "v": " up 12% on the quarter"
+                }
+              ]
+            },
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Three new regions"
+                }
+              ]
+            },
+            {
+              "level": 1,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "North and South"
+                }
+              ]
+            },
+            {
+              "level": 1,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "The coast"
+                }
+              ]
+            },
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "1. Hiring is ahead of plan"
+                }
+              ]
+            },
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Details on "
+                },
+                {
+                  "link": "https://example.com",
+                  "t": "text",
+                  "v": "the site"
+                }
+              ]
+            }
+          ],
+          "slot": "body"
+        }
+      ],
+      "layout": "bullets"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Before and after"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Before"
+                }
+              ]
+            }
+          ],
+          "slot": "left_heading"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Manual reports"
+                }
+              ]
+            },
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Weekly close"
+                }
+              ]
+            }
+          ],
+          "slot": "left"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "After"
+                }
+              ]
+            }
+          ],
+          "slot": "right_heading"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Automatic reports"
+                }
+              ]
+            },
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Daily close"
+                }
+              ]
+            }
+          ],
+          "slot": "right"
+        }
+      ],
+      "layout": "two_columns"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Two lists"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Left one"
+                }
+              ]
+            },
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Left two"
+                }
+              ]
+            }
+          ],
+          "slot": "left"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Right one"
+                }
+              ]
+            }
+          ],
+          "slot": "right"
+        }
+      ],
+      "layout": "two_columns"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Sales by region"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "rows": [
+            [
+              [
+                {
+                  "t": "text",
+                  "v": "Region"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "Sales"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "Change"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "t": "text",
+                  "v": "North"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "1,200"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "+8%"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "t": "text",
+                  "v": "South"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "900"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "-2%"
+                }
+              ]
+            ],
+            [
+              [
+                {
+                  "t": "text",
+                  "v": "Coast"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "650"
+                }
+              ],
+              [
+                {
+                  "t": "text",
+                  "v": "+15%"
+                }
+              ]
+            ]
+          ],
+          "slot": "table"
+        }
+      ],
+      "layout": "table"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Customers"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "42%"
+                }
+              ]
+            }
+          ],
+          "slot": "number"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "of new customers came through referrals"
+                }
+              ]
+            }
+          ],
+          "slot": "caption"
+        }
+      ],
+      "layout": "big_number"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "The new office"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "alt": "Opened in August",
+          "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+          "h": 1,
+          "slot": "picture",
+          "type": "png",
+          "w": 1
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Opened in August"
+                }
+              ]
+            }
+          ],
+          "slot": "caption"
+        }
+      ],
+      "layout": "picture"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Sales by quarter"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "categories": [
+            "Q1",
+            "Q2",
+            "Q3"
+          ],
+          "series": [
+            {
+              "name": "2025",
+              "values": [
+                10.0,
+                12.0,
+                14.0
+              ]
+            },
+            {
+              "name": "2026",
+              "values": [
+                11.0,
+                15.0,
+                18.0
+              ]
+            }
+          ],
+          "slot": "chart",
+          "type": "bar"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "In thousands"
+                }
+              ]
+            }
+          ],
+          "slot": "caption"
+        }
+      ],
+      "layout": "chart"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Where sales come from"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "categories": [
+            "North",
+            "South",
+            "Coast"
+          ],
+          "series": [
+            {
+              "name": "Share",
+              "values": [
+                48.0,
+                32.0,
+                20.0
+              ]
+            }
+          ],
+          "slot": "chart",
+          "type": "pie"
+        }
+      ],
+      "layout": "chart"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Visitors"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "categories": [
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr"
+          ],
+          "series": [
+            {
+              "name": "Visitors",
+              "values": [
+                120.0,
+                180.0,
+                150.0,
+                210.0
+              ]
+            }
+          ],
+          "slot": "chart",
+          "type": "line"
+        }
+      ],
+      "layout": "chart"
+    },
+    {
+      "items": [
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Thank you"
+                }
+              ]
+            }
+          ],
+          "slot": "title"
+        },
+        {
+          "paras": [
+            {
+              "level": 0,
+              "runs": [
+                {
+                  "t": "text",
+                  "v": "Questions welcome"
+                },
+                {
+                  "t": "br"
+                },
+                {
+                  "t": "br"
+                },
+                {
+                  "t": "text",
+                  "v": "Thank you for your time"
+                }
+              ]
+            }
+          ],
+          "slot": "subtitle"
+        }
+      ],
+      "layout": "closing"
+    }
+  ],
+  "title": "Quarterly review"
+}

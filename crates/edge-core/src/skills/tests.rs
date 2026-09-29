@@ -394,6 +394,18 @@ fn every_bundled_skill_is_usable() {
             "{message}"
         );
     }
+    assert!(catalog.get("pptx").is_some());
+    for message in [
+        "Make a slide deck for the board meeting.",
+        "Change the title in pitch.pptx",
+        "Turn this into a presentation.",
+    ] {
+        assert_eq!(
+            catalog.hints_for(message).mentioned,
+            vec!["pptx"],
+            "{message}"
+        );
+    }
     assert!(
         catalog
             .hints_for("Summarize report.pdf")

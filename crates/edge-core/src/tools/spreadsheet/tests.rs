@@ -61,6 +61,9 @@ impl DocEngine for FakeEngine {
     async fn docx_create(&self, _spec: &Value) -> Result<Vec<u8>, String> {
         Err("not in these tests".into())
     }
+    async fn pptx_create(&self, _spec: &Value) -> Result<Vec<u8>, String> {
+        Err("not in these tests".into())
+    }
 }
 
 fn golden(case: &str) -> (Value, Vec<u8>) {

@@ -13,4 +13,6 @@ pub trait DocEngine: Send + Sync {
     async fn xlsx_create(&self, spec: &Value) -> Result<Vec<u8>, String>;
     /// A new Word document built from `spec`, likewise.
     async fn docx_create(&self, spec: &Value) -> Result<Vec<u8>, String>;
+    /// A new deck built from `spec`, likewise.
+    async fn pptx_create(&self, spec: &Value) -> Result<Vec<u8>, String>;
 }

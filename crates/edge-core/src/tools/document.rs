@@ -85,7 +85,7 @@ impl Tool for ReadDocument {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Every index entry carries `cut`: true means this reply shows less than all of its item. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
+            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title, and its shapes numbered from 1 in order, each with its kind (title, subtitle, body, text box, shape, table, picture, chart, and others) and the opening of its text, empty placeholders included; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Every index entry carries `cut`: true means this reply shows less than all of its item. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
@@ -123,7 +123,10 @@ impl Tool for ReadDocument {
     ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
         let path = ctx.guard.resolve(raw)?;
-        let max_chars_given = opt_u64(&args, "max_chars").is_some();
+        // A zero is never a request: a model that fills in every field
+        // sends one for each selector it does not mean.
+        let given = |key: &str| opt_u64(&args, key).filter(|n| *n > 0);
+        let max_chars_given = given("max_chars").is_some();
         let request = Request {
             path,
             raw: raw.to_string(),
@@ -132,12 +135,12 @@ impl Tool for ReadDocument {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            from_sheet: opt_u64(&args, "from_sheet").map(|n| n as usize),
-            slide: opt_u64(&args, "slide").map(|n| n as usize),
-            page: opt_u64(&args, "page").map(|n| n as usize),
-            from: opt_u64(&args, "from").unwrap_or(1).max(1) as usize,
-            from_row: opt_u64(&args, "from_row").map(|n| n as usize),
-            max_chars: (opt_u64(&args, "max_chars").unwrap_or(DEFAULT_MAX_CHARS as u64) as usize)
+            from_sheet: given("from_sheet").map(|n| n as usize),
+            slide: given("slide").map(|n| n as usize),
+            page: given("page").map(|n| n as usize),
+            from: given("from").unwrap_or(1) as usize,
+            from_row: given("from_row").map(|n| n as usize),
+            max_chars: (given("max_chars").unwrap_or(DEFAULT_MAX_CHARS as u64) as usize)
                 .clamp(MIN_MAX_CHARS, MAX_MAX_CHARS),
             max_chars_given,
         };
@@ -784,7 +787,22 @@ fn read_xlsx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
 fn slide_entry(slide: &crate::office::pptx::Slide) -> Value {
     let mut v = json!({"n": slide.n, "hidden": slide.hidden, "has_notes": slide.notes.is_some(), "cut": false});
     if let Some(t) = &slide.title {
-        v["title"] = json!(t);
+        v["title"] = json!(t.replace('\n', " "));
+    }
+    v["shapes"] = slide.shapes.iter().map(shape_entry).collect();
+    v
+}
+
+/// A slide's shape in the index: its number, what it is, and the opening
+/// of its text or the shape of its table.
+fn shape_entry(shape: &crate::office::pptx::Shape) -> Value {
+    let mut v = json!({"n": shape.n, "kind": shape.kind.name()});
+    if let Some(text) = shape.edit_text() {
+        v["starts"] = json!(opening(&text));
+    }
+    if let crate::office::pptx::Content::Table(rows) = &shape.content {
+        v["rows"] = json!(rows.len());
+        v["cols"] = json!(rows.iter().map(Vec::len).max().unwrap_or(0));
     }
     v
 }
@@ -2109,9 +2127,12 @@ mod tests {
         assert_eq!(
             all["slides"],
             json!([
-                {"n": 1, "hidden": false, "has_notes": false, "title": "One", "cut": false},
-                {"n": 2, "hidden": false, "has_notes": true, "title": "Two", "cut": false},
-                {"n": 3, "hidden": false, "has_notes": false, "title": "Three", "cut": false}
+                {"n": 1, "hidden": false, "has_notes": false, "title": "One", "cut": false,
+                 "shapes": [{"n": 1, "kind": "title", "starts": "One"}]},
+                {"n": 2, "hidden": false, "has_notes": true, "title": "Two", "cut": false,
+                 "shapes": [{"n": 1, "kind": "title", "starts": "Two"}]},
+                {"n": 3, "hidden": false, "has_notes": false, "title": "Three", "cut": false,
+                 "shapes": [{"n": 1, "kind": "title", "starts": "Three"}]}
             ])
         );
         assert_eq!(
@@ -2143,6 +2164,29 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(message(err), "deck.pptx has 3 slides; there is no slide 4");
+    }
+
+    /// A model filling every field sends zeros for the selectors it does
+    /// not mean; a zero is never a request, so the whole deck is read.
+    #[tokio::test]
+    async fn zero_selectors_ask_for_nothing() {
+        let grant = TempDir::new().unwrap();
+        let title = |t: &str| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="T"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>{t}</a:t></a:r></a:p></p:txBody></p:sp>"#
+            )
+        };
+        let (a, b) = (title("One"), title("Two"));
+        let bytes = testkit::pptx(&[(&a, None, false), (&b, None, false)]);
+        let path = testkit::write(grant.path(), "deck.pptx", &bytes);
+        let all = run(
+            &ReadDocument::default(),
+            &ctx(&grant),
+            json!({"path": path.to_string_lossy(), "slide": 0, "page": 0, "from": 0, "from_row": 0, "from_sheet": 0, "max_chars": 0, "sheet": ""}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(all["content"], "## Slide 1: One\n\n## Slide 2: Two");
     }
 
     #[tokio::test]

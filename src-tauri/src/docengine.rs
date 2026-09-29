@@ -152,6 +152,9 @@ impl DocEngine for WindowEngine {
     async fn docx_create(&self, spec: &Value) -> Result<Vec<u8>, String> {
         self.request("docx_create", spec).await
     }
+    async fn pptx_create(&self, spec: &Value) -> Result<Vec<u8>, String> {
+        self.request("pptx_create", spec).await
+    }
 }
 
 fn from_engine(webview: &Webview) -> Result<(), String> {

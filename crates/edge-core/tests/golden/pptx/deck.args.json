@@ -1,0 +1,18 @@
+{
+  "path": "deck.pptx",
+  "palette": "harbor",
+  "slides": [
+    {"layout": "title", "title": "Quarterly review", "subtitle": "Third quarter, 2026", "notes": "Welcome everyone.\n\nKeep it short."},
+    {"layout": "section", "title": "Where we stand", "subtitle": "Results and what drove them"},
+    {"layout": "bullets", "title": "Highlights", "bullets": ["**Revenue** up 12% on the quarter", "Three new regions", "  North and South", "  The coast", "1. Hiring is ahead of plan", "Details on [the site](https://example.com)"]},
+    {"layout": "two_columns", "title": "Before and after", "columns": [{"heading": "Before", "bullets": ["Manual reports", "Weekly close"]}, {"heading": "After", "bullets": ["Automatic reports", "Daily close"]}]},
+    {"layout": "two_columns", "title": "Two lists", "columns": [{"heading": "", "bullets": ["Left one", "Left two"]}, {"heading": "", "bullets": ["Right one"]}]},
+    {"layout": "table", "title": "Sales by region", "table": [["Region", "Sales", "Change"], ["North", "1,200", "+8%"], ["South", "900", "-2%"], ["Coast", "650", "+15%"]]},
+    {"layout": "big_number", "title": "Customers", "number": "42%", "caption": "of new customers came through referrals"},
+    {"layout": "picture", "title": "The new office", "picture": "dot.png", "caption": "Opened in August"},
+    {"layout": "chart", "title": "Sales by quarter", "chart": {"type": "bar", "categories": ["Q1", "Q2", "Q3"], "series": [{"name": "2025", "values": [10, 12, 14]}, {"name": "2026", "values": [11, 15, 18]}]}, "caption": "In thousands"},
+    {"layout": "chart", "title": "Where sales come from", "chart": {"type": "pie", "categories": ["North", "South", "Coast"], "series": [{"name": "Share", "values": [48, 32, 20]}]}},
+    {"layout": "chart", "title": "Visitors", "chart": {"type": "line", "categories": ["Jan", "Feb", "Mar", "Apr"], "series": [{"name": "Visitors", "values": [120, 180, 150, 210]}]}},
+    {"layout": "closing", "title": "Thank you", "subtitle": "Questions welcome\n\nThank you for your time"}
+  ]
+}

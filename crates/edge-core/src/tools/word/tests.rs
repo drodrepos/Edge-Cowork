@@ -64,6 +64,9 @@ impl DocEngine for FakeEngine {
         self.seen.lock().unwrap().push(spec.clone());
         self.reply.clone()
     }
+    async fn pptx_create(&self, _spec: &Value) -> Result<Vec<u8>, String> {
+        Err("not in these tests".into())
+    }
 }
 
 fn golden_bytes(case: &str) -> Vec<u8> {

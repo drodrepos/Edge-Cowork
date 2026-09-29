@@ -46,6 +46,9 @@ impl ToolRegistry {
             engine: Some(engine.clone()),
         }));
         self.register(Arc::new(super::word::CreateDocx {
+            engine: Some(engine.clone()),
+        }));
+        self.register(Arc::new(super::slides::CreatePptx {
             engine: Some(engine),
         }));
         self

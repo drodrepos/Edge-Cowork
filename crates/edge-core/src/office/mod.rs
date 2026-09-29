@@ -18,6 +18,7 @@ pub mod markdown;
 pub mod pdf;
 pub mod picture;
 pub mod pptx;
+pub mod pptx_edit;
 #[cfg(test)]
 pub(crate) mod testkit;
 pub mod xlsx;
@@ -251,6 +252,17 @@ impl Package {
     /// no such part. The cap is enforced on the bytes actually inflated,
     /// not on the size the header declares.
     pub fn part(&mut self, name: &str) -> Result<Option<String>, OfficeError> {
+        let Some(bytes) = self.part_bytes(name)? else {
+            return Ok(None);
+        };
+        let text = String::from_utf8(bytes)
+            .map_err(|_| OfficeError::Unreadable(format!("the part {name} is not UTF-8")))?;
+        Ok(Some(text))
+    }
+
+    /// One part's bytes, within the part cap, as [`Package::part`] reads
+    /// them.
+    pub fn part_bytes(&mut self, name: &str) -> Result<Option<Vec<u8>>, OfficeError> {
         let Some(actual) = self.locate(name) else {
             return Ok(None);
         };
@@ -271,9 +283,7 @@ impl Package {
         if bytes.len() as u64 > MAX_PART_BYTES {
             return Err(OfficeError::TooLarge(part_too_large(name)));
         }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| OfficeError::Unreadable(format!("the part {name} is not UTF-8")))?;
-        Ok(Some(text))
+        Ok(Some(bytes))
     }
 
     /// A copy of the package with `changes` applied: a part named there is
@@ -755,6 +765,94 @@ impl Warnings {
     pub fn as_slice(&self) -> &[String] {
         &self.0
     }
+}
+
+/// Text as `expect` is compared: typography folded, and every run of
+/// spaces and line breaks one space, so a paragraph quoted in a refusal
+/// on one line still matches when it is copied back.
+pub(crate) fn loose(text: &str) -> String {
+    fold(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Text with a word processor's typographic characters as their plain forms: curly
+/// quotes and apostrophes, non-breaking and narrow spaces, dashes. One
+/// character for one, so a position in the folded text is the same
+/// position in the text.
+pub(crate) fn fold(text: &str) -> String {
+    text.chars().map(fold_char).collect()
+}
+
+/// One character of [`fold`].
+pub(crate) fn fold_char(c: char) -> char {
+    match c {
+        '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2032}' => '\'',
+        '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{2033}' => '"',
+        '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+        '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+        c => c,
+    }
+}
+
+/// `text` with each range replaced by its text; the ranges never overlap.
+pub(crate) fn splice(text: &str, mut splices: Vec<(std::ops::Range<usize>, String)>) -> String {
+    splices.sort_by(|a, b| b.0.start.cmp(&a.0.start).then(b.0.end.cmp(&a.0.end)));
+    let mut out = text.to_string();
+    for (range, with) in splices {
+        out.replace_range(range, &with);
+    }
+    out
+}
+
+/// `text` with each char span replaced by its text, text added at the end
+/// included: the one definition of what a text reads as after its changes.
+pub(crate) fn replaced(text: &str, spans: &[(usize, usize, String)]) -> String {
+    let mut out = String::new();
+    let mut len = 0;
+    for (i, c) in text.chars().enumerate() {
+        if let Some((_, _, with)) = spans.iter().find(|(s, _, _)| *s == i) {
+            out.push_str(with);
+        }
+        if !spans.iter().any(|(s, e, _)| (*s..*e).contains(&i)) {
+            out.push(c);
+        }
+        len = i + 1;
+    }
+    for (_, _, with) in spans.iter().filter(|(s, e, _)| *s == len && *e == len) {
+        out.push_str(with);
+    }
+    out
+}
+
+/// The opening of a paragraph's or shape's text for a refusal to quote, on
+/// one line, so a quote copied back as `expect` still matches.
+pub(crate) fn opening(text: &str) -> String {
+    let flat = text.replace('\n', " ");
+    let mut out: String = flat.chars().take(120).collect();
+    if flat.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+/// An element's start tag with the attribute `name` set to `value`, right
+/// after the element's name, and the attributes named in `strip` taken
+/// out; however the tag's attributes are spaced.
+pub(crate) fn with_attribute(tag: &str, name: &str, value: &str, strip: &[&str]) -> String {
+    let mut out = tag.to_string();
+    for gone in strip.iter().chain(std::iter::once(&name)) {
+        let pattern = format!(r#"\s{}\s*=\s*(?:"[^"]*"|'[^']*')"#, regex::escape(gone));
+        let re = regex::Regex::new(&pattern).expect("an escaped name makes a valid pattern");
+        out = re.replace_all(&out, "").into_owned();
+    }
+    let name_end = out[1..]
+        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')
+        .map_or(out.len(), |i| i + 1);
+    format!(
+        "{} {name}=\"{}\"{}",
+        &out[..name_end],
+        escape(value),
+        &out[name_end..]
+    )
 }
 
 /// A pipe-table cell: pipes escaped, and each line break shown as
