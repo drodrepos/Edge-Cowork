@@ -406,6 +406,28 @@ fn every_bundled_skill_is_usable() {
             "{message}"
         );
     }
+    assert!(catalog.get("pdf").is_some());
+    for message in [
+        "Save the summary as a PDF.",
+        "Fill out the form in application.pdf",
+        "Merge these PDFs into one packet.",
+        "Rotate the page that is upside down in scan.pdf",
+    ] {
+        assert_eq!(
+            catalog.hints_for(message).mentioned,
+            vec!["pdf"],
+            "{message}"
+        );
+    }
+    // A Word document made from a PDF needs the pdf skill's conversion
+    // steps as well as the Word skill (live run, 2026-09-30: only the
+    // Word skill was offered, and its steps were never read).
+    assert_eq!(
+        catalog
+            .hints_for("Turn brief.pdf into a Word document.")
+            .mentioned,
+        vec!["docx", "pdf"]
+    );
     assert!(
         catalog
             .hints_for("Summarize report.pdf")

@@ -2360,6 +2360,9 @@ mod tests {
                 "edit_docx",
                 "create_pptx",
                 "edit_pptx",
+                "create_pdf",
+                "edit_pdf",
+                "combine_pdf",
                 "write_file",
                 "edit_file",
                 "list_dir",
@@ -2372,7 +2375,7 @@ mod tests {
                 "update_plan"
             ]
         );
-        assert_eq!(r.defs().len(), 18);
+        assert_eq!(r.defs().len(), 21);
         assert!(r.get("read_file").is_some());
         assert!(r.get("nonexistent").is_none());
     }

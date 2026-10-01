@@ -86,6 +86,9 @@ pub enum AgentEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         preview: Option<String>,
+        /// Every path the call names, spelled as the call wrote them: the
+        /// files it reads as well as the one it writes.
+        paths: Vec<String>,
         /// Set when this is the blast-radius pause card: mutations a
         /// remembered rule auto-approved this run before the gate stopped
         /// to check in.
@@ -108,10 +111,11 @@ pub enum AgentEvent {
         escalation: Option<String>,
         /// Set on destructive cards: each entry bound for the Trash with
         /// its kind and size, and the model's stated reason. The card
-        /// itemises from this rather than from bare `args` paths.
+        /// itemises from this rather than from bare `args` paths. Boxed:
+        /// only a deletion's card carries it.
         #[serde(skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        trash_detail: Option<TrashDetail>,
+        #[ts(optional, as = "Option<TrashDetail>")]
+        trash_detail: Option<Box<TrashDetail>>,
     },
     AskUser {
         call_id: String,
@@ -233,6 +237,7 @@ mod tests {
             escalation: None,
             trash_detail: None,
             preview: None,
+            paths: Vec::new(),
         })
         .unwrap();
         for key in ["requestId", "callId", "canRemember", "destructive", "tier"] {

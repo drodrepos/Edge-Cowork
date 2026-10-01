@@ -274,6 +274,12 @@ pub enum SessionEntry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         preview: Option<String>,
+        /// Every path the call names, spelled as the call wrote them when it
+        /// made the card; a card restored after a restart lists the same.
+        /// Absent in older logs, whose cards list the call's own path
+        /// arguments.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paths: Vec<String>,
         /// Set when this card is the blast-radius pause: how many mutations
         /// a remembered rule had auto-approved this run before the gate
         /// stopped to check in. Absent on ordinary cards and in old logs.
@@ -1809,6 +1815,7 @@ mod tests {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
             SessionEntry::ApprovalDecision {
                 request_id: "apr1".into(),
@@ -1877,6 +1884,7 @@ mod tests {
             }),
             can_remember: false,
             preview: None,
+            paths: Vec::new(),
         };
         let line = serde_json::to_string(&entry).unwrap();
         assert!(

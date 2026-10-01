@@ -54,6 +54,13 @@ can_remember?: boolean,
  */
 preview?: string, 
 /**
+ * Every path the call names, spelled as the call wrote them when it
+ * made the card; a card restored after a restart lists the same.
+ * Absent in older logs, whose cards list the call's own path
+ * arguments.
+ */
+paths?: Array<string>, 
+/**
  * Set when this card is the blast-radius pause: how many mutations
  * a remembered rule had auto-approved this run before the gate
  * stopped to check in. Absent on ordinary cards and in old logs.

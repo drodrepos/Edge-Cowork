@@ -7,6 +7,7 @@ mod commands;
 mod docengine;
 mod notify;
 mod pdf;
+mod pdf_print;
 mod state;
 
 use state::AppState;
@@ -28,6 +29,7 @@ pub fn run() {
             let state = AppState::bootstrap(app.handle())?;
             let engine = std::sync::Arc::new(docengine::WindowEngine::new(app.handle().clone()));
             state.set_docengine(engine.clone());
+            state.set_pdf(std::sync::Arc::new(pdf::PdfKit::new(app.handle().clone())));
             app.manage(engine);
             appearance::apply(app.handle(), state.appearance()?);
             notify::install(app.handle(), state.settings()?.notifications);

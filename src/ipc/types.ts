@@ -178,4 +178,9 @@ export interface PendingApproval {
       (a skill save): shown whole, and carried by the log so a restored
       card shows the same. */
   preview?: string;
+  /** Every path the call names, spelled as the call wrote them: the files
+      it reads (a picture a new document places) as well as the one it
+      writes. Carried by the log; empty on cards from older logs, which
+      list the call's own path arguments. */
+  paths: string[];
 }

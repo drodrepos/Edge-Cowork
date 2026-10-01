@@ -8,6 +8,7 @@ pub mod document;
 pub mod fs;
 pub mod interaction;
 mod office_file;
+pub mod pdf;
 pub mod shell;
 pub mod skills;
 pub mod slides;
@@ -23,7 +24,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::office::pdf::PdfReader;
+use crate::office::pdf::Pdf;
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
 use crate::sandbox::backup::BackupStore;
@@ -70,7 +71,7 @@ pub struct ToolCtx {
     pub tmp_dir: std::path::PathBuf,
     /// The platform's PDF reader, supplied by the shell; the engine has
     /// no PDF parser of its own.
-    pub pdf: Arc<dyn PdfReader>,
+    pub pdf: Arc<dyn Pdf>,
 }
 
 /// Per-execution options the *runtime* decides — never the model.
@@ -254,6 +255,9 @@ impl ToolRegistry {
         r.register(Arc::new(word::EditDocx));
         r.register(Arc::new(slides::CreatePptx { engine: None }));
         r.register(Arc::new(slides::EditPptx));
+        r.register(Arc::new(pdf::CreatePdf));
+        r.register(Arc::new(pdf::EditPdf));
+        r.register(Arc::new(pdf::CombinePdf));
         r.register(Arc::new(fs::WriteFile));
         r.register(Arc::new(fs::EditFile));
         r.register(Arc::new(fs::ListDir));

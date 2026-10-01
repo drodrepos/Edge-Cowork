@@ -582,6 +582,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
             escalation: event.escalation,
             trashDetail: event.trashDetail,
             preview: event.preview,
+            paths: event.paths,
           },
         });
         break;
@@ -1289,6 +1290,7 @@ function pendingFromLog(entries: SessionEntry[]): {
         escalation: entry.escalation,
         trashDetail: entry.trash_detail,
         preview: entry.preview,
+        paths: entry.paths ?? [],
       },
       pendingQuestions: null,
       status: "awaiting_approval",

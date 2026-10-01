@@ -346,3 +346,88 @@ async fn the_effort_word_is_sent_only_when_set() {
     );
     assert_eq!(requests[1]["reasoning_effort"], "high");
 }
+
+/// The error a stream ends with, if it ends with one.
+fn final_error(events: &[ProviderEvent]) -> Option<&str> {
+    match events.last() {
+        Some(ProviderEvent::Error(e)) => Some(e.as_str()),
+        _ => None,
+    }
+}
+
+/// Live run of the PDF tools, 2026-09-30: replies cut off within a second,
+/// empty, over and over in one task, and all anyone saw was "stream ended
+/// unexpectedly". A provider that stops a reply sends its reason inside
+/// the stream before closing it; the reason is what the user sees.
+#[tokio::test]
+async fn an_error_the_provider_sends_inside_the_stream_is_shown_in_its_words() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![SseChunk::Raw(
+            json!({
+                "error": {
+                    "message": "Provider returned error",
+                    "code": 400,
+                    "metadata": {"raw": "messages: an assistant message must not be empty"}
+                }
+            })
+            .to_string(),
+        )],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(
+        final_error(&events),
+        Some(
+            "the provider stopped the reply: Provider returned error (code 400): messages: an assistant message must not be empty"
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_error_given_as_plain_text_or_beside_a_finish_is_shown_too() {
+    let server = MockServer::start(vec![
+        MockTurn {
+            chunks: vec![SseChunk::Raw(
+                json!({"error": "Rate limit exceeded"}).to_string(),
+            )],
+        },
+        MockTurn {
+            chunks: vec![
+                SseChunk::Text("partial".into()),
+                SseChunk::Raw(
+                    json!({
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}],
+                        "error": {"message": "Upstream timed out", "code": "timeout"}
+                    })
+                    .to_string(),
+                ),
+                SseChunk::Done,
+            ],
+        },
+    ])
+    .await;
+    let first = collect(&server).await;
+    assert_eq!(
+        final_error(&first),
+        Some("the provider stopped the reply: Rate limit exceeded")
+    );
+    let second = collect(&server).await;
+    assert_eq!(joined_text(&second), "partial");
+    assert_eq!(
+        final_error(&second),
+        Some("the provider stopped the reply: Upstream timed out (code timeout)")
+    );
+}
+
+#[tokio::test]
+async fn a_finish_marked_error_with_no_reason_still_ends_as_an_error() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![SseChunk::FinishReason("error".into()), SseChunk::Done],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(
+        final_error(&events),
+        Some("the provider stopped the reply and gave no reason")
+    );
+}

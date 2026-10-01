@@ -16,11 +16,12 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::office::docx::{self, Block};
-use crate::office::pdf::PdfReader;
+use crate::office::pdf::{Field, FieldKind, Mark, Pdf};
 use crate::office::pptx::{Deck, SlideInfo};
 use crate::office::xlsx::{Sheet, SheetInfo, SheetRead, Workbook};
 use crate::office::{
-    Deadline, Format, OfficeError, Package, Sniff, Warnings, delimited, pipe_row, pipe_rule, sniff,
+    Deadline, Format, Link, OfficeError, Package, Sniff, Warnings, delimited, link_words,
+    links_json, pipe_row, pipe_rule, sniff,
 };
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
@@ -85,7 +86,7 @@ impl Tool for ReadDocument {
     fn def(&self) -> ToolDef {
         ToolDef {
             name: self.name().into(),
-            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title, and its shapes numbered from 1 in order, each with its kind (title, subtitle, body, text box, shape, table, picture, chart, and others) and the opening of its text, empty placeholders included; for a PDF, the pages; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Every index entry carries `cut`: true means this reply shows less than all of its item. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
+            description: "Read a document from a working folder: Word (.docx), Excel (.xlsx), PowerPoint (.pptx), PDF, or CSV. The text comes back as markdown in `content`, with an index beside it: for a Word file, each paragraph's number, style, and opening words, and each table's number and shape; for a spreadsheet, each sheet's grid with the values the file holds plus every formula as it appears in the formula bar — nothing is recalculated, the values are what the last save left; for a deck, each slide's number and title, and its shapes numbered from 1 in order, each with its kind (title, subtitle, body, text box, shape, table, picture, chart, and others) and the opening of its text, empty placeholders included; a paragraph, table, or shape with links lists each link's words and address; for a PDF, the pages, each with how many pictures it has (pictures are not read), its links and where they go, its form fields (name, kind, and value, as edit_pdf fills them) and its annotations, numbered through the document; for CSV, the rows. max_chars caps everything returned. A long document stops there with truncated: true and a `continue` object holding the exact arguments for the next call; pass them as they are. Every index entry carries `cut`: true means this reply shows less than all of its item. Dates in spreadsheets are shown as dates. Use read_file for plain-text files.".into(),
             parameters: schema(
                 json!({
                     "path": {"type": "string", "description": "Absolute path inside a working folder"},
@@ -162,11 +163,7 @@ fn failed(name: &str, e: OfficeError) -> ToolError {
     ToolError::Failed(format!("{name} {e}"))
 }
 
-fn read_any(
-    request: &Request,
-    pdf: &dyn PdfReader,
-    deadline: Deadline,
-) -> Result<Value, ToolError> {
+fn read_any(request: &Request, pdf: &dyn Pdf, deadline: Deadline) -> Result<Value, ToolError> {
     let head =
         head_bytes(&request.path).map_err(|e| ToolError::Io(format!("{}: {e}", request.raw)))?;
     match sniff(&head) {
@@ -468,6 +465,9 @@ fn paragraph_entry(p: &docx::Paragraph) -> Value {
     if let Some(list) = p.list {
         item["list"] = json!({"level": list.level, "ordered": list.ordered});
     }
+    if !p.links.is_empty() {
+        item["links"] = links_json(&p.links);
+    }
     item
 }
 
@@ -478,12 +478,16 @@ fn mark_cut(entry: &mut Value) {
 }
 
 fn table_entry(t: &docx::Table) -> Value {
-    json!({
+    let mut item = json!({
         "n": t.n,
         "rows": t.rows.len(),
         "cols": t.rows.iter().map(Vec::len).max().unwrap_or(0),
         "cut": false,
-    })
+    });
+    if !t.links.is_empty() {
+        item["links"] = links_json(&t.links);
+    }
+    item
 }
 
 /// The first body row a table shows: its second row, or the row the
@@ -804,6 +808,9 @@ fn shape_entry(shape: &crate::office::pptx::Shape) -> Value {
         v["rows"] = json!(rows.len());
         v["cols"] = json!(rows.iter().map(Vec::len).max().unwrap_or(0));
     }
+    if !shape.links.is_empty() {
+        v["links"] = links_json(&shape.links);
+    }
     v
 }
 
@@ -858,11 +865,7 @@ fn read_pptx(request: &Request, pkg: &mut Package, main: &str) -> Result<Value, 
     Ok(v)
 }
 
-fn read_pdf(
-    request: &Request,
-    pdf: &dyn PdfReader,
-    deadline: Deadline,
-) -> Result<Value, ToolError> {
+fn read_pdf(request: &Request, pdf: &dyn Pdf, deadline: Deadline) -> Result<Value, ToolError> {
     let name = &request.name;
     let doc = pdf
         .open(&request.path)
@@ -883,17 +886,79 @@ fn read_pdf(
             None => at(&[("from", json!(p))]),
         }
     };
+    let fields = doc.fields();
+    let marks = doc.marks();
+    let facts = doc.facts();
     let mut reply = Reply::new(request, Warnings::default());
+    if facts.protected {
+        reply.warnings.note("This PDF is protected against changes by its author; edit_pdf and combine_pdf will not change it or take pages from it.");
+    }
+    if facts.signed {
+        reply.warnings.note("This PDF is signed; any change would break the signature, so edit_pdf and combine_pdf will not change it or take pages from it.");
+    }
+    if facts.attachments {
+        reply.warnings.note("This PDF carries files attached inside it; edit_pdf will not change it, since saving would remove them, and combine_pdf does not carry them over.");
+    }
+    if facts.xml_form && !fields.is_empty() {
+        reply.warnings.note(
+            "This PDF's form also keeps its data in XML form data, which edit_pdf cannot fill.",
+        );
+    }
     let mut shown = Vec::new();
     let mut any_text = false;
     for p in pages {
         deadline.check().map_err(|e| failed(name, e))?;
         let text = doc.page_text(p - 1);
         any_text |= !text.trim().is_empty();
-        let entry = json!({"n": p, "chars": chars(&text), "cut": false});
+        let mut entry = json!({"n": p, "chars": chars(&text), "cut": false});
+        let mut body = format!("## Page {p}\n\n{}", text.trim());
+        let turn = doc.page_turn(p - 1);
+        if turn != 0 {
+            entry["turned"] = json!(turn);
+            body.push_str(&format!("\n\nTurned: {turn} degrees clockwise."));
+        }
+        let pictures = doc.page_pictures(p - 1);
+        if pictures > 0 {
+            entry["pictures"] = json!(pictures);
+            let s = if pictures == 1 { "" } else { "s" };
+            body.push_str(&format!(
+                "\n\nPictures: {pictures} picture{s} on this page, not read: the app reads a PDF's text, not its pictures."
+            ));
+        }
+        let page_links: Vec<Link> = doc
+            .page_links(p - 1)
+            .into_iter()
+            .map(|l| Link {
+                text: link_words(&l.text),
+                ..l
+            })
+            .collect();
+        if !page_links.is_empty() {
+            entry["links"] = links_json(&page_links);
+        }
+        let on_page: Vec<&Field> = fields.iter().filter(|f| f.page == p).collect();
+        if !on_page.is_empty() {
+            entry["fields"] = json!(on_page.len());
+            body.push_str("\n\nForm fields:");
+            for f in on_page {
+                body.push_str(&format!("\n- {}", field_line(f)));
+            }
+        }
+        let page_marks: Vec<(usize, &Mark)> = marks
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.page == p)
+            .collect();
+        if !page_marks.is_empty() {
+            entry["annotations"] = json!(page_marks.len());
+            body.push_str("\n\nAnnotations:");
+            for (i, m) in page_marks {
+                body.push_str(&format!("\n- {}: {}", i + 1, mark_line(m)));
+            }
+        }
         let outcome = reply.offer(Piece {
             position: position(p),
-            text: format!("## Page {p}\n\n{}", text.trim()),
+            text: body,
             sep: "\n\n",
             entry_cost: json_chars(&entry) + 1,
             label: format!("Page {p}"),
@@ -917,6 +982,42 @@ fn read_pdf(
     v["page_count"] = json!(count);
     v["pages"] = json!(shown);
     Ok(v)
+}
+
+/// A form field as read_document shows it: its name as edit_pdf takes it,
+/// its kind, and its value.
+fn field_line(f: &Field) -> String {
+    let mut kind = f.kind.word().to_string();
+    if matches!(f.kind, FieldKind::Radio | FieldKind::Choice) && !f.options.is_empty() {
+        let options: Vec<String> = f.options.iter().map(|o| format!("\"{o}\"")).collect();
+        kind = format!("{kind} of {}", options.join(", "));
+    }
+    if f.read_only {
+        kind.push_str(", read-only");
+    }
+    match f.kind {
+        FieldKind::Signature | FieldKind::Button => format!("\"{}\" ({kind})", f.name),
+        FieldKind::Checkbox => format!("\"{}\" ({kind}): {}", f.name, f.value),
+        _ => format!("\"{}\" ({kind}): \"{}\"", f.name, f.value),
+    }
+}
+
+/// An annotation as read_document shows it: its kind, who made it, and
+/// what it says or covers.
+fn mark_line(m: &Mark) -> String {
+    let by = if m.author.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" by {}", m.author.trim())
+    };
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !m.text.trim().is_empty() {
+        format!("{}{by}: \"{}\"", m.kind, flat(&m.text))
+    } else if !m.covers.trim().is_empty() {
+        format!("{}{by} on \"{}\"", m.kind, flat(&m.covers))
+    } else {
+        format!("{}{by}", m.kind)
+    }
 }
 
 fn read_csv(request: &Request, deadline: Deadline) -> Result<Value, ToolError> {
@@ -1008,7 +1109,7 @@ mod tests {
     use std::time::Instant;
     use tempfile::TempDir;
 
-    fn ctx_with(grant: &TempDir, pdf: Arc<dyn PdfReader>) -> ToolCtx {
+    fn ctx_with(grant: &TempDir, pdf: Arc<dyn Pdf>) -> ToolCtx {
         ToolCtx {
             guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
             trasher: Arc::new(MockTrasher::new(grant.path().join("graveyard"))),
@@ -2588,5 +2689,108 @@ mod tests {
         .await
         .unwrap_err();
         assert!(message(err).starts_with("budget_2026.xlsx is too large to read"));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::ReadDocument;
+    use crate::office::pdf::NoPdf;
+    use crate::sandbox::PathGuard;
+    use crate::sandbox::backup::BackupStore;
+    use crate::sandbox::testutil::MockTrasher;
+    use crate::tools::{ExecOpts, Tool, ToolCtx};
+
+    fn read(golden: &str) -> Value {
+        let grant = TempDir::new().unwrap();
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden")
+            .join(golden);
+        let path = grant.path().join(from.file_name().unwrap());
+        std::fs::copy(&from, &path).unwrap();
+        read_path(&grant, &path)
+    }
+
+    fn read_path(grant: &TempDir, path: &Path) -> Value {
+        let ctx = ToolCtx {
+            guard: PathGuard::new([grant.path().to_path_buf()]).unwrap(),
+            trasher: Arc::new(MockTrasher::new(grant.path().join("graveyard"))),
+            backup: Arc::new(BackupStore::new(
+                grant.path().join("session"),
+                vec![grant.path().to_path_buf()],
+            )),
+            tmp_dir: grant.path().join("tmp"),
+            pdf: Arc::new(NoPdf),
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(ReadDocument::default().execute(
+            json!({"path": path.to_string_lossy()}),
+            &ctx,
+            &ExecOpts::default(),
+        ))
+        .unwrap()
+    }
+
+    fn links_in(entries: &Value) -> Vec<Value> {
+        entries
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.get("links"))
+            .flat_map(|l| l.as_array().cloned().unwrap_or_default())
+            .collect()
+    }
+
+    /// Live run, 2026-09-30: a model that had just written a link into a
+    /// Word document could not see it with read_document, and went to the
+    /// shell to look inside the file. The index gives each paragraph's,
+    /// table's, and shape's links, in files the app's own engines write.
+    #[test]
+    fn a_word_documents_links_are_in_its_paragraph_index() {
+        let out = read("docx/report.docx");
+        assert_eq!(
+            links_in(&out["paragraphs"]),
+            [json!({"text": "the dashboard", "target": "https://example.com/dashboard"})]
+        );
+        assert!(!out["content"].as_str().unwrap().contains("https://"));
+    }
+
+    /// Review of the PDF unit: two separate links to one address in a
+    /// paragraph were read as one link, "supportsupport". In Word each
+    /// link is whole.
+    #[test]
+    fn two_word_links_to_one_address_stay_two() {
+        let grant = TempDir::new().unwrap();
+        let body = r#"<w:p><w:r><w:t xml:space="preserve">Email </w:t></w:r><w:hyperlink r:id="rId9"><w:r><w:t>support</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> today or </w:t></w:r><w:hyperlink r:id="rId9"><w:r><w:t>support</w:t></w:r></w:hyperlink><w:r><w:t xml:space="preserve"> later.</w:t></w:r></w:p>"#;
+        let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId9" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="mailto:s@example.com" TargetMode="External"/></Relationships>"#;
+        let bytes = crate::office::testkit::docx(body, &[("word/_rels/document.xml.rels", rels)]);
+        let path = crate::office::testkit::write(grant.path(), "note.docx", &bytes);
+        let out = read_path(&grant, &path);
+        let link = json!({"text": "support", "target": "mailto:s@example.com"});
+        assert_eq!(links_in(&out["paragraphs"]), [link.clone(), link]);
+    }
+
+    #[test]
+    fn a_decks_links_are_in_its_shape_index() {
+        let out = read("pptx/deck.pptx");
+        let links: Vec<Value> = out["slides"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| links_in(&s["shapes"]))
+            .collect();
+        assert_eq!(
+            links,
+            [json!({"text": "the site", "target": "https://example.com"})]
+        );
     }
 }

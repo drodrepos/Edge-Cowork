@@ -32,9 +32,13 @@ HTML, footnotes, and links to files are refused with the reasons. Put a note in 
 
 The tool refuses to replace a file that exists. Pick a new name, or change the existing file with `edit_docx`.
 
-## 3. Change an existing document
+## 3. A Word document made from a PDF
 
-1. Read it first with `read_document`. The reply's `paragraphs` list gives each paragraph's number, style, and opening words, and `tables` gives each table's number. Paragraphs and tables share one numbering, in order.
+When the Word document is to be made from a PDF (turned, converted, or rewritten from it), load the `pdf` skill with `use_skill` first and follow its steps for making a new document from a PDF: they keep the PDF's page order and links, and end your reply with what did not carry over.
+
+## 4. Change an existing document
+
+1. Read it first with `read_document`. The reply's `paragraphs` list gives each paragraph's number, style, and opening words, and `tables` gives each table's number. A paragraph or table with links lists each link's words and address, so a link you wrote can be checked there. Paragraphs and tables share one numbering, in order.
 2. Call `edit_docx` with each change in the list for its kind. Leave the other lists empty. Every field of an entry is required.
    - `replace`: `{paragraph, find, replace}`. Change one phrase and keep the look of the words around it. The phrase must appear exactly once in the paragraph; give more of the sentence if it appears twice. Use this for corrections, dates, names, and numbers: it is the change least likely to disturb anything.
    - `rewrite`: `{paragraph, expect, text}`. The paragraph's new whole text, in the look of its first words. Bold or italic words inside it become plain, so prefer `replace` when only part of the paragraph changes.

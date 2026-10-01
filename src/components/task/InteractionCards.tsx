@@ -156,7 +156,11 @@ export function ApprovalCard({
           {request.preview}
         </pre>
       ) : (
-        <ArgsPreview args={request.args} items={request.trashDetail?.items} />
+        <ArgsPreview
+          args={request.args}
+          paths={request.paths}
+          items={request.trashDetail?.items}
+        />
       )}
 
       {denying ? (
@@ -340,7 +344,15 @@ export function QuestionCard({
  * card whose Trash list is empty (or from before the detail existed)
  * still lists its paths (review of 2026-08-21).
  */
-function ArgsPreview({ args, items }: { args: unknown; items?: TrashItem[] }) {
+function ArgsPreview({
+  args,
+  paths: named,
+  items,
+}: {
+  args: unknown;
+  paths?: string[];
+  items?: TrashItem[];
+}) {
   const record =
     args && typeof args === "object" ? (args as Record<string, unknown>) : {};
 
@@ -349,13 +361,17 @@ function ArgsPreview({ args, items }: { args: unknown; items?: TrashItem[] }) {
     return <pre className="ec-card__code selectable">{command}</pre>;
   }
 
-  const paths = [record.path, record.source, record.destination]
-    .filter((v): v is string => typeof v === "string")
-    .concat(
-      Array.isArray(record.paths)
-        ? (record.paths.filter((p) => typeof p === "string") as string[])
-        : [],
-    );
+  // The engine's list of every path the call names; a card from an
+  // older log has none, and lists the call's own path arguments.
+  const paths = named?.length
+    ? [...named]
+    : [record.path, record.source, record.destination]
+        .filter((v): v is string => typeof v === "string")
+        .concat(
+          Array.isArray(record.paths)
+            ? (record.paths.filter((p) => typeof p === "string") as string[])
+            : [],
+        );
   const meta = new Map((items ?? []).map((item) => [item.path, item]));
   // The engine's list is derived from the call's paths, so this only adds
   // rows when the two have drifted (or the arguments were unreadable).

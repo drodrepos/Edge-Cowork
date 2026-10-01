@@ -9,7 +9,10 @@ use std::collections::HashMap;
 
 use roxmltree::Node;
 
-use super::{OfficeError, Package, Warnings, attr, child, elements, markdown_table, parse_xml};
+use super::{
+    Link, OfficeError, Package, Warnings, attr, child, elements, link_words, markdown_table,
+    parse_xml, rel_id,
+};
 
 pub const IMAGES: &str = "Images are not extracted.";
 pub const TRACKED: &str =
@@ -51,6 +54,8 @@ pub struct Paragraph {
     pub heading: Option<u8>,
     pub list: Option<ListItem>,
     pub text: String,
+    /// Its links to web and mail addresses.
+    pub links: Vec<Link>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +68,8 @@ pub struct ListItem {
 pub struct Table {
     pub n: usize,
     pub rows: Vec<Vec<String>>,
+    /// The links in its cells, row by row.
+    pub links: Vec<Link>,
 }
 
 impl Block {
@@ -125,6 +132,10 @@ struct Reader {
     formats: HashMap<String, HashMap<usize, String>>,
     warnings: Warnings,
     next: usize,
+    /// The document's links to outside addresses, by relationship id.
+    targets: HashMap<String, String>,
+    /// The links read since the paragraph or table began.
+    links: Vec<Link>,
 }
 
 pub fn read(pkg: &mut Package, main_part: &str) -> Result<Docx, OfficeError> {
@@ -135,6 +146,13 @@ pub fn read(pkg: &mut Package, main_part: &str) -> Result<Docx, OfficeError> {
         formats: HashMap::new(),
         warnings: Warnings::default(),
         next: 0,
+        targets: pkg
+            .rels(main_part)?
+            .into_iter()
+            .filter(|r| r.external && r.kind.ends_with("/hyperlink"))
+            .map(|r| (r.id, r.target))
+            .collect(),
+        links: Vec::new(),
     };
     if let Some(text) = pkg.part(&format!("{dir}/styles.xml"))? {
         reader.load_styles(&text)?;
@@ -286,7 +304,12 @@ impl Reader {
                 "tbl" => {
                     self.next += 1;
                     let rows = self.table(c);
-                    blocks.push(Block::Table(Table { n: self.next, rows }));
+                    let links = std::mem::take(&mut self.links);
+                    blocks.push(Block::Table(Table {
+                        n: self.next,
+                        rows,
+                        links,
+                    }));
                 }
                 _ => self.warnings.note(EMBEDDED),
             }
@@ -322,6 +345,7 @@ impl Reader {
             heading,
             list,
             text,
+            links: std::mem::take(&mut self.links),
         }
     }
 
@@ -334,8 +358,19 @@ impl Reader {
                     self.warnings.note(TRACKED);
                     self.runs(c, out);
                 }
-                "hyperlink" | "smartTag" | "fldSimple" | "customXml" | "sdt" | "sdtContent"
-                | "dir" | "bdo" => self.runs(c, out),
+                "hyperlink" => {
+                    let start = out.len();
+                    self.runs(c, out);
+                    if let Some(target) = rel_id(c).and_then(|id| self.targets.get(id)) {
+                        self.links.push(Link {
+                            text: link_words(&out[start..]),
+                            target: target.clone(),
+                        });
+                    }
+                }
+                "smartTag" | "fldSimple" | "customXml" | "sdt" | "sdtContent" | "dir" | "bdo" => {
+                    self.runs(c, out)
+                }
                 "oMath" | "oMathPara" => self.warnings.note(EQUATIONS),
                 _ => {}
             }

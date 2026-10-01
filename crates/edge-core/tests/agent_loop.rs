@@ -2060,6 +2060,7 @@ async fn crash_window_read_reruns_silently() {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
         )
         .unwrap();
@@ -2169,6 +2170,7 @@ async fn crash_window_write_reasks_the_user() {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
         )
         .unwrap();
@@ -2275,6 +2277,7 @@ async fn crash_window_denied_completes_the_record() {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
         )
         .unwrap();
@@ -2881,6 +2884,7 @@ fn seed_covered_writes(h: &Harness) {
         trash_detail: None,
         can_remember: false,
         preview: None,
+        paths: Vec::new(),
     });
     h.append(&SessionEntry::ApprovalDecision {
         request_id: "r0".into(),
@@ -2924,6 +2928,7 @@ fn seed_covered_pause(h: &Harness, backup_error: Option<String>) {
         trash_detail: None,
         can_remember: false,
         preview: None,
+        paths: Vec::new(),
     });
 }
 
@@ -3130,6 +3135,7 @@ async fn blast_radius_state_survives_reload_while_parked() {
         trash_detail: None,
         can_remember: false,
         preview: None,
+        paths: Vec::new(),
     });
     h.reload(PermissionMode::AskToMakeChanges);
     assert_eq!(h.rt.gate().rule_mutations(), 1);
@@ -3201,6 +3207,7 @@ async fn restored_card_keeps_the_argument_escalated_tier() {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
         )
         .unwrap();
@@ -6976,6 +6983,7 @@ async fn a_crash_window_reask_with_a_swept_baseline_shows_the_forfeit_card() {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
         )
         .unwrap();
@@ -7635,7 +7643,11 @@ fn deletion_card(events: &[AgentEvent]) -> Option<(bool, bool, Option<TrashDetai
             can_remember,
             trash_detail,
             ..
-        } => Some((*destructive, *can_remember, trash_detail.clone())),
+        } => Some((
+            *destructive,
+            *can_remember,
+            trash_detail.as_deref().cloned(),
+        )),
         _ => None,
     })
 }
@@ -8760,4 +8772,144 @@ async fn an_empty_explanation_still_tells_the_user_why_the_task_stopped() {
         e,
         AgentEvent::Error { message, .. } if message.starts_with("The task stopped: the same step failed 3 times")
     )));
+}
+
+/// Review of the PDF unit: the card listed paths resolved through links
+/// while its Trash list kept them as written, so a deletion showed twice
+/// (a trailing slash) or named a link's target. Both lists now spell each
+/// path as the call wrote it.
+#[tokio::test]
+async fn a_delete_card_lists_each_entry_once_as_the_call_wrote_it() {
+    let mut raw = String::new();
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        std::fs::create_dir(g.join("old-drafts")).unwrap();
+        std::fs::write(g.join("old-drafts/a.txt"), "x").unwrap();
+        raw = format!("{}/", g.join("old-drafts").to_string_lossy());
+        vec![MockTurn::tool_call(
+            "c1",
+            "delete_path",
+            &json!({"paths": [raw.clone()], "reason": "tidy"}),
+        )]
+    })
+    .await;
+    h.rt.send_message("tidy up").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let (paths, items) = h
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest {
+                paths,
+                trash_detail,
+                ..
+            } => Some((paths, trash_detail.unwrap().items)),
+            _ => None,
+        })
+        .expect("a deletion card");
+    assert_eq!(paths, vec![raw.clone()]);
+    let listed: Vec<String> = items.iter().map(|i| i.path.clone()).collect();
+    assert_eq!(listed, vec![raw], "the two lists spell the entry alike");
+}
+
+/// First live run of the PDF tools, 2026-09-30: a new PDF placing a
+/// picture from a working folder showed a card naming only the new file.
+/// The card lists every path the call names, the picture it reads beside
+/// the file it writes, and its log entry holds the same list for a card
+/// restored after a restart.
+#[tokio::test]
+async fn a_create_card_lists_the_picture_it_reads_beside_the_file_it_writes() {
+    const DOT: [u8; 70] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x64,
+        0xF8, 0xCF, 0x50, 0x0F, 0x00, 0x03, 0x86, 0x01, 0x80, 0x5A, 0x34, 0x7D, 0x6B, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let mut expected = Vec::new();
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        std::fs::write(g.join("logo.png"), DOT).unwrap();
+        let pdf = g.join("brief.pdf");
+        expected = vec![
+            pdf.to_string_lossy().into_owned(),
+            g.join("logo.png").to_string_lossy().into_owned(),
+        ];
+        vec![MockTurn::tool_call(
+            "c1",
+            "create_pdf",
+            &json!({
+                "path": pdf.to_string_lossy(),
+                "content": "# Brief\n\n![Logo](logo.png)\n",
+                "page_size": "letter"
+            }),
+        )]
+    })
+    .await;
+    h.rt.send_message("make the brief").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    let shown = h
+        .drain_events()
+        .into_iter()
+        .find_map(|e| match e {
+            AgentEvent::PermissionRequest { tool, paths, .. } if tool == "create_pdf" => {
+                Some(paths)
+            }
+            _ => None,
+        })
+        .expect("a card for the new PDF");
+    assert_eq!(shown, expected);
+    let logged = h.entries().into_iter().find_map(|e| match e {
+        SessionEntry::ApprovalRequest { paths, .. } => Some(paths),
+        _ => None,
+    });
+    assert_eq!(logged, Some(expected), "a restored card lists the same");
+}
+
+/// High review of the PDF unit's fix round: leaving an empty reply off the
+/// wire made the last message the user's again, so the engine owed the
+/// model another turn and asked again without end; and two user messages
+/// in a row are refused by chat templates that need turns to alternate.
+/// An empty reply goes back as a short marker instead.
+#[tokio::test]
+async fn an_empty_reply_is_not_asked_again_and_goes_back_as_a_marker() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |_| {
+        vec![MockTurn::text(""), MockTurn::text("Here it is.")]
+    })
+    .await;
+    h.rt.send_message("summarize it").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(h.server.requests().await.len(), 1, "asked once");
+    assert!(!h.rt.needs_turn().unwrap(), "no reply is owed");
+
+    h.rt.send_message("are you there?").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+    let requests = h.server.requests().await;
+    let roles: Vec<(String, String)> = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] != "system")
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap().to_string(),
+                m["content"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            ("user".to_string(), "summarize it".to_string()),
+            (
+                "assistant".to_string(),
+                "[This reply was empty.]".to_string()
+            ),
+            ("user".to_string(), "are you there?".to_string()),
+        ]
+    );
 }

@@ -1110,6 +1110,7 @@ describe("open", () => {
         args: {},
         destructive: false,
         canRemember: false,
+        paths: [],
       },
     });
     const questions: AskUserArgs = {
@@ -1232,6 +1233,34 @@ describe("open", () => {
     );
     await useTaskStore.getState().open("A");
     expect(useTaskStore.getState().pendingApproval?.preview).toBe(text);
+  });
+
+  it("restores a card's list of the paths the call names, and none from an older log", async () => {
+    // A new PDF placing a picture: the card lists the picture it reads
+    // beside the file it writes (first live run of the PDF tools,
+    // 2026-09-30), and a card restored after a restart lists the same.
+    const paths = ["/w/brief.pdf", "/w/logo.png"];
+    for (const [written, shown] of [
+      [paths, paths],
+      [undefined, []],
+    ] as const) {
+      (api.getTranscript as Mock).mockResolvedValue(
+        transcript([
+          { t: "user", id: "u1", ts: 1, content: "make it", queued: false },
+          {
+            ...assistantWithCall("a1", "c1"),
+            tool_calls: [{ id: "c1", name: "create_pdf", arguments: {} }],
+          },
+          {
+            ...approvalRequest("r1", "c1", "Create brief.pdf"),
+            tool: "create_pdf",
+            ...(written === undefined ? {} : { paths: [...written] }),
+          },
+        ]),
+      );
+      await useTaskStore.getState().open("A");
+      expect(useTaskStore.getState().pendingApproval?.paths).toEqual(shown);
+    }
   });
 
   it("offers Always allow on a restored card only when the engine wrote that it does", async () => {
@@ -1843,6 +1872,7 @@ describe("running a turn", () => {
         args: {},
         destructive: false,
         canRemember: false,
+        paths: [],
       },
     });
     const answering = useTaskStore
@@ -2717,6 +2747,7 @@ describe("running a turn", () => {
       args: {},
       destructive: false,
       canRemember: true,
+      paths: [],
       backupRearm: false,
     });
     emit({ type: "taskState", state: "awaiting_approval" });
@@ -3319,6 +3350,7 @@ describe("running a turn", () => {
       args: null,
       destructive: false,
       canRemember: true,
+      paths: [],
       backupRearm: false,
     });
     expect(useTaskStore.getState().liveActions).toEqual([]);
@@ -3409,6 +3441,7 @@ describe("running a turn", () => {
         args: { path: "/g/report.md" },
         destructive: false,
         canRemember: true,
+        paths: [],
         backupRearm: false,
       });
       return Promise.resolve("awaiting_approval");
@@ -3438,6 +3471,7 @@ describe("running a turn", () => {
         args: null,
         destructive: false,
         canRemember: true,
+        paths: [],
       },
       status: "awaiting_approval",
     });
@@ -3473,6 +3507,7 @@ describe("running a turn", () => {
         args: null,
         destructive: false,
         canRemember: true,
+        paths: [],
       },
       status: "awaiting_approval",
     });
@@ -3502,6 +3537,7 @@ describe("running a turn", () => {
         args: null,
         destructive: false,
         canRemember: true,
+        paths: [],
       },
       status: "awaiting_approval",
     });
@@ -3924,6 +3960,7 @@ describe("running a turn", () => {
         args: null,
         destructive: false,
         canRemember: false,
+        paths: [],
       },
       status: "awaiting_approval",
     });

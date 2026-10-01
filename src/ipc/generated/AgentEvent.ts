@@ -30,6 +30,11 @@ tier?: RiskTier, } | { "type": "fileChanged", changed: Array<string>, version: n
  */
 preview?: string, 
 /**
+ * Every path the call names, spelled as the call wrote them: the
+ * files it reads as well as the one it writes.
+ */
+paths: Array<string>, 
+/**
  * Set when this is the blast-radius pause card: mutations a
  * remembered rule auto-approved this run before the gate stopped
  * to check in.
@@ -54,6 +59,7 @@ escalation?: string,
 /**
  * Set on destructive cards: each entry bound for the Trash with
  * its kind and size, and the model's stated reason. The card
- * itemises from this rather than from bare `args` paths.
+ * itemises from this rather than from bare `args` paths. Boxed:
+ * only a deletion's card carries it.
  */
 trashDetail?: TrashDetail, } | { "type": "askUser", callId: string, questions: AskUserArgs, } | { "type": "progress", steps: Array<PlanStep>, note?: string, } | { "type": "taskState", state: SessionStatus, } | { "type": "turnFinished", durationMs: number, actionCount: number, } | { "type": "error", message: string, recoverable: boolean, };

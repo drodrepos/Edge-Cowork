@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::permission::RiskTier;
-use crate::protocol::{ChatMessage, ToolCall};
+use crate::protocol::{ChatMessage, StopReason, ToolCall};
 use crate::storage::sessions::{ApprovalOutcome, SessionEntry, SkillHints, ToolResultStatus};
 use crate::tools::trash::TrashDetail;
 
@@ -28,6 +28,10 @@ pub const RUN_ENDED: &str = "run_ended";
 /// The system prompt explains the note; it never says what to do next —
 /// the user's following messages do.
 pub const CUT_OFF_NOTE: &str = "[This reply was cut off here.]";
+
+/// Sent, on the wire only, for a finished reply that held nothing: no
+/// text and no calls.
+pub const EMPTY_NOTE: &str = "[This reply was empty.]";
 
 /// The note a user message carries to the model when it asks for skills
 /// by name or mentions their keywords — see [`SkillHints`]. Empty for
@@ -115,6 +119,8 @@ pub struct PendingApproval {
     /// Carried from the logged request: the text the card showed as what
     /// the call would write, re-shown as-is after a restart.
     pub preview: Option<String>,
+    /// Carried from the logged request: the paths the card listed.
+    pub paths: Vec<String>,
     /// `Some` when a decision was persisted but no tool result followed —
     /// the crash window. Reads may re-run silently; writes must re-confirm.
     pub decided: Option<DecidedUnexecuted>,
@@ -187,6 +193,7 @@ struct Request {
     backup_fresh: bool,
     trash_detail: Option<TrashDetail>,
     preview: Option<String>,
+    paths: Vec<String>,
     call: Option<ToolCall>,
     /// A later request re-claimed this one's call (the runtime re-presented
     /// its card): the card was withdrawn, so nothing about it — including a
@@ -287,6 +294,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 tool_calls,
                 interrupted,
                 answers_through,
+                stop,
                 ..
             } => {
                 // Which held messages this step's request contained: with
@@ -302,13 +310,28 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 // A new assistant turn closes the previous one; what it saw
                 // belongs before it.
                 flush_held(&mut held, &mut messages, &mut placed);
-                let wire_content = if *interrupted {
+                // A reply the provider stopped at its length limit was cut
+                // off as surely as one the user stopped.
+                let cut_off = *interrupted || *stop == Some(StopReason::Length);
+                let wire_content = if cut_off {
                     Some(match content.as_deref().map(str::trim_end) {
                         Some(text) if !text.is_empty() => format!("{text}\n\n{CUT_OFF_NOTE}"),
                         _ => CUT_OFF_NOTE.to_string(),
                     })
                 } else {
                     content.clone()
+                };
+                // A finished reply with nothing in it, no text and no
+                // calls (a model that only thought), goes as a marker:
+                // some providers refuse an empty assistant message on
+                // every later request, and leaving it out would make the
+                // user's message the last again, owing the model a turn.
+                let empty = wire_content.as_deref().is_none_or(|t| t.trim().is_empty())
+                    && tool_calls.is_empty();
+                let wire_content = if empty {
+                    Some(EMPTY_NOTE.to_string())
+                } else {
+                    wire_content
                 };
                 messages.push(ChatMessage::assistant(wire_content, tool_calls.clone()));
 
@@ -370,6 +393,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 // The engine asks the card itself when it shows it again.
                 can_remember: _,
                 preview,
+                paths,
                 paused_after,
                 backup_id,
                 backup_fresh,
@@ -437,6 +461,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     backup_fresh: *backup_fresh,
                     trash_detail: trash_detail.clone(),
                     preview: preview.clone(),
+                    paths: paths.clone(),
                     call: index.map(|i| turn_calls[i].clone()),
                     superseded: false,
                 });
@@ -510,6 +535,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 backup_fresh: r.backup_fresh,
                 trash_detail: r.trash_detail.clone(),
                 preview: r.preview.clone(),
+                paths: r.paths.clone(),
                 decided: decisions.get(&r.id).cloned(),
             }))
         })
@@ -804,6 +830,7 @@ mod tests {
             trash_detail: None,
             can_remember: false,
             preview: None,
+            paths: Vec::new(),
         }
     }
 
@@ -1154,6 +1181,7 @@ mod tests {
                 trash_detail: None,
                 can_remember: false,
                 preview: None,
+                paths: Vec::new(),
             },
         ];
         match replay(&entries).pending {
@@ -1192,6 +1220,7 @@ mod tests {
             trash_detail: None,
             can_remember: false,
             preview: None,
+            paths: Vec::new(),
         };
         let entries = vec![
             user("u1", "write it"),
@@ -1415,6 +1444,81 @@ mod tests {
             state.messages.last().unwrap().content.as_deref(),
             Some("Here.")
         );
+    }
+
+    /// Review of the PDF unit: a finished reply with no text and no calls
+    /// (a model that only thought) went back to the model as an empty
+    /// assistant message on every later request, which some providers
+    /// refuse outright, so the task could not go on. It goes as a marker,
+    /// so turns still alternate and the reply is not owed again.
+    #[test]
+    fn a_finished_reply_with_nothing_in_it_goes_as_a_marker() {
+        let finished = |id: &str, content: Option<&str>, through: &str| SessionEntry::Assistant {
+            id: id.into(),
+            ts: 0,
+            content: content.map(Into::into),
+            tool_calls: vec![],
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+            thinking: Some("Let me think.".into()),
+            thinking_ms: Some(10),
+            answers_through: Some(through.into()),
+        };
+        let empty = finished("a1", None, "u1");
+        let blank = finished("a2", Some("  \n"), "u2");
+        let state = replay(&[
+            user("u1", "hello"),
+            empty,
+            user("u2", "are you there?"),
+            blank,
+            user("u3", "one more"),
+            assistant_text("a3", "Yes."),
+        ]);
+        let roles: Vec<(Role, &str)> = state
+            .messages
+            .iter()
+            .filter(|m| m.role != Role::System)
+            .map(|m| (m.role, m.content.as_deref().unwrap_or("")))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                (Role::User, "hello"),
+                (Role::Assistant, EMPTY_NOTE),
+                (Role::User, "are you there?"),
+                (Role::Assistant, EMPTY_NOTE),
+                (Role::User, "one more"),
+                (Role::Assistant, "Yes."),
+            ]
+        );
+    }
+
+    /// High review of the second fix round: a reply the provider stopped
+    /// at its length limit while the model was still thinking went back as
+    /// empty. It was cut off, and goes with the cut-off note.
+    #[test]
+    fn a_reply_stopped_at_the_length_limit_goes_as_cut_off_not_empty() {
+        let state = replay(&[
+            user("u1", "write the report"),
+            SessionEntry::Assistant {
+                id: "a1".into(),
+                ts: 0,
+                content: None,
+                tool_calls: vec![],
+                model: "m".into(),
+                usage: None,
+                stop: Some(StopReason::Length),
+                interrupted: false,
+                thinking: Some("Planning the sections...".into()),
+                thinking_ms: Some(10),
+                answers_through: Some("u1".into()),
+            },
+        ]);
+        let last = state.messages.last().unwrap();
+        assert_eq!(last.role, Role::Assistant);
+        assert_eq!(last.content.as_deref(), Some(CUT_OFF_NOTE));
     }
 
     /// A reply the log marks interrupted goes to the model with the note;

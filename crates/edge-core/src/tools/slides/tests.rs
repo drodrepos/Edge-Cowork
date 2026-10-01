@@ -432,7 +432,7 @@ async fn a_deck_the_app_made_is_changed_and_a_slide_copied() {
         before["slides"][2]["shapes"],
         json!([
             {"n": 1, "kind": "title", "starts": "Highlights"},
-            {"n": 2, "kind": "body", "starts": "Revenue up 12% on the quarter\nThree new regions\nNorth and So"}
+            {"n": 2, "kind": "body", "starts": "Revenue up 12% on the quarter\nThree new regions\nNorth and So", "links": [{"text": "the site", "target": "https://example.com"}]}
         ])
     );
     let args = json!({

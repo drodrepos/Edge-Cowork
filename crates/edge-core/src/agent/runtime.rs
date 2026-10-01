@@ -165,6 +165,10 @@ struct ApprovalCard {
     trash_detail: Option<TrashDetail>,
     /// The exact text the call would write, as the card showed it.
     preview: Option<String>,
+    /// Every path the call names, spelled as the call wrote them: the card
+    /// lists them all, the files a call only reads (a picture a new
+    /// document places) beside the one it writes.
+    paths: Vec<String>,
 }
 
 impl ApprovalCard {
@@ -418,6 +422,7 @@ impl SessionRuntime {
                         target_digest: a.target_digest,
                         trash_detail: a.trash_detail,
                         preview: a.preview,
+                        paths: a.paths,
                     }),
                 }),
                 SessionStatus::AwaitingApproval,
@@ -514,6 +519,20 @@ impl SessionRuntime {
             .map(|p| p.parent().unwrap_or(p).to_path_buf());
         let first = dirs.next()?;
         Some(dirs.fold(first, |acc, d| common_ancestor(&acc, &d)))
+    }
+
+    /// The paths a card lists: every path the call names, in its order,
+    /// each once, spelled as the call wrote it, the way the card's Trash
+    /// list spells its entries, so one entry never shows twice or as the
+    /// target of a link.
+    fn card_paths(tool: &dyn Tool, args: &Value) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in tool.arg_paths(args) {
+            if !out.contains(&raw) {
+                out.push(raw);
+            }
+        }
+        out
     }
 
     pub fn status(&self) -> SessionStatus {
@@ -1254,6 +1273,7 @@ impl SessionRuntime {
                             target_digest,
                             trash_detail,
                             preview,
+                            paths: Self::card_paths(tool.as_ref(), &call.arguments),
                         })
                         .map_err(|(e, _)| e)?;
                     return Ok(DispatchOutcome::Parked(status));
@@ -1701,11 +1721,12 @@ impl SessionRuntime {
             destructive: tier == RiskTier::Delete,
             can_remember: card.can_remember(tier),
             preview: card.preview.clone(),
+            paths: card.paths.clone(),
             paused_after: card.paused_after,
             backup_error: card.backup_error.clone(),
             backup_rearm: card.backup_rearm,
             escalation: card.escalation.clone(),
-            trash_detail: card.trash_detail.clone(),
+            trash_detail: card.trash_detail.clone().map(Box::new),
         });
     }
 
@@ -1753,6 +1774,7 @@ impl SessionRuntime {
                 risk: tier,
                 can_remember: card.can_remember(tier),
                 preview: card.preview.clone(),
+                paths: card.paths.clone(),
                 paused_after: card.paused_after,
                 backup_id: card.backup_id.clone(),
                 backup_fresh: card.backup_fresh,
@@ -2226,6 +2248,7 @@ impl SessionRuntime {
             target_digest: _,
             trash_detail: _,
             preview: _,
+            paths: _,
         } = *card;
 
         // Approving the pause card means "keep approving automatically for

@@ -174,6 +174,8 @@ pub struct AppState {
     booted: AtomicBool,
     /// The window that builds new files, set once at setup.
     docengine: std::sync::OnceLock<Arc<dyn edge_core::docengine::DocEngine>>,
+    /// The platform's PDF side, set once at setup.
+    pdf: std::sync::OnceLock<Arc<dyn edge_core::office::pdf::Pdf>>,
 }
 
 impl AppState {
@@ -236,6 +238,7 @@ impl AppState {
             pending_open: Mutex::new(None),
             booted: AtomicBool::new(false),
             docengine: std::sync::OnceLock::new(),
+            pdf: std::sync::OnceLock::new(),
             root,
         })
     }
@@ -281,6 +284,18 @@ impl AppState {
 
     pub fn docengine(&self) -> Option<Arc<dyn edge_core::docengine::DocEngine>> {
         self.docengine.get().cloned()
+    }
+
+    pub fn set_pdf(&self, pdf: Arc<dyn edge_core::office::pdf::Pdf>) {
+        let _ = self.pdf.set(pdf);
+    }
+
+    /// The PDF side, or one that says PDFs cannot be read here.
+    pub fn pdf(&self) -> Arc<dyn edge_core::office::pdf::Pdf> {
+        self.pdf
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(edge_core::office::pdf::NoPdf))
     }
 
     pub fn settings(&self) -> AppResult<AppSettings> {
@@ -597,6 +612,7 @@ mod tests {
             pending_open: Mutex::new(None),
             booted: AtomicBool::new(false),
             docengine: std::sync::OnceLock::new(),
+            pdf: std::sync::OnceLock::new(),
             root,
         }
     }
@@ -929,6 +945,7 @@ mod tests {
             trash_detail: None,
             can_remember: false,
             preview: None,
+            paths: Vec::new(),
         });
         // An undecided card: queued under every status, "running" included.
         for status in [

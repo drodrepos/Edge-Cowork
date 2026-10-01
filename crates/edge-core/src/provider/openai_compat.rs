@@ -148,6 +148,47 @@ struct StreamChunk {
     choices: Vec<WireChoice>,
     #[serde(default)]
     usage: Option<WireUsage>,
+    /// Why the provider stopped the reply, when it says so inside the
+    /// stream: an object with a message, or a plain string.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+}
+
+/// The provider's own account of a stopped reply: its message, its code,
+/// and the upstream detail some providers attach, cut to a readable
+/// length.
+fn stopped_reply(error: Option<&serde_json::Value>) -> String {
+    const MAX: usize = 400;
+    let text = |v: Option<&serde_json::Value>| -> Option<String> {
+        match v? {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Null | serde_json::Value::String(_) => None,
+            other => Some(other.to_string()),
+        }
+    };
+    let said = match error {
+        Some(serde_json::Value::Object(e)) => {
+            let mut said = text(e.get("message")).unwrap_or_default();
+            if let Some(code) = text(e.get("code")) {
+                said = format!("{said} (code {code})").trim().to_string();
+            }
+            if let Some(raw) = text(e.get("metadata").and_then(|m| m.get("raw"))) {
+                said = format!("{said}: {raw}");
+            }
+            said
+        }
+        other => text(other).unwrap_or_default(),
+    };
+    if said.is_empty() {
+        return "the provider stopped the reply and gave no reason".into();
+    }
+    let short: String = said.chars().take(MAX).collect();
+    let ellipsis = if said.chars().count() > MAX {
+        "…"
+    } else {
+        ""
+    };
+    format!("the provider stopped the reply: {short}{ellipsis}")
 }
 
 #[derive(Debug, Deserialize)]
@@ -263,9 +304,23 @@ impl<S> Decode<S> {
             return;
         }
         let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) else {
-            tracing::debug!("skipping unparseable stream chunk");
+            tracing::warn!(
+                bytes = data.len(),
+                "skipping a stream chunk that is not JSON"
+            );
             return;
         };
+        let finished_in_error = chunk
+            .choices
+            .iter()
+            .any(|c| c.finish_reason.as_deref() == Some("error"));
+        if chunk.error.is_some() || finished_in_error {
+            self.flush_content();
+            self.out
+                .push_back(ProviderEvent::Error(stopped_reply(chunk.error.as_ref())));
+            self.terminated = true;
+            return;
+        }
         if let Some(u) = chunk.usage {
             self.usage = Some(Usage {
                 input_tokens: u.prompt_tokens,

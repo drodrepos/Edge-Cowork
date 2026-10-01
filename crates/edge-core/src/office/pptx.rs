@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use roxmltree::Node;
 
 use super::{
-    OfficeError, Package, Warnings, attr, child, children, elements, escape, markdown_table,
-    parse_xml, prefix_of, qname, rel_id, splice,
+    Link, OfficeError, Package, Warnings, attr, child, children, elements, escape, link_words,
+    markdown_table, parse_xml, prefix_of, qname, rel_id, splice,
 };
 
 pub const IMAGES: &str = "Images are not extracted.";
@@ -48,6 +48,8 @@ pub struct Shape {
     pub n: usize,
     pub kind: Kind,
     pub content: Content,
+    /// Its links to web and mail addresses.
+    pub links: Vec<Link>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,6 +434,46 @@ pub(crate) fn bullet_line(raw: &str) -> (usize, &str, bool) {
     ((indent / 2).min(MAX_LEVEL), text.trim(), marked)
 }
 
+/// The links in a shape's text and table cells: a run whose click opens
+/// an outside address, joined with the runs right beside it in the same
+/// paragraph that open the same address, since a program splits one link
+/// into runs where its look changes.
+fn shape_links(node: Node, targets: &HashMap<&str, &str>) -> Vec<Link> {
+    let mut out: Vec<Link> = Vec::new();
+    for p in node
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "p")
+    {
+        let mut joining: Option<&str> = None;
+        for c in elements(p) {
+            let target = (c.tag_name().name() == "r")
+                .then(|| child(c, "rPr"))
+                .flatten()
+                .and_then(|pr| child(pr, "hlinkClick"))
+                .and_then(rel_id)
+                .and_then(|id| targets.get(id).copied());
+            match target {
+                Some(target) => {
+                    let text = child(c, "t").and_then(|t| t.text()).unwrap_or("");
+                    match out.last_mut() {
+                        Some(last) if joining == Some(target) => last.text.push_str(text),
+                        _ => out.push(Link {
+                            text: text.to_string(),
+                            target: target.to_string(),
+                        }),
+                    }
+                    joining = Some(target);
+                }
+                None => joining = None,
+            }
+        }
+    }
+    for l in &mut out {
+        l.text = link_words(&l.text);
+    }
+    out
+}
+
 /// The shape tree of a slide's root element.
 pub(crate) fn shape_tree<'a, 'i>(root: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
     child(root, "cSld").and_then(|c| child(c, "spTree"))
@@ -473,22 +515,31 @@ impl Deck {
         let root = doc.root_element();
         let hidden =
             attr(root, "show").is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false"));
+        let rels = pkg.rels(&info.part)?;
+        let targets: HashMap<&str, &str> = rels
+            .iter()
+            .filter(|r| r.external && r.kind.ends_with("/hyperlink"))
+            .map(|r| (r.id.as_str(), r.target.as_str()))
+            .collect();
         let shapes: Vec<Shape> = shape_tree(root)
             .map(numbered_shapes)
             .unwrap_or_default()
             .into_iter()
             .enumerate()
-            .map(|(i, node)| self.shape(i + 1, node))
+            .map(|(i, node)| {
+                let mut shape = self.shape(i + 1, node);
+                shape.links = shape_links(node, &targets);
+                shape
+            })
             .collect();
         let title = shapes
             .iter()
             .filter(|s| s.kind == Kind::Title)
             .find_map(|s| s.text().filter(|t| !t.is_empty()));
-        let notes = pkg
-            .rels(&info.part)?
-            .into_iter()
+        let notes = rels
+            .iter()
             .find(|r| r.kind.ends_with("/notesSlide"))
-            .map(|r| r.target);
+            .map(|r| r.target.clone());
         let notes = match notes {
             Some(part) => self.notes(pkg, &part)?,
             None => None,
@@ -554,7 +605,12 @@ impl Deck {
                 }
             }
         };
-        Shape { n, kind, content }
+        Shape {
+            n,
+            kind,
+            content,
+            links: Vec::new(),
+        }
     }
 
     fn notes(&mut self, pkg: &mut Package, part: &str) -> Result<Option<String>, OfficeError> {
@@ -761,11 +817,13 @@ mod tests {
                     n: 1,
                     kind: Kind::Title,
                     content: Content::Text(Some(vec![line("Quarterly Review")])),
+                    links: Vec::new(),
                 },
                 Shape {
                     n: 2,
                     kind: Kind::Subtitle,
                     content: Content::Text(Some(vec![line("Q3")])),
+                    links: Vec::new(),
                 },
             ]
         );
@@ -954,5 +1012,41 @@ mod tests {
             "{fixed}"
         );
         assert!(crate::office::parse_xml(&fixed).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use std::collections::HashMap;
+
+    use super::shape_links;
+    use crate::office::{Link, parse_xml};
+
+    fn link(text: &str, target: &str) -> Link {
+        Link {
+            text: text.into(),
+            target: target.into(),
+        }
+    }
+
+    /// Review of the PDF unit: runs to one address were joined across
+    /// the words between them. A link split into runs by its look is one
+    /// link; two links with words between them are two.
+    #[test]
+    fn runs_join_only_side_by_side_in_one_paragraph() {
+        let xml = r#"<p:sp xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:txBody>
+<a:p><a:r><a:rPr><a:hlinkClick r:id="rId5"/></a:rPr><a:t>the </a:t></a:r><a:r><a:rPr b="1"><a:hlinkClick r:id="rId5"/></a:rPr><a:t>full report</a:t></a:r><a:r><a:t> or </a:t></a:r><a:r><a:rPr><a:hlinkClick r:id="rId5"/></a:rPr><a:t>again</a:t></a:r></a:p>
+<a:p><a:r><a:rPr><a:hlinkClick r:id="rId5"/></a:rPr><a:t>next</a:t></a:r></a:p>
+</p:txBody></p:sp>"#;
+        let doc = parse_xml(xml).unwrap();
+        let targets: HashMap<&str, &str> = [("rId5", "https://a.example")].into();
+        assert_eq!(
+            shape_links(doc.root_element(), &targets),
+            [
+                link("the full report", "https://a.example"),
+                link("again", "https://a.example"),
+                link("next", "https://a.example"),
+            ]
+        );
     }
 }

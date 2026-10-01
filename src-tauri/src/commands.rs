@@ -665,7 +665,7 @@ fn build_runtime(
         trasher: Arc::new(SystemTrasher),
         backup,
         tmp_dir,
-        pdf: Arc::new(crate::pdf::PdfKit),
+        pdf: state.pdf(),
     };
 
     // Same rule as the profile: the session's own project. A DELETED

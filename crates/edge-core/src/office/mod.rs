@@ -519,6 +519,29 @@ fn part_too_large(name: &str) -> String {
     )
 }
 
+/// A link in a document to a web or mail address: the words it covers
+/// and where it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub text: String,
+    pub target: String,
+}
+
+/// Each link's words and address as the reply's index gives them.
+pub(crate) fn links_json(links: &[Link]) -> serde_json::Value {
+    serde_json::Value::Array(
+        links
+            .iter()
+            .map(|l| serde_json::json!({"text": l.text, "target": l.target}))
+            .collect(),
+    )
+}
+
+/// A link's words on one line, as the index shows them.
+pub(crate) fn link_words(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// One relationship of a part: its id, its type URI, and its target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rel {

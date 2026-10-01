@@ -511,6 +511,7 @@ mod tests {
             escalation: None,
             trash_detail: None,
             preview: None,
+            paths: Vec::new(),
         });
         assert_eq!(seen.tier, Some(RiskTier::Shell));
         seen.note(&AgentEvent::Error {
