@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::permission::RiskTier;
-use crate::protocol::{ChatMessage, StopReason, ToolCall};
+use crate::protocol::{ChatMessage, ToolCall};
 use crate::storage::sessions::{ApprovalOutcome, SessionEntry, SkillHints, ToolResultStatus};
 use crate::tools::trash::TrashDetail;
 
@@ -310,9 +310,7 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 // A new assistant turn closes the previous one; what it saw
                 // belongs before it.
                 flush_held(&mut held, &mut messages, &mut placed);
-                // A reply the provider stopped at its length limit was cut
-                // off as surely as one the user stopped.
-                let cut_off = *interrupted || *stop == Some(StopReason::Length);
+                let cut_off = super::sessions::cut_off(*interrupted, *stop);
                 let wire_content = if cut_off {
                     Some(match content.as_deref().map(str::trim_end) {
                         Some(text) if !text.is_empty() => format!("{text}\n\n{CUT_OFF_NOTE}"),

@@ -164,6 +164,14 @@ pub struct SessionMeta {
     pub updated_at: u64,
 }
 
+/// True for a reply that did not end where the model meant it to: the
+/// user stopped it, the stream dropped, or the provider stopped it at its
+/// length limit. Such a reply is told to the model as cut off, and closes
+/// no turn.
+pub fn cut_off(interrupted: bool, stop: Option<crate::protocol::StopReason>) -> bool {
+    interrupted || stop == Some(crate::protocol::StopReason::Length)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = "../../../src/ipc/generated/")]

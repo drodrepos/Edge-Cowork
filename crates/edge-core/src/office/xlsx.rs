@@ -10,6 +10,49 @@ use super::{
     OfficeError, Package, Warnings, attr, child, children, elements, parse_xml, rel_id, table_cell,
 };
 
+/// True when a picture of the workbook would show formula results that
+/// are missing or out of date: its first sheet holds formulas, and either
+/// one has no stored result (no spreadsheet program has saved the file)
+/// or the workbook is marked to recalculate when opened (a cell was
+/// changed since one did). False for a file that cannot be read as a
+/// workbook.
+pub fn first_sheet_awaits_results(path: &std::path::Path, deadline: super::Deadline) -> bool {
+    let read = || -> Result<bool, OfficeError> {
+        let mut pkg = Package::open(path, deadline)?;
+        let Some((super::Format::Xlsx, main)) = pkg.office_kind()? else {
+            return Ok(false);
+        };
+        let book = Workbook::open(&mut pkg, &main)?;
+        let Some(first) = book.sheets.iter().find(|s| !s.hidden && s.part.is_some()) else {
+            return Ok(false);
+        };
+        let Some(sheet) = book
+            .sheet(&mut pkg, first, &mut Warnings::default())?
+            .cells()
+        else {
+            return Ok(false);
+        };
+        let mut formulas = sheet
+            .rows
+            .iter()
+            .flat_map(|row| row.formulas.iter())
+            .peekable();
+        if formulas.peek().is_none() {
+            return Ok(false);
+        }
+        if formulas.any(|f| !f.stored) {
+            return Ok(true);
+        }
+        let workbook = pkg.part(&main)?.unwrap_or_default();
+        let doc = parse_xml(&workbook)?;
+        Ok(
+            child(doc.root_element(), "calcPr").and_then(|c| attr(c, "fullCalcOnLoad"))
+                == Some("1"),
+        )
+    };
+    read().unwrap_or(false)
+}
+
 /// Serial dates: the day count Excel stores, shown as a date when the
 /// cell's number format says so.
 const UNIX_DAYS_TO_1900_SYSTEM: i64 = 25569;
@@ -100,6 +143,10 @@ pub struct Formula {
     /// for this cell.
     pub shared_with: Option<String>,
     pub value: String,
+    /// Whether the file holds a result for the formula at all. A result
+    /// can be empty text, as `IF(A2="","",…)` leaves; a file no
+    /// spreadsheet program has saved holds none.
+    pub stored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +374,7 @@ impl Workbook {
                                 _ => None,
                             },
                             value: value.clone(),
+                            stored: child(c, "v").is_some(),
                         });
                         true
                     } else {
@@ -710,6 +758,45 @@ mod tests {
         assert_eq!(format, super::super::Format::Xlsx);
         let book = Workbook::open(&mut pkg, &main).unwrap();
         (dir, pkg, book)
+    }
+
+    #[test]
+    fn only_a_first_sheet_with_a_formula_missing_its_result_awaits_results() {
+        let awaits = |sheets: &[(&str, &str)]| {
+            let dir = tempfile::TempDir::new().unwrap();
+            let path = testkit::write(dir.path(), "t.xlsx", &testkit::xlsx(sheets, None, None));
+            first_sheet_awaits_results(&path, Deadline::none())
+        };
+        let table = r#"<row r="1"><c r="A1"><v>240</v></c><c r="B1"><v>60</v></c></row>"#;
+        let computed =
+            r#"<row r="1"><c r="A1"><v>240</v></c><c r="B1"><f>A1*2</f><v>480</v></c></row>"#;
+        let unsaved = r#"<row r="1"><c r="A1"><v>240</v></c><c r="B1"><f>A1*2</f></c></row>"#;
+        assert!(
+            !awaits(&[("Costs", table)]),
+            "a plain table has no formulas"
+        );
+        assert!(
+            !awaits(&[("Costs", computed)]),
+            "a workbook a spreadsheet program saved holds its results"
+        );
+        assert!(awaits(&[("Costs", unsaved)]));
+        let empty_text =
+            r#"<row r="1"><c r="A1" t="str"><f>IF(B1="","",B1*2)</f><v></v></c></row>"#;
+        assert!(
+            !awaits(&[("Costs", empty_text)]),
+            "a stored result that is empty text is still a result"
+        );
+        assert!(
+            !awaits(&[("Costs", table), ("Sums", unsaved)]),
+            "the picture is of the first sheet"
+        );
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let not_a_workbook = testkit::write(dir.path(), "t.xlsx", b"plain text");
+        assert!(!first_sheet_awaits_results(
+            &not_a_workbook,
+            Deadline::none()
+        ));
     }
 
     fn formula<'a>(sheet: &'a Sheet, reference: &str) -> &'a Formula {

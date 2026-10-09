@@ -1122,3 +1122,35 @@ due 1st</t></is></c><c r="B1" t="inlineStr"><is><t>in|out</t></is></c></row>"#;
     .unwrap();
     assert!(refused(&bytes, &[set("A1", "Rent due 1st", Content::Empty)], &[])[0].contains("A1"));
 }
+
+#[test]
+fn a_saved_workbook_awaits_its_results_again_once_a_cell_is_changed() {
+    use crate::office::xlsx::first_sheet_awaits_results;
+    let dir = tempfile::TempDir::new().unwrap();
+    // As a spreadsheet program saved it: the total holds its result.
+    let saved = book(&sheet_xml(BUDGET), "");
+    let before = testkit::write(dir.path(), "saved.xlsx", &saved);
+    assert!(!first_sheet_awaits_results(&before, Deadline::none()));
+
+    // The rent changes; the total's stored result is now the old one.
+    let done = run(
+        &saved,
+        &[set("B2", "1200", Content::Number("1300".into()))],
+        &[],
+    )
+    .unwrap();
+    let sheet = part(&done.bytes, "xl/worksheets/sheet1.xml").unwrap();
+    assert!(sheet.contains("<f>SUM(B2:B3)</f><v>1650.5</v>"), "{sheet}");
+    let after = testkit::write(dir.path(), "edited.xlsx", &done.bytes);
+    assert!(
+        first_sheet_awaits_results(&after, Deadline::none()),
+        "a picture of it shows the old total"
+    );
+
+    // Marked to recalculate, with no formula on the sheet a picture
+    // shows: nothing in the picture is out of date.
+    let plain = r#"<row r="1"><c r="A1"><v>240</v></c></row>"#;
+    let marked = book(&sheet_xml(plain), r#"<calcPr fullCalcOnLoad="1"/>"#);
+    let no_formulas = testkit::write(dir.path(), "plain.xlsx", &marked);
+    assert!(!first_sheet_awaits_results(&no_formulas, Deadline::none()));
+}

@@ -19,7 +19,7 @@ block2 = "0.6"
 edge-core = { path = "../crates/edge-core" }
 keyring.workspace = true
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSColor", "NSGraphics", "NSImage", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSBitmapImageRep", "NSColor", "NSGraphics", "NSImage", "NSImageRep", "NSPrintInfo", "NSPrintOperation", "NSResponder", "NSView", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSData", "NSDictionary", "NSError", "NSObject", "NSGeometry", "NSPathUtilities", "NSString", "NSURL", "NSValue"] }
 # PDF reading through Apple's PDFKit; pinned exact like the document crates.
 objc2-pdf-kit = { version = "=0.3.2", features = ["PDFDocument", "PDFPage"] }
@@ -49,6 +49,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+objc2-quick-look-thumbnailing = { version = "=0.3.2", default-features = false, features = ["QLThumbnailGenerationRequest", "QLThumbnailGenerator", "QLThumbnailRepresentation", "bitflags", "block2", "objc2-app-kit", "objc2-core-foundation", "std"] }
 
 [dev-dependencies]
 tempfile.workspace = true

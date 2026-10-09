@@ -323,6 +323,40 @@ pub struct Transcript {
     /// view keeps whichever it saw with the higher count.
     pub changed: Vec<String>,
     pub changed_version: u64,
+    /// Finished reply's entry id → the files the task changed since the
+    /// finished reply before it: the reply's file cards.
+    pub files: std::collections::HashMap<String, Vec<CardFile>>,
+}
+
+/// One file on a reply's cards.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CardFile {
+    pub path: String,
+    /// Whether its kind is one a card opens and pictures; any other is
+    /// listed with Reveal in Finder alone.
+    pub opens: bool,
+    /// What kind of file it is, in the words a card shows.
+    pub kind: String,
+    /// Changed in an earlier turn that did not finish, not in the turn
+    /// this reply closed.
+    pub earlier: bool,
+}
+
+/// A reply's files as its cards need them.
+fn card_files(files: Vec<edge_core::agent::changes::ReplyFile>) -> Vec<CardFile> {
+    files
+        .into_iter()
+        .map(|file| {
+            let path = std::path::Path::new(&file.path);
+            CardFile {
+                opens: crate::thumbnail::opens(path),
+                kind: crate::thumbnail::kind(path),
+                path: file.path,
+                earlier: file.earlier,
+            }
+        })
+        .collect()
 }
 
 /// Read a session's full log. On a blocking thread because transcripts grow
@@ -337,14 +371,18 @@ pub async fn get_transcript(
     tokio::task::spawn_blocking(move || {
         let entries = sessions.entries(&session_id)?;
         let replayed = edge_core::storage::replay::replay(&entries);
-        let (changed, changed_version) =
-            edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
+        let logged = edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
         Ok(Transcript {
             entries,
             waiting: replayed.pending.is_some(),
             answered: replayed.answered,
-            changed,
-            changed_version,
+            changed: logged.list,
+            changed_version: logged.version,
+            files: logged
+                .by_reply
+                .into_iter()
+                .map(|(reply, paths)| (reply, card_files(paths)))
+                .collect(),
         })
     })
     .await
@@ -1086,6 +1124,33 @@ pub async fn duplicate_skill(
     .map_err(join_err)?
 }
 
+/// One listed skill, whole, for the Skills pane to show.
+#[tauri::command]
+pub async fn read_skill(
+    state: State<'_, AppState>,
+    origin: skills::Origin,
+    name: String,
+) -> AppResult<skills::SkillText> {
+    let dirs = state.skills.clone();
+    tokio::task::spawn_blocking(move || {
+        skills::shown(&dirs, origin, &name).map_err(AppError::Message)
+    })
+    .await
+    .map_err(join_err)?
+}
+
+/// Select one of the user's own skills in Finder, to edit it.
+#[tauri::command]
+pub async fn reveal_skill(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> AppResult<()> {
+    let dir =
+        skills::folder_of(&state.skills, skills::Origin::User, &name).map_err(AppError::Message)?;
+    reveal_in_finder(&app, dir).await
+}
+
 /// Open the user's skills folder in Finder, making it first if needed.
 #[tauri::command]
 pub fn reveal_skills_folder(state: State<'_, AppState>) -> AppResult<()> {
@@ -1296,7 +1361,12 @@ fn reveal_target(guard: &PathGuard, raw: &str) -> AppResult<std::path::PathBuf> 
     let target = guard
         .resolve(raw)
         .map_err(|e| AppError::Message(e.to_string()))?;
-    std::fs::metadata(&target).map_err(|e| AppError::Message(format!("{raw}: {e}")))?;
+    std::fs::metadata(&target).map_err(|e| {
+        AppError::Message(match e.kind() {
+            std::io::ErrorKind::NotFound => "This file is no longer here.".to_string(),
+            _ => format!("{raw}: {e}"),
+        })
+    })?;
     Ok(target)
 }
 
@@ -1310,15 +1380,28 @@ pub async fn reveal_path(
     session_id: String,
     path: String,
 ) -> AppResult<()> {
-    let meta = state.sessions.load_meta(&session_id)?;
-    let data_root = canonical_data_root(&state)?;
-    let target = tokio::task::spawn_blocking(move || {
+    let target = task_file(&state, &session_id, path).await?;
+    reveal_in_finder(&app, target).await
+}
+
+/// An entry of the task's folders, as the guard resolves it.
+async fn task_file(
+    state: &State<'_, AppState>,
+    session_id: &str,
+    path: String,
+) -> AppResult<std::path::PathBuf> {
+    let meta = state.sessions.load_meta(session_id)?;
+    let data_root = canonical_data_root(state)?;
+    tokio::task::spawn_blocking(move || {
         let guard = rail_guard(&meta.session_grants, &data_root, &path)?;
         reveal_target(&guard, &path)
     })
     .await
-    .map_err(join_err)??;
-    // The reveal itself is an AppKit call, made where AppKit expects it.
+    .map_err(join_err)?
+}
+
+/// Select `target` in Finder: an AppKit call, made where AppKit expects it.
+async fn reveal_in_finder(app: &AppHandle, target: std::path::PathBuf) -> AppResult<()> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         let _ = tx.send(
@@ -1329,6 +1412,54 @@ pub async fn reveal_path(
     .map_err(|e| AppError::Message(e.to_string()))?;
     rx.await
         .map_err(|_| AppError::Message("the reveal was dropped before it ran".into()))?
+}
+
+/// The first page of one file on a reply's cards, as the file is now, or
+/// nothing when the card already holds it (`have` is the mark of the
+/// picture it holds). Same guard as Reveal.
+#[tauri::command]
+pub async fn file_picture(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    have: Option<String>,
+) -> AppResult<Option<crate::thumbnail::Picture>> {
+    let target = task_file(&state, &session_id, path).await?;
+    tokio::task::spawn_blocking(move || {
+        if !(target.is_file() && crate::thumbnail::opens(&target)) {
+            return Ok(Some(crate::thumbnail::Picture {
+                picture: None,
+                awaits_results: false,
+                mark: String::new(),
+            }));
+        }
+        crate::thumbnail::picture(&target, have.as_deref())
+            .map_err(|e| AppError::Message(e.to_string()))
+    })
+    .await
+    .map_err(join_err)?
+}
+
+/// Open a file of the task's folders in its own program. Only the kinds
+/// a card opens: a default program would run a script.
+#[tauri::command]
+pub async fn open_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+) -> AppResult<()> {
+    let target = task_file(&state, &session_id, path.clone()).await?;
+    tokio::task::spawn_blocking(move || {
+        if !(target.is_file() && crate::thumbnail::opens(&target)) {
+            return Err(AppError::Message(format!(
+                "“{path}” isn't a kind of file the app opens. Use Reveal in Finder."
+            )));
+        }
+        tauri_plugin_opener::open_path(&target, None::<&str>)
+            .map_err(|e| AppError::Message(e.to_string()))
+    })
+    .await
+    .map_err(join_err)?
 }
 
 #[tauri::command]
@@ -1760,10 +1891,31 @@ mod tests {
             waiting: false,
             changed: vec!["/g/check.txt".into()],
             changed_version: 3,
+            files: [(
+                "a9".to_string(),
+                card_files(vec![
+                    edge_core::agent::changes::ReplyFile {
+                        path: "/g/check.txt".into(),
+                        earlier: false,
+                    },
+                    edge_core::agent::changes::ReplyFile {
+                        path: "/g/run.sh".into(),
+                        earlier: true,
+                    },
+                ]),
+            )]
+            .into(),
         };
         let json = serde_json::to_value(&reply).unwrap();
         assert_eq!(json["changedVersion"], 3);
         assert_eq!(json["changed"][0], "/g/check.txt");
         assert!(json.get("changed_version").is_none());
+        assert_eq!(
+            json["files"]["a9"],
+            serde_json::json!([
+                {"path": "/g/check.txt", "opens": true, "kind": "Text", "earlier": false},
+                {"path": "/g/run.sh", "opens": false, "kind": "SH file", "earlier": true},
+            ])
+        );
     }
 }

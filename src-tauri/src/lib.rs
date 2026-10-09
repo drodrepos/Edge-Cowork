@@ -9,6 +9,7 @@ mod notify;
 mod pdf;
 mod pdf_print;
 mod state;
+mod thumbnail;
 
 use state::AppState;
 use tauri::Manager as _;
@@ -76,12 +77,16 @@ pub fn run() {
             commands::list_skills,
             commands::duplicate_skill,
             commands::reveal_skills_folder,
+            commands::read_skill,
+            commands::reveal_skill,
             commands::list_grants,
             commands::revoke_grant,
             commands::attach_folder,
             commands::detach_folder,
             commands::set_rail_open,
             commands::reveal_path,
+            commands::file_picture,
+            commands::open_file,
             commands::save_model_config,
             commands::delete_model_config,
             commands::set_active_model,

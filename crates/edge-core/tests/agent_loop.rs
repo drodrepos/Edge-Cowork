@@ -2348,7 +2348,10 @@ async fn the_files_a_task_changes_are_announced_as_they_land_and_read_back_from_
             })
             .collect()
     };
-    let log = |h: &Harness| edge_core::agent::changes::from_log(&h.entries(), &registry);
+    let log = |h: &Harness| {
+        let logged = edge_core::agent::changes::from_log(&h.entries(), &registry);
+        (logged.list, logged.version)
+    };
 
     h.rt.send_message("write twice, rename, delete").unwrap();
     assert_eq!(
@@ -8473,7 +8476,7 @@ async fn a_spreadsheet_is_created_then_edited_each_on_its_own_card() {
     assert_eq!(h.tool_status("c2"), ToolResultStatus::Ok);
     assert!(h.tool_result("c2").contains("\"applied\":1"));
 
-    let (changed, _) = edge_core::agent::changes::from_log(&h.entries(), &ToolRegistry::standard());
+    let changed = edge_core::agent::changes::from_log(&h.entries(), &ToolRegistry::standard()).list;
     assert_eq!(changed, [path]);
 }
 

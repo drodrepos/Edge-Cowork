@@ -14,11 +14,13 @@ import type {
   BackupStats,
   Bootstrap,
   DiscoveredEndpoint,
+  FilePicture,
   GrantRecord,
   ModelConfig,
   NewTask,
   NotificationPermission,
   OpenTask,
+  Origin,
   PermissionMode,
   Profile,
   ProfileChange,
@@ -29,6 +31,7 @@ import type {
   SessionMeta,
   SessionStatus,
   SkillSummary,
+  SkillText,
   Transcript,
 } from "./types";
 
@@ -202,6 +205,14 @@ export const duplicateSkill = (name: string) =>
 
 export const revealSkillsFolder = () => invoke<void>("reveal_skills_folder");
 
+/** One listed skill, whole: its guidance and its other files' names. */
+export const readSkill = (origin: Origin, name: string) =>
+  invoke<SkillText>("read_skill", { origin, name });
+
+/** Select one of the user's own skills in Finder. */
+export const revealSkill = (name: string) =>
+  invoke<void>("reveal_skill", { name });
+
 // -- the details rail
 
 export const setRailOpen = (open: boolean) =>
@@ -210,6 +221,19 @@ export const setRailOpen = (open: boolean) =>
 /** Select an entry of the task's folders in Finder. */
 export const revealPath = (sessionId: string, path: string) =>
   invoke<void>("reveal_path", { sessionId, path });
+
+/** The first page of a file of the task's folders, as the file is now,
+    or null when the picture whose mark is `have` is still the file's.
+    Rejects, in the host's words, when the file cannot be reached. */
+export const filePicture = (
+  sessionId: string,
+  path: string,
+  have: string | null,
+) => invoke<FilePicture | null>("file_picture", { sessionId, path, have });
+
+/** Open a file of the task's folders in its own program. */
+export const openFile = (sessionId: string, path: string) =>
+  invoke<void>("open_file", { sessionId, path });
 
 // -- folder grants
 

@@ -36,6 +36,8 @@ export type { SessionEntry } from "./generated/SessionEntry";
 export type { SessionMeta } from "./generated/SessionMeta";
 export type { SessionStatus } from "./generated/SessionStatus";
 export type { SkillSummary } from "./generated/SkillSummary";
+export type { SkillText } from "./generated/SkillText";
+export type { Origin } from "./generated/Origin";
 export type { StepStatus } from "./generated/StepStatus";
 export type { StopReason } from "./generated/StopReason";
 export type { Thinking } from "./generated/Thinking";
@@ -102,6 +104,32 @@ export interface Transcript {
       newer of this and the engine's live announcement. */
   changed: string[];
   changedVersion: number;
+  /** Finished reply's entry id → the files the task changed since the
+      finished reply before it: that reply's file cards. */
+  files: Record<string, CardFile[]>;
+}
+
+/** One file on a reply's cards: whether its kind is one a card opens
+    and pictures is the host's to say. */
+export interface CardFile {
+  path: string;
+  opens: boolean;
+  /** What kind of file it is, in the words a card shows. */
+  kind: string;
+  /** Changed in an earlier turn that did not finish, not in the turn
+      this reply closed: the engine's reading of the log. */
+  earlier: boolean;
+}
+
+/** A file's first page as it is now, a base64 PNG when the system drew
+    one, and whether it is a workbook whose formulas have no stored
+    results yet. */
+export interface FilePicture {
+  picture: string | null;
+  awaitsResults: boolean;
+  /** Names the file as it was when the picture was drawn; handed back
+      with the next ask. Empty when nothing was drawn. */
+  mark: string;
 }
 
 /** What a send hands back: the entry's id, and whether the message is

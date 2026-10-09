@@ -549,3 +549,68 @@ fn a_list_at_its_keys_indent_is_read_and_a_keywords_list_is_kept() {
         vec!["one", "two"]
     );
 }
+
+#[test]
+fn a_listed_skill_is_shown_whole_whichever_place_it_is_in_and_whether_or_not_it_is_used() {
+    let tmp = TempDir::new().unwrap();
+    let d = dirs(&tmp);
+    let bundled = d.bundled.clone().unwrap();
+    write(
+        &bundled,
+        "weekly-report/SKILL.md",
+        &skill_text("weekly-report", "Writes the weekly report.", "report"),
+    );
+    write(&bundled, "weekly-report/reference/tone.md", "Plain.");
+    write(
+        &d.user,
+        "weekly-report/SKILL.md",
+        &format!(
+            "{}\nMy own guidance.\n",
+            skill_text("weekly-report", "Mine.", "report")
+        ),
+    );
+    write(&d.user, "broken/SKILL.md", "no header here\n");
+
+    let built_in = shown(&d, Origin::Bundled, "weekly-report").unwrap();
+    assert_eq!(
+        built_in.text, "# weekly-report\n\nDo the work well.",
+        "the replaced built-in skill can still be read, header off"
+    );
+    assert_eq!(built_in.files, vec!["reference/tone.md"]);
+    assert_eq!(
+        shown(&d, Origin::User, "weekly-report").unwrap().text,
+        "# weekly-report\n\nDo the work well.\n\nMy own guidance."
+    );
+    assert_eq!(
+        shown(&d, Origin::User, "broken").unwrap().text,
+        "no header here\n",
+        "a skill that is not used is shown as its file stands"
+    );
+
+    for name in [
+        "../bundled/weekly-report",
+        "weekly-report/reference",
+        ".",
+        "",
+        ".hidden",
+    ] {
+        assert!(
+            shown(&d, Origin::User, name).is_err(),
+            "{name:?} is not a row"
+        );
+    }
+    assert!(shown(&d, Origin::User, "nothing").is_err());
+}
+
+#[test]
+fn a_folder_with_no_skill_file_can_still_be_found_to_show_in_finder() {
+    let tmp = TempDir::new().unwrap();
+    let d = dirs(&tmp);
+    write(&d.user, "half-made/notes.txt", "to do");
+    assert_eq!(
+        folder_of(&d, Origin::User, "half-made").unwrap(),
+        d.user.join("half-made")
+    );
+    let unread = shown(&d, Origin::User, "half-made").unwrap_err();
+    assert!(unread.contains("couldn't be read"), "{unread}");
+}

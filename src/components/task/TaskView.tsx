@@ -30,6 +30,7 @@ import {
   IconButton,
 } from "@/components/ui/primitives";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
+import { FileCards } from "./FileCards";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
@@ -42,6 +43,8 @@ import { PermissionModeChip } from "./PermissionModeChip";
 import { SearchChip } from "./SearchChip";
 import { RightRail, useNarrowWindow } from "./RightRail";
 import "./TaskView.css";
+
+const NO_FOLDERS: readonly string[] = [];
 
 export function TaskView({
   onOpenSettings,
@@ -75,6 +78,8 @@ export function TaskView({
     pendingQuestions,
     interrupted,
   } = useTaskStore();
+  const files = useTaskStore((s) => s.files);
+  const toolRuns = useTaskStore((s) => s.changedVersion);
   const send = useTaskStore((s) => s.send);
   const stop = useTaskStore((s) => s.stop);
   const respondToApproval = useTaskStore((s) => s.respondToApproval);
@@ -87,6 +92,7 @@ export function TaskView({
   const session = useAppStore((s) =>
     s.sessions.find((meta) => meta.id === sessionId),
   );
+  const folders = session?.session_grants ?? NO_FOLDERS;
   const branchSession = useAppStore((s) => s.branchSession);
   const renameSession = useAppStore((s) => s.renameSession);
   const deleteSession = useAppStore((s) => s.deleteSession);
@@ -492,6 +498,14 @@ export function TaskView({
                         ) : null}
                         {item.interrupted ? (
                           <span className="ec-msg__note">Stopped</span>
+                        ) : null}
+                        {sessionId && files[item.key]?.length ? (
+                          <FileCards
+                            sessionId={sessionId}
+                            files={files[item.key]}
+                            folders={folders}
+                            toolRuns={toolRuns}
+                          />
                         ) : null}
                       </div>
                       {/* Copy takes the reply as written — markdown, not the

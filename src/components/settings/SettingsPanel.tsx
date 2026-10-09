@@ -10,6 +10,8 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { SkillGuide } from "./SkillGuide";
+import { useWindowReturns } from "@/lib/useWindowReturns";
 import { pushEscapeLayer } from "@/lib/escapeStack";
 import { useEditorDirty } from "@/lib/editGuard";
 import * as api from "@/ipc/commands";
@@ -23,6 +25,7 @@ import type {
   SearchKind,
   SearchProviderConfig,
   SkillSummary,
+  SkillText,
   Thinking,
 } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
@@ -680,6 +683,9 @@ function SkillsPane() {
   const [listing, setListing] = useState<SkillSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copying, setCopying] = useState<string | null>(null);
+  // Skills are added and edited in other programs: the list, and a guide
+  // that is open, are read again each time the window is returned to.
+  const returns = useWindowReturns();
 
   useEffect(() => {
     let cancelled = false;
@@ -695,12 +701,10 @@ function SkillsPane() {
           if (!cancelled) setError(String(e));
         });
     void load();
-    window.addEventListener("focus", load);
     return () => {
       cancelled = true;
-      window.removeEventListener("focus", load);
     };
-  }, []);
+  }, [returns]);
 
   const mine = listing?.filter((s) => s.origin === "user") ?? [];
   const builtIn = listing?.filter((s) => s.origin === "bundled") ?? [];
@@ -724,7 +728,7 @@ function SkillsPane() {
       ) : (
         <ul className="ec-settings__models">
           {mine.map((skill) => (
-            <SkillRow key={skill.name} skill={skill} />
+            <SkillRow key={skill.name} skill={skill} returns={returns} />
           ))}
         </ul>
       )}
@@ -748,6 +752,7 @@ function SkillsPane() {
           <SkillRow
             key={skill.name}
             skill={skill}
+            returns={returns}
             action={
               skill.replaced ? null : (
                 <Button
@@ -776,33 +781,108 @@ function SkillsPane() {
   );
 }
 
+/** A skill's row, and beneath it, once Read is pressed, the whole guide
+    as the engine reads it now, with the names of its other files. */
 function SkillRow({
   skill,
+  returns,
   action,
 }: {
   skill: SkillSummary;
+  /** The times the window has been returned to. */
+  returns: number;
   action?: ReactNode;
 }) {
+  const [open, setOpen] = useState(false);
+  const [shown, setShown] = useState<SkillText | null>(null);
+  const [problem, setProblem] = useState<string | null>(null);
   const sub = skill.problem
     ? `Not used: ${skill.problem}`
     : skill.replaced
       ? "Replaced by your skill of the same name."
       : skill.description;
+  // Read when opened and again each time the window is returned to: a
+  // skill is edited in other programs, as the list around it is.
+  useEffect(() => {
+    if (!open) return;
+    let current = true;
+    const read = () => {
+      api.readSkill(skill.origin, skill.name).then(
+        (text) => {
+          if (!current) return;
+          setShown(text);
+          setProblem(null);
+        },
+        (e) => {
+          if (!current) return;
+          setShown(null);
+          setProblem(String(e));
+        },
+      );
+    };
+    read();
+    return () => {
+      current = false;
+    };
+  }, [open, skill.origin, skill.name, returns]);
+  const toggle = () => {
+    setShown(null);
+    setProblem(null);
+    setOpen(!open);
+  };
   return (
-    <li className="ec-model">
-      <span className="ec-model__icon">
-        <BookOpen size={15} strokeWidth={1.75} />
-      </span>
-      <span className="ec-model__text" title={skill.description || undefined}>
-        <span className="ec-model__label">{skill.name}</span>
-        <span
-          className={`ec-model__sub${skill.problem ? " ec-model__sub--wrap" : ""}`}
-        >
-          {sub}
+    <>
+      <li className="ec-model">
+        <span className="ec-model__icon">
+          <BookOpen size={15} strokeWidth={1.75} />
         </span>
-      </span>
-      {action}
-    </li>
+        <span className="ec-model__text" title={skill.description || undefined}>
+          <span className="ec-model__label">{skill.name}</span>
+          <span
+            className={`ec-model__sub${skill.problem ? " ec-model__sub--wrap" : ""}`}
+          >
+            {sub}
+          </span>
+        </span>
+        <button
+          className="ec-btn ec-btn--ghost"
+          aria-expanded={open}
+          onClick={toggle}
+        >
+          {open ? "Close" : "Read"}
+        </button>
+        {action}
+      </li>
+      {open ? (
+        <li className="ec-skill">
+          {problem ? <p className="ec-settings__error">{problem}</p> : null}
+          {shown ? (
+            <>
+              <div className="ec-skill__text ec-prose selectable">
+                <SkillGuide text={shown.text} />
+              </div>
+              {shown.files.length ? (
+                <p className="ec-skill__files">
+                  Other files in this skill: {shown.files.join(", ")}
+                </p>
+              ) : null}
+            </>
+          ) : problem ? null : (
+            <p className="ec-skill__files">Reading…</p>
+          )}
+          {skill.origin === "user" ? (
+            <button
+              className="ec-btn ec-btn--outline"
+              onClick={() =>
+                api.revealSkill(skill.name).catch((e) => setProblem(String(e)))
+              }
+            >
+              Show in Finder
+            </button>
+          ) : null}
+        </li>
+      ) : null}
+    </>
   );
 }
 

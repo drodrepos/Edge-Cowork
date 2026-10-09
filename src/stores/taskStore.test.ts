@@ -55,12 +55,14 @@ const transcript = (
   answered: Record<string, string> = {},
   changed: string[] = [],
   changedVersion = 0,
+  files: Transcript["files"] = {},
 ): Transcript => ({
   entries: entries as SessionEntry[],
   answered,
   waiting: waitingIn(entries),
   changed,
   changedVersion,
+  files,
 });
 
 /**
@@ -4335,5 +4337,72 @@ describe("the details rail", () => {
     expect(useTaskStore.getState().changed).toEqual(["/g/renamed.md"]);
     run.resolve("idle");
     await sending;
+  });
+});
+
+describe("a reply's file cards", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    forgetRunsForTests();
+    useTaskStore.getState().clear();
+  });
+
+  it("come from the log read, stay through later reads, and leave with the task", async () => {
+    const reply = {
+      t: "assistant",
+      id: "r1",
+      ts: 2,
+      content: "Both files are ready.",
+      tool_calls: [],
+      model: "m",
+    };
+    const plan = {
+      path: "/g/plan.md",
+      opens: true,
+      kind: "Markdown text",
+      earlier: false,
+    };
+    const script = {
+      path: "/g/run.sh",
+      opens: false,
+      kind: "SH file",
+      earlier: true,
+    };
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([reply], {}, ["/g/plan.md"], 1, { r1: [plan] }),
+    );
+    await useTaskStore.getState().open("A");
+    expect(useTaskStore.getState().files).toEqual({ r1: [plan] });
+
+    (api.getTranscript as Mock).mockResolvedValue(
+      transcript([reply], {}, ["/g/plan.md"], 2, { r1: [plan], r2: [script] }),
+    );
+    await useTaskStore.getState().reloadCard();
+    expect(useTaskStore.getState().files).toEqual({ r1: [plan], r2: [script] });
+
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("B");
+    expect(useTaskStore.getState().files).toEqual({});
+  });
+
+  it("show under a reply that closed its turn without words", () => {
+    const silent = {
+      t: "assistant",
+      id: "r1",
+      ts: 2,
+      tool_calls: [],
+      model: "m",
+    } as unknown as SessionEntry;
+    expect(toItems([silent])).toEqual([]);
+    const card = {
+      path: "/g/plan.docx",
+      opens: true,
+      kind: "Word document",
+      earlier: false,
+    };
+    const items = toItems([silent], {}, { r1: [card] });
+    expect(items.map((i) => [i.key, i.kind, i.text])).toEqual([
+      ["r1", "assistant", ""],
+    ]);
   });
 });

@@ -1,6 +1,6 @@
 //! Standalone mock model server for manual and scripted app testing.
 //!
-//!   cargo run -p edge-mockoai --bin mock-server -- [port]
+//!   `cargo run -p edge-mockoai --bin mock-server -- [port]`
 //!
 //! Serves a repeating script: a short reply, then a deliberately slow one
 //! (so Stop can be exercised), then a markdown-formatted reply.

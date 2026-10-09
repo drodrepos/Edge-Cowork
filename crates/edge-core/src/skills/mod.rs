@@ -36,7 +36,7 @@ pub struct SkillDirs {
     pub user: PathBuf,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, ts_rs::TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export, export_to = "../../../src/ipc/generated/")]
 pub enum Origin {
@@ -113,6 +113,53 @@ impl Catalog {
 /// What the Skills pane shows: every skill found in both places.
 pub fn listing(dirs: &SkillDirs) -> Vec<SkillSummary> {
     load(dirs).summaries
+}
+
+/// One listed skill, whole, for the Skills pane to show.
+#[derive(Debug, Clone, PartialEq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub struct SkillText {
+    /// The guidance, with the header taken off. The file as it stands
+    /// when its header cannot be read, so a skill that is not used can
+    /// still be looked at.
+    pub text: String,
+    /// The other files in the skill's folder, relative to it.
+    pub files: Vec<String>,
+}
+
+/// The folder of a listed skill. The name must be one plain folder name:
+/// a row of the pane, never a path.
+pub fn folder_of(dirs: &SkillDirs, origin: Origin, name: &str) -> Result<PathBuf, String> {
+    let plain = !name.starts_with('.')
+        && matches!(
+            Path::new(name).components().collect::<Vec<_>>()[..],
+            [Component::Normal(_)]
+        );
+    let root = match origin {
+        Origin::Bundled => dirs.bundled.as_ref(),
+        Origin::User => Some(&dirs.user),
+    };
+    root.filter(|_| plain)
+        .map(|d| d.join(name))
+        .filter(|d| d.is_dir())
+        .ok_or_else(|| format!("There is no skill named {name} there."))
+}
+
+/// A listed skill's guidance and the names of its other files: any row
+/// of the pane, used or not, replaced or not.
+pub fn shown(dirs: &SkillDirs, origin: Origin, name: &str) -> Result<SkillText, String> {
+    let dir = folder_of(dirs, origin, name)?;
+    let whole = read_text(&dir.join(SKILL_FILE))
+        .map_err(|e| format!("The {name} skill couldn't be read: {e}."))?;
+    let text = match header::split(&whole) {
+        Ok((_, body)) => body.trim().to_string(),
+        Err(_) => whole,
+    };
+    Ok(SkillText {
+        text,
+        files: files_beside(&dir),
+    })
 }
 
 /// Copy a bundled skill into the user's skills, where it can be edited
@@ -376,14 +423,18 @@ pub fn read_file(skill: &Skill, relative: &str) -> Result<String, String> {
 /// The files beside a skill's own file, relative to its folder, for the
 /// model to load on demand. Hidden entries are left out.
 pub fn other_files(skill: &Skill) -> Vec<String> {
-    let mut files: Vec<String> = walkdir::WalkDir::new(&skill.dir)
+    files_beside(&skill.dir)
+}
+
+fn files_beside(dir: &Path) -> Vec<String> {
+    let mut files: Vec<String> = walkdir::WalkDir::new(dir)
         .max_depth(3)
         .into_iter()
         .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_file())
         .filter_map(|e| {
-            let rel = e.path().strip_prefix(&skill.dir).ok()?;
+            let rel = e.path().strip_prefix(dir).ok()?;
             let rel = rel.to_str()?.to_string();
             (rel != SKILL_FILE).then_some(rel)
         })

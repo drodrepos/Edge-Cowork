@@ -448,7 +448,8 @@ impl SessionRuntime {
         };
 
         let mut rt = Self::new(meta, store, provider, registry, ctx, gate, config, events);
-        (rt.changed, rt.tool_entries) = changes::from_log(&entries, &rt.registry);
+        let logged = changes::from_log(&entries, &rt.registry);
+        (rt.changed, rt.tool_entries) = (logged.list, logged.version);
         rt.status = status;
         rt.pending = pending;
         // Calls dispatched but never executed before a crash. When something

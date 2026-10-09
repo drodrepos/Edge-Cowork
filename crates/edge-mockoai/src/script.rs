@@ -245,7 +245,7 @@ impl MockTurn {
         }
     }
 
-    /// A stream that emits some text then drops the connection (no [DONE]).
+    /// A stream that emits some text then drops the connection (no `[DONE]`).
     /// The short delay lets the text frame flush before the reset, matching
     /// how a real server dies mid-response.
     pub fn dropped_mid_stream(content: &str) -> Self {

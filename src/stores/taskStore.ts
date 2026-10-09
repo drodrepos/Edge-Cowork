@@ -12,6 +12,7 @@ import { create } from "zustand";
 import * as api from "@/ipc/commands";
 import { UPDATE_PLAN, planFromLog, type Plan } from "@/lib/railState";
 import type {
+  CardFile,
   AgentEvent,
   AskUserArgs,
   PendingApproval,
@@ -179,6 +180,10 @@ interface TaskStore {
       announcement, by the count of tool results that produced it. */
   changed: string[];
   changedVersion: number;
+  /** Finished reply's entry id → the files its turn left changed, as the
+      engine reads them from the log: the reply's file cards. A reply's
+      list never changes, so reads only add to this. */
+  files: Record<string, CardFile[]>;
 
   open: (sessionId: string) => Promise<void>;
   /** Clear the view — used when the open session is deleted. */
@@ -701,10 +706,11 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       !fromLog.pendingApproval &&
       status === "awaiting_approval";
     set({
-      items: withNewerThan(toItems(entries, answered), get().items),
+      items: withNewerThan(toItems(entries, answered, transcript.files), get().items),
       ...fromLog,
       plan: planFromLog(entries),
       ...newerChanged(transcript.changed, transcript.changedVersion),
+      files: { ...get().files, ...transcript.files },
       // The engine says the log is open; this read drew no card for it.
       interrupted: interruptedFrom(waiting, fromLog),
       ...(live &&
@@ -838,12 +844,13 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     const { entries, answered, waiting } = transcript;
     const pending = pendingFromLog(entries);
     const patch: Partial<TaskStore> = {
-      items: withNewerThan(toItems(entries, answered), get().items),
+      items: withNewerThan(toItems(entries, answered, transcript.files), get().items),
       ...pending,
       interrupted: interruptedFrom(waiting, pending),
       error: null,
       plan: planFromLog(entries),
       ...newerChanged(transcript.changed, transcript.changedVersion),
+      files: { ...get().files, ...transcript.files },
     };
     // A run in flight is reconciled against this very snapshot — on
     // every read, so the card-reload path gets it too, and never by
@@ -912,6 +919,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     plan: null,
     changed: [],
     changedVersion: 0,
+    files: {},
 
     open: async (sessionId) => {
       const token = ++openToken;
@@ -930,6 +938,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         plan: null,
         changed: [],
         changedVersion: 0,
+        files: {},
         // A task with a run in flight is working from the first paint: an
         // idle composer here let a send race the transcript read
         // (fix-round review).
@@ -983,6 +992,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
         plan: null,
         changed: [],
         changedVersion: 0,
+        files: {},
         status: "idle",
       });
     },
@@ -1507,6 +1517,7 @@ export function mergeLiveActions(
 export function toItems(
   entries: SessionEntry[],
   answered: Record<string, string> = {},
+  files: Record<string, CardFile[]> = {},
 ): TranscriptItem[] {
   // Approval requests and results are logged *after* the assistant turn that
   // announced the call, so each turn claims the entries between it and the
@@ -1665,8 +1676,9 @@ export function toItems(
         const text = entry.content ?? "";
         const thinking = entry.thinking ?? "";
         // A turn with neither text nor calls is an interruption artefact;
-        // an empty bubble would only confuse.
-        if (text || actions.length || thinking) {
+        // an empty bubble would only confuse. A reply that closed its
+        // turn without words still has its file cards to show.
+        if (text || actions.length || thinking || files[entry.id]?.length) {
           items.push({
             key: entry.id,
             kind: "assistant",

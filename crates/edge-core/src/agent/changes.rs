@@ -62,20 +62,80 @@ fn trimmed(path: &str) -> &str {
     if t.is_empty() { "/" } else { t }
 }
 
-/// The list as the log has it, with the count of tool results in the log
-/// behind it: the version a run stamps on each announcement of the list,
-/// so a view can tell a read taken before an announcement from one taken
-/// after. The list holds every call the engine recorded as ok, in log
-/// order, each matched to its own call within the step that made it —
-/// the first unmatched call with that id and name, since models reuse ids.
-pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> (Vec<String>, u64) {
+/// What a log says its task changed.
+#[derive(Debug, Default, PartialEq)]
+pub struct LogChanges {
+    /// Every file the task has left changed, first touched first.
+    pub list: Vec<String>,
+    /// The count of tool results in the log: the version a run stamps on
+    /// each announcement of the list, so a view can tell a read taken
+    /// before an announcement from one taken after.
+    pub version: u64,
+    /// Each finished reply that followed changes, by entry id, with the
+    /// files changed since the finished reply before it.
+    pub by_reply: Vec<(String, Vec<ReplyFile>)>,
+}
+
+/// One file a finished reply's turn left changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplyFile {
+    pub path: String,
+    /// Changed in an earlier turn that ended with no finished reply
+    /// (stopped, or failed), and not again since: the user's next message
+    /// began a new turn, and this reply is that turn's.
+    pub earlier: bool,
+}
+
+/// True for the reply that closes a turn: one that makes no calls and
+/// was not cut off, whether or not it has words (some models end a turn
+/// silent). A step with calls is mid-turn.
+fn finishes_turn(
+    calls: &[crate::protocol::ToolCall],
+    interrupted: bool,
+    stop: Option<crate::protocol::StopReason>,
+) -> bool {
+    calls.is_empty() && !crate::storage::sessions::cut_off(interrupted, stop)
+}
+
+/// The changes as the log has them. The lists hold every call the engine
+/// recorded as ok, in log order, each matched to its own call within the
+/// step that made it — the first unmatched call with that id and name,
+/// since models reuse ids.
+pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> LogChanges {
     let mut list = Vec::new();
     let mut version = 0;
+    let mut by_reply = Vec::new();
+    let mut since_reply = Vec::new();
+    // Of `since_reply`, the files last changed before the newest message
+    // that began a turn.
+    let mut earlier: Vec<String> = Vec::new();
     let mut calls: Vec<&crate::protocol::ToolCall> = Vec::new();
     for entry in entries {
         match entry {
-            SessionEntry::Assistant { tool_calls, .. } => {
+            SessionEntry::Assistant {
+                id,
+                tool_calls,
+                interrupted,
+                stop,
+                ..
+            } => {
                 calls = tool_calls.iter().collect();
+                if finishes_turn(tool_calls, *interrupted, *stop) && !since_reply.is_empty() {
+                    let files = std::mem::take(&mut since_reply)
+                        .into_iter()
+                        .map(|path| ReplyFile {
+                            earlier: earlier.contains(&path),
+                            path,
+                        })
+                        .collect();
+                    earlier.clear();
+                    by_reply.push((id.clone(), files));
+                }
+            }
+            // A message sent while nothing was running begins a turn; a
+            // queued one joins the turn in flight.
+            SessionEntry::User { queued: false, .. } => {
+                earlier = since_reply.clone();
             }
             SessionEntry::Tool {
                 call_id,
@@ -97,13 +157,28 @@ pub fn from_log(entries: &[SessionEntry], registry: &ToolRegistry) -> (Vec<Strin
                 if let Some(tool) = registry.get(name) {
                     for change in tool.file_changes(&call.arguments) {
                         apply(&mut list, &change);
+                        apply(&mut since_reply, &change);
+                        // Whatever this turn touches is this turn's.
+                        let touched = match &change {
+                            FileChange::Written(p) | FileChange::Removed(p) => vec![p],
+                            FileChange::Moved { from, to } => vec![from, to],
+                        };
+                        for path in touched {
+                            let path = trimmed(path);
+                            let under = format!("{path}/");
+                            earlier.retain(|p| p != path && !p.starts_with(&under));
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-    (list, version)
+    LogChanges {
+        list,
+        version,
+        by_reply,
+    }
 }
 
 #[cfg(test)]
@@ -282,7 +357,7 @@ mod tests {
             ),
             result("e1", "edit_file", ToolResultStatus::Ok),
         ];
-        let (list, version) = from_log(&entries, &registry);
+        let LogChanges { list, version, .. } = from_log(&entries, &registry);
         assert_eq!(list, vec!["/g/renamed.md"]);
         assert_eq!(version, 5, "every tool result counts, ok or not");
 
@@ -296,7 +371,7 @@ mod tests {
             )],
         ));
         deleted.push(result("d1", "delete_path", ToolResultStatus::Ok));
-        let (list, version) = from_log(&deleted, &registry);
+        let LogChanges { list, version, .. } = from_log(&deleted, &registry);
         assert!(list.is_empty());
         assert_eq!(version, 6);
     }
@@ -323,7 +398,7 @@ mod tests {
             result("c", "write_file", ToolResultStatus::Error),
             result("c", "write_file", ToolResultStatus::Ok),
         ];
-        let (list, version) = from_log(&entries, &registry);
+        let LogChanges { list, version, .. } = from_log(&entries, &registry);
         assert_eq!(list, vec!["/g/two.md"]);
         assert_eq!(version, 2);
     }
@@ -356,8 +431,237 @@ mod tests {
             result("m1", "move_path", ToolResultStatus::Ok),
             result("s1", "run_command", ToolResultStatus::Ok),
         ];
-        let (list, version) = from_log(&entries, &registry);
+        let LogChanges { list, version, .. } = from_log(&entries, &registry);
         assert_eq!(list, vec!["/g/a.md", "/g/b.md"]);
         assert_eq!(version, 3);
+    }
+
+    fn reply(id: &str, text: &str) -> SessionEntry {
+        let SessionEntry::Assistant {
+            ts,
+            tool_calls,
+            model,
+            usage,
+            stop,
+            interrupted,
+            answers_through,
+            thinking,
+            thinking_ms,
+            ..
+        } = step(id, vec![])
+        else {
+            unreachable!()
+        };
+        SessionEntry::Assistant {
+            id: id.into(),
+            ts,
+            content: (!text.is_empty()).then(|| text.to_string()),
+            tool_calls,
+            model,
+            usage,
+            stop,
+            interrupted,
+            answers_through,
+            thinking,
+            thinking_ms,
+        }
+    }
+
+    fn files(paths: &[&str]) -> Vec<ReplyFile> {
+        paths
+            .iter()
+            .map(|p| ReplyFile {
+                path: p.to_string(),
+                earlier: false,
+            })
+            .collect()
+    }
+
+    fn user(id: &str, queued: bool) -> SessionEntry {
+        SessionEntry::User {
+            id: id.into(),
+            ts: 1,
+            content: "a message".into(),
+            queued,
+            skill_hints: Default::default(),
+        }
+    }
+
+    fn cut_off(id: &str, text: &str) -> SessionEntry {
+        let mut entry = reply(id, text);
+        if let SessionEntry::Assistant { interrupted, .. } = &mut entry {
+            *interrupted = true;
+        }
+        entry
+    }
+
+    fn at_length_limit(id: &str, text: &str) -> SessionEntry {
+        let mut entry = reply(id, text);
+        if let SessionEntry::Assistant { stop, .. } = &mut entry {
+            *stop = Some(crate::protocol::StopReason::Length);
+        }
+        entry
+    }
+
+    fn write(id: &str, call: &str, path: &str) -> [SessionEntry; 2] {
+        [
+            step(
+                id,
+                vec![(call, "write_file", json!({"path": path, "content": "x"}))],
+            ),
+            result(call, "write_file", ToolResultStatus::Ok),
+        ]
+    }
+
+    #[test]
+    fn each_finished_reply_takes_the_files_changed_since_the_one_before() {
+        let registry = ToolRegistry::standard();
+        let mut entries = Vec::new();
+        entries.extend(write("a1", "w1", "/g/plan.md"));
+        entries.extend(write("a2", "w2", "/g/budget.csv"));
+        entries.extend(write("a3", "w3", "/g/plan.md"));
+        entries.push(step(
+            "a4",
+            vec![(
+                "m1",
+                "move_path",
+                json!({"source": "/g/budget.csv", "destination": "/g/costs.csv"}),
+            )],
+        ));
+        entries.push(result("m1", "move_path", ToolResultStatus::Ok));
+        entries.push(reply("r1", "Both files are ready."));
+        entries.push(reply("r2", "Anything else?"));
+        entries.extend(write("a5", "w4", "/g/plan.md"));
+        entries.extend(write("a6", "w5", "/g/scrap.md"));
+        entries.push(step(
+            "a7",
+            vec![(
+                "d1",
+                "delete_path",
+                json!({"paths": ["/g/scrap.md"], "reason": "done"}),
+            )],
+        ));
+        entries.push(result("d1", "delete_path", ToolResultStatus::Ok));
+
+        let before = from_log(&entries, &registry);
+        assert_eq!(
+            before.by_reply,
+            vec![("r1".to_string(), files(&["/g/plan.md", "/g/costs.csv"]))],
+            "one entry per file, under its newest name; a reply after no change has none"
+        );
+
+        // A run that ended with no reply, a fragment cut off by Stop or a
+        // dropped stream, and a reply the provider stopped at its length
+        // limit (with words or without) leave the files for the next
+        // finished reply.
+        entries.push(cut_off("c1", "Now I'll update the bud"));
+        entries.push(at_length_limit("c2", "The plan now covers every bed and"));
+        entries.push(at_length_limit("c3", ""));
+        assert_eq!(from_log(&entries, &registry).by_reply.len(), 1);
+        entries.push(reply("r4", "Updated the plan."));
+        let after = from_log(&entries, &registry);
+        assert_eq!(after.by_reply.len(), 2);
+        assert_eq!(
+            after.by_reply[1],
+            ("r4".to_string(), files(&["/g/plan.md"])),
+            "a file changed again in a later turn is on that turn's reply too"
+        );
+    }
+
+    #[test]
+    fn a_turn_that_ends_without_words_still_closes_and_takes_its_files() {
+        let registry = ToolRegistry::standard();
+        let mut entries = vec![user("u1", false)];
+        entries.extend(write("a1", "w1", "/g/plan.docx"));
+        entries.push(reply("r1", ""));
+        entries.push(user("u2", false));
+        entries.extend(write("a2", "w2", "/g/budget.md"));
+        entries.push(reply("r2", "The budget is ready."));
+        assert_eq!(
+            from_log(&entries, &registry).by_reply,
+            vec![
+                ("r1".to_string(), files(&["/g/plan.docx"])),
+                ("r2".to_string(), files(&["/g/budget.md"])),
+            ],
+            "the silent turn finished: its file is its own, and not the next turn's"
+        );
+    }
+
+    #[test]
+    fn a_file_moved_onto_an_earlier_turns_path_is_the_new_turns() {
+        let registry = ToolRegistry::standard();
+        let mut entries = vec![user("u1", false)];
+        entries.extend(write("a1", "w1", "/g/b.md"));
+        entries.push(cut_off("c1", "Now the"));
+        entries.push(user("u2", false));
+        entries.extend(write("a2", "w2", "/g/a.md"));
+        entries.push(step(
+            "a3",
+            vec![(
+                "m1",
+                "move_path",
+                json!({"source": "/g/a.md", "destination": "/g/b.md", "overwrite": true}),
+            )],
+        ));
+        entries.push(result("m1", "move_path", ToolResultStatus::Ok));
+        entries.push(reply("r1", "Replaced."));
+        assert_eq!(
+            from_log(&entries, &registry).by_reply[0].1,
+            files(&["/g/b.md"])
+        );
+    }
+
+    #[test]
+    fn a_file_from_a_turn_that_did_not_finish_is_marked_on_the_next_turns_reply() {
+        let registry = ToolRegistry::standard();
+        let earlier = |path: &str, earlier: bool| ReplyFile {
+            path: path.into(),
+            earlier,
+        };
+
+        // Stopped while the story was being written; the next message is
+        // about something else.
+        let mut entries = vec![user("u1", false)];
+        entries.extend(write("a1", "w1", "/g/notes-a.md"));
+        entries.extend(write("a2", "w2", "/g/draft.md"));
+        entries.push(cut_off("c1", "Once upon a time, in a gard"));
+        entries.push(user("u2", false));
+        entries.extend(write("a3", "w3", "/g/draft.md"));
+        entries.extend(write("a4", "w4", "/g/paris.md"));
+        entries.push(reply("r1", "Paris."));
+        assert_eq!(
+            from_log(&entries, &registry).by_reply,
+            vec![(
+                "r1".to_string(),
+                vec![
+                    earlier("/g/notes-a.md", true),
+                    earlier("/g/draft.md", false),
+                    earlier("/g/paris.md", false),
+                ]
+            )],
+            "a file the new turn changed again is the new turn's"
+        );
+
+        // The mark does not outlive the reply that showed it.
+        entries.push(user("u3", false));
+        entries.extend(write("a5", "w5", "/g/more.md"));
+        entries.push(reply("r2", "Done."));
+        assert_eq!(
+            from_log(&entries, &registry).by_reply[1].1,
+            vec![earlier("/g/more.md", false)]
+        );
+
+        // A message queued while the turn works joins that turn, and a
+        // turn continued after a stop has no new message at all.
+        let mut one_turn = vec![user("u1", false)];
+        one_turn.extend(write("a1", "w1", "/g/plan.md"));
+        one_turn.push(user("u2", true));
+        one_turn.push(cut_off("c1", "Now the bud"));
+        one_turn.extend(write("a2", "w2", "/g/budget.md"));
+        one_turn.push(reply("r1", "Both are ready."));
+        assert_eq!(
+            from_log(&one_turn, &registry).by_reply[0].1,
+            files(&["/g/plan.md", "/g/budget.md"])
+        );
     }
 }
