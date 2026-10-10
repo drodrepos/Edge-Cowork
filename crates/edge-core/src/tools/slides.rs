@@ -652,9 +652,10 @@ fn plan(args: &Value, ctx: &ToolCtx, deck_raw: &str) -> Result<Planned, ToolErro
     let slides = match args.get("slides") {
         Some(Value::Array(slides)) if !slides.is_empty() => slides,
         _ => {
-            return Err(ToolError::InvalidArgs(
-                "slides is a list of slides, each with its layout and title".into(),
-            ));
+            return Err(ToolError::InvalidArgs(format!(
+                "slides is a list of slides, each with its layout and title.{}",
+                crate::tools::sent_as_text(args.get("slides"))
+            )));
         }
     };
     if slides.len() > MAX_SLIDES {
@@ -1013,6 +1014,9 @@ impl Tool for CreatePptx {
     fn name(&self) -> &'static str {
         CREATE_PPTX
     }
+    fn format(&self) -> Option<&'static str> {
+        Some("pptx")
+    }
     fn tier(&self) -> RiskTier {
         RiskTier::Write
     }
@@ -1166,8 +1170,11 @@ fn edits(args: &Value) -> Result<(Vec<Change>, Vec<Copy>), ToolError> {
         let items = match args.get(kind) {
             None | Some(Value::Null) => continue,
             Some(Value::Array(items)) => items,
-            Some(_) => {
-                problems.push(format!("{kind} is a list"));
+            Some(other) => {
+                problems.push(format!(
+                    "{kind} is a list.{}",
+                    crate::tools::sent_as_text(Some(other))
+                ));
                 continue;
             }
         };
@@ -1319,6 +1326,9 @@ fn verify_edit(path: &Path, expected: &[Vec<Expected>]) -> Result<(), String> {
 impl Tool for EditPptx {
     fn name(&self) -> &'static str {
         EDIT_PPTX
+    }
+    fn format(&self) -> Option<&'static str> {
+        Some("pptx")
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Write

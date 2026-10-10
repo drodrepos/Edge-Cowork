@@ -457,6 +457,15 @@ impl Sheet {
                 *slot = table_cell(&c.value);
             }
         }
+        // A formula no spreadsheet program has computed yet has nothing
+        // to show, and an empty cell beside "Total" reads as a total that
+        // is missing: the cell shows its formula until it has a result.
+        for f in row.formulas.iter().filter(|f| !f.stored) {
+            let slot = parse_ref(&f.reference).and_then(|(col, _)| cells.get_mut(col as usize));
+            if let (Some(slot), Some(text)) = (slot, &f.formula) {
+                *slot = table_cell(&format!("={text}"));
+            }
+        }
         format!("| {} |", cells.join(" | "))
     }
 }
@@ -573,9 +582,31 @@ fn classify_format(code: &str) -> DateStyle {
     }
 }
 
+/// A stored number as a spreadsheet program shows it: to fifteen
+/// significant digits. A file holds 93.04 as `93.039999999999992`, the
+/// nearest value a computer can store; shown raw, it is a total nobody
+/// typed, and one an edit's `expect` of 93.04 does not match. A number
+/// already that short is left exactly as stored.
+fn shown_number(raw: &str) -> String {
+    let mantissa = raw.split(['e', 'E']).next().unwrap_or(raw);
+    let digits = mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .skip_while(|b| *b == b'0')
+        .count();
+    if digits <= 15 {
+        return raw.to_string();
+    }
+    raw.parse::<f64>()
+        .ok()
+        .filter(|n| n.is_finite())
+        .and_then(|n| format!("{n:.14e}").parse::<f64>().ok())
+        .map_or_else(|| raw.to_string(), |n| n.to_string())
+}
+
 fn number_value(raw: &str, style: DateStyle, date1904: bool) -> String {
     if style == DateStyle::No {
-        return raw.to_string();
+        return shown_number(raw);
     }
     let Ok(serial) = raw.parse::<f64>() else {
         return raw.to_string();
@@ -930,6 +961,33 @@ mod tests {
         assert_eq!(old.rows[0].cells[0].value, "1904-01-02");
     }
 
+    /// Live check, 2026-10-10: a total a spreadsheet program saved as
+    /// 93.039999999999992 was shown that way, and a model's edit that
+    /// expected 93.04 was refused four times.
+    #[test]
+    fn a_stored_number_is_shown_to_fifteen_digits() {
+        assert_eq!(shown_number("93.039999999999992"), "93.04");
+        assert_eq!(shown_number("0.30000000000000004"), "0.3");
+        assert_eq!(shown_number("-1234.5600000000001"), "-1234.56");
+        assert_eq!(shown_number("2.2999999999999998E-2"), "0.023");
+        // Short enough already: exactly as the file has it.
+        for kept in [
+            "1200",
+            "450.5",
+            "0.1",
+            "-3",
+            "1.5E-5",
+            "123456789012345",
+            "0.000123456789012345",
+        ] {
+            assert_eq!(shown_number(kept), kept);
+        }
+        assert_eq!(
+            shown_number("not a number at all, and long"),
+            "not a number at all, and long"
+        );
+    }
+
     #[test]
     fn a_row_of_formulas_that_evaluated_to_nothing_is_still_a_row() {
         // The reviewer's sheet: =IF(A5="","",VLOOKUP(...)) cells whose
@@ -953,7 +1011,12 @@ mod tests {
             Some("IF(A5=\"\",\"\",VLOOKUP(A5,D:E,2,0))")
         );
         assert_eq!(formula(&sheet, "C5").value, "");
-        assert_eq!(sheet.row_line(&sheet.rows[1]), "| 5 |  |  |  |");
+        // B5 holds a result, an empty one, and shows it; C5 holds none
+        // and shows its formula until a spreadsheet program computes it.
+        assert_eq!(
+            sheet.row_line(&sheet.rows[1]),
+            "| 5 |  |  | =IF(A5=\"\",\"\",1) |"
+        );
     }
 
     #[test]

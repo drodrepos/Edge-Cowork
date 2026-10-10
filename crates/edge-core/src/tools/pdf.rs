@@ -300,6 +300,9 @@ impl Tool for CreatePdf {
     fn name(&self) -> &'static str {
         CREATE_PDF
     }
+    fn format(&self) -> Option<&'static str> {
+        Some("pdf")
+    }
     fn tier(&self) -> RiskTier {
         RiskTier::Write
     }
@@ -456,8 +459,11 @@ fn asked(args: &Value) -> Result<Asked, ToolError> {
         let items = match args.get(kind) {
             None | Some(Value::Null) => continue,
             Some(Value::Array(items)) => items,
-            Some(_) => {
-                problems.push(format!("{kind} is a list"));
+            Some(other) => {
+                problems.push(format!(
+                    "{kind} is a list.{}",
+                    crate::tools::sent_as_text(Some(other))
+                ));
                 continue;
             }
         };
@@ -1047,6 +1053,9 @@ impl Tool for EditPdf {
     fn name(&self) -> &'static str {
         EDIT_PDF
     }
+    fn format(&self) -> Option<&'static str> {
+        Some("pdf")
+    }
     fn tier(&self) -> RiskTier {
         RiskTier::Write
     }
@@ -1246,9 +1255,10 @@ fn parts(args: &Value) -> Result<Vec<Part>, ToolError> {
         .and_then(Value::as_array)
         .filter(|a| !a.is_empty())
         .ok_or_else(|| {
-            ToolError::InvalidArgs(
-                "'parts' is required: a list of the PDFs to take pages from, in order".into(),
-            )
+            ToolError::InvalidArgs(format!(
+                "'parts' is required: a list of the PDFs to take pages from, in order.{}",
+                crate::tools::sent_as_text(args.get("parts"))
+            ))
         })?;
     let mut out = Vec::new();
     let mut problems = Vec::new();
@@ -1387,6 +1397,9 @@ async fn prepare_combine(args: &Value, ctx: &ToolCtx) -> Result<Combined, ToolEr
 impl Tool for CombinePdf {
     fn name(&self) -> &'static str {
         COMBINE_PDF
+    }
+    fn format(&self) -> Option<&'static str> {
+        Some("pdf")
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Write

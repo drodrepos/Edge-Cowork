@@ -105,6 +105,24 @@ impl Streamed {
             (Some(thinking.to_string()), Some(self.thinking_ms))
         }
     }
+
+    /// The step as the log holds it: the reply, the thinking, and how
+    /// long the thinking took.
+    ///
+    /// Some models write their answer while still thinking and stop
+    /// there. When a step ends its turn with thinking and no reply, the
+    /// thinking is the only text there is, so it is recorded as the
+    /// reply: the user reads it, and the model is sent it back as what it
+    /// said. Thinking that leads to a tool call, or comes before a reply,
+    /// or was cut off, stays thinking.
+    fn said(&self, ends_the_turn: bool) -> (Option<String>, Option<String>, Option<u64>) {
+        let (thinking, thinking_ms) = self.record();
+        if self.text.trim().is_empty() && ends_the_turn && thinking.is_some() {
+            return (thinking, None, None);
+        }
+        let content = (!self.text.is_empty()).then(|| self.text.clone());
+        (content, thinking, thinking_ms)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -748,10 +766,10 @@ impl SessionRuntime {
             // failed the same way three times since the user last wrote,
             // the model gets one turn to explain, with no tools.
             if let Some(stuck) = repeated_failure(&entries) {
-                return self.explain_and_stop(&replayed, &stuck).await;
+                return self.explain_and_stop(&entries, &replayed, &stuck).await;
             }
 
-            match self.stream_one_turn(&replayed, None).await? {
+            match self.stream_one_turn(&entries, &replayed, None).await? {
                 TurnResult::Text => continue, // loop re-checks; will go quiet
                 TurnResult::Calls(calls) => match self.dispatch_calls(calls).await? {
                     DispatchOutcome::AllDone => continue,
@@ -824,6 +842,7 @@ impl SessionRuntime {
     /// A call it sends anyway is recorded as not run.
     async fn explain_and_stop(
         &mut self,
+        entries: &[SessionEntry],
         replayed: &ReplayState,
         stuck: &Stuck,
     ) -> Result<RunOutcome, RuntimeError> {
@@ -831,7 +850,7 @@ impl SessionRuntime {
             "Note from the app: the same call to {} failed {REPEATS} times with the same error ({}). Do not call any tool now. Tell the user in plain words what you were trying to do, what went wrong, and what they could do next.",
             stuck.tool, stuck.message
         );
-        match self.stream_one_turn(replayed, Some(&note)).await? {
+        match self.stream_one_turn(entries, replayed, Some(&note)).await? {
             TurnResult::Text => {
                 // A reply of no words (a model that only thought) leaves
                 // the user with nothing; say it here instead.
@@ -880,11 +899,22 @@ impl SessionRuntime {
 
     async fn stream_one_turn(
         &mut self,
+        entries: &[SessionEntry],
         replayed: &ReplayState,
         note: Option<&str>,
     ) -> Result<TurnResult, RuntimeError> {
         let today = prompt::today_local();
         let catalog = crate::skills::load(&self.config.skills);
+        let skills: &[crate::skills::Skill] =
+            if self.registry.get(crate::tools::skills::USE_SKILL).is_some() {
+                &catalog.skills
+            } else {
+                &[]
+            };
+        let shell = self
+            .registry
+            .get(crate::tools::shell::RUN_COMMAND)
+            .map(|_| crate::tools::shell::shell_tools());
         let system = prompt::assemble(&PromptEnv {
             model_label: &self.config.model,
             today: &today,
@@ -899,11 +929,8 @@ impl SessionRuntime {
             profile_instructions: &self.config.profile_instructions,
             project_instructions: &self.config.project_instructions,
             web: crate::tools::web::access(self.registry.as_ref(), self.config.model_searches_web),
-            skills: if self.registry.get(crate::tools::skills::USE_SKILL).is_some() {
-                &catalog.skills
-            } else {
-                &[]
-            },
+            skills,
+            shell: shell.as_ref(),
         });
         let mut messages = vec![ChatMessage::system(system)];
         messages.extend(replayed.messages.clone());
@@ -920,7 +947,7 @@ impl SessionRuntime {
         let request = ChatRequest {
             model: self.config.model.clone(),
             messages,
-            tools: self.registry.defs(),
+            tools: self.registry.offered(entries, skills),
             temperature: self.config.temperature,
             context_window: None,
             reasoning_effort: self.config.thinking.effort().map(String::from),
@@ -1044,18 +1071,16 @@ impl SessionRuntime {
         answers_through: Option<String>,
     ) -> Result<(), RuntimeError> {
         streamed.thinking_over();
-        let (thinking, thinking_ms) = streamed.record();
+        let ends_the_turn =
+            calls.is_empty() && !crate::storage::sessions::cut_off(interrupted, stop);
+        let (content, thinking, thinking_ms) = streamed.said(ends_the_turn);
         let entry_id = new_id();
         self.store.append(
             &self.meta.id,
             &SessionEntry::Assistant {
                 id: entry_id.clone(),
                 ts: now_ms(),
-                content: if streamed.text.is_empty() {
-                    None
-                } else {
-                    Some(streamed.text.clone())
-                },
+                content,
                 tool_calls: calls.to_vec(),
                 model: self.config.model.clone(),
                 usage,
@@ -2755,6 +2780,43 @@ mod streamed_tests {
     use super::Streamed;
     use std::thread::sleep;
     use std::time::Duration;
+
+    /// Live check, 2026-10-10: a small model ended six of eleven turns
+    /// with its answer in its thinking and no reply, so the user saw a
+    /// blank and the model was later told it had said nothing.
+    #[test]
+    fn thinking_that_ends_a_turn_with_no_reply_is_the_reply() {
+        let thought = |text: &str, thinking: &str| Streamed {
+            text: text.into(),
+            thinking: thinking.into(),
+            thinking_ms: 3000,
+            ..Default::default()
+        };
+        let done = thought("", " Done. I wrote hello.md. ");
+        assert_eq!(
+            done.said(true),
+            (Some("Done. I wrote hello.md.".into()), None, None)
+        );
+        assert_eq!(
+            thought(" \n", "Done.").said(true).0.as_deref(),
+            Some("Done.")
+        );
+        // Leading to a tool call, or stopped or cut off: still thinking.
+        assert_eq!(
+            done.said(false),
+            (None, Some("Done. I wrote hello.md.".into()), Some(3000))
+        );
+        // Before a reply: both kept as they came.
+        assert_eq!(
+            thought("It is done.", "Let me say so.").said(true),
+            (
+                Some("It is done.".into()),
+                Some("Let me say so.".into()),
+                Some(3000)
+            )
+        );
+        assert_eq!(thought("", "  ").said(true), (None, None, None));
+    }
 
     #[test]
     fn runs_of_thought_add_up_and_the_time_between_them_does_not_count() {

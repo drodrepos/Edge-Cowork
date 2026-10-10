@@ -206,7 +206,10 @@ fn plan(args: &Value) -> Result<Planned, ToolError> {
         .and_then(Value::as_array)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            ToolError::InvalidArgs("'sheets' (a list of at least one sheet) is required".into())
+            ToolError::InvalidArgs(format!(
+                "'sheets' (a list of at least one sheet) is required.{}",
+                crate::tools::sent_as_text(args.get("sheets"))
+            ))
         })?;
     if sheets.len() > MAX_SHEETS {
         return Err(ToolError::InvalidArgs(format!(
@@ -536,6 +539,9 @@ impl Tool for CreateXlsx {
     fn name(&self) -> &'static str {
         CREATE_XLSX
     }
+    fn format(&self) -> Option<&'static str> {
+        Some("xlsx")
+    }
     fn tier(&self) -> RiskTier {
         RiskTier::Write
     }
@@ -661,7 +667,10 @@ fn edits(args: &Value) -> Result<Edits, ToolError> {
         match args.get(key) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(a)) => Ok(a.clone()),
-            Some(_) => Err(ToolError::InvalidArgs(format!("'{key}' is a list"))),
+            Some(other) => Err(ToolError::InvalidArgs(format!(
+                "'{key}' is a list.{}",
+                crate::tools::sent_as_text(Some(other))
+            ))),
         }
     };
     let (changes_in, appends_in) = (list("changes")?, list("append")?);
@@ -803,6 +812,9 @@ fn shown(content: &Content) -> String {
 impl Tool for EditXlsx {
     fn name(&self) -> &'static str {
         EDIT_XLSX
+    }
+    fn format(&self) -> Option<&'static str> {
+        Some("xlsx")
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Write

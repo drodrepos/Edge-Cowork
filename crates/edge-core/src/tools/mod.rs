@@ -7,6 +7,7 @@
 pub mod document;
 pub mod fs;
 pub mod interaction;
+pub mod offer;
 mod office_file;
 pub mod pdf;
 pub mod shell;
@@ -201,6 +202,12 @@ pub trait Tool: Send + Sync {
     fn clones_grant_tree(&self) -> bool {
         false
     }
+    /// The file format this tool makes or changes, one of
+    /// [`offer::FORMATS`]. Such a tool is sent to the model only once the
+    /// task has turned to its format; `None` is sent on every request.
+    fn format(&self) -> Option<&'static str> {
+        None
+    }
     /// One human line for the approval card ("Edit budget.xlsx").
     fn summarize(&self, args: &Value) -> String;
     /// The exact text this call would write, for the card to show whole,
@@ -291,6 +298,31 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Definitions for one request, in registration order. A tool with a
+    /// [`Tool::format`] is held back until the log shows the task has
+    /// turned to that format, and only while the format's skill is among
+    /// `skills`, the ones this request lists for the model: with no such
+    /// skill to load, nothing would tell the model how to get the tool.
+    pub fn offered(
+        &self,
+        entries: &[crate::storage::sessions::SessionEntry],
+        skills: &[crate::skills::Skill],
+    ) -> Vec<ToolDef> {
+        let in_use = offer::formats_in_use(entries, |name| {
+            self.tools.get(name).and_then(|t| t.format())
+        });
+        self.order
+            .iter()
+            .filter_map(|n| self.tools.get(n))
+            .filter(|t| {
+                t.format().is_none_or(|format| {
+                    in_use.contains(&format) || !skills.iter().any(|s| s.name == format)
+                })
+            })
+            .map(|t| t.def())
+            .collect()
+    }
+
     pub fn names(&self) -> Vec<&'static str> {
         self.order.clone()
     }
@@ -314,6 +346,18 @@ pub(crate) fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
 
 pub(crate) fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
+}
+
+/// Added to an error about a list argument when the list came inside
+/// quotes, as one piece of text. Small models send that, and an error
+/// that only names the list reads as if nothing had been sent.
+pub(crate) fn sent_as_text(arg: Option<&Value>) -> &'static str {
+    match arg {
+        Some(Value::String(_)) => {
+            " It arrived as text: send the list itself, without quotes around it."
+        }
+        _ => "",
+    }
 }
 
 /// Short display name for a path (approval card copy).

@@ -51,7 +51,7 @@ Every formula is checked before anything is written. If a formula names a functi
 
 ## 4. Change an existing workbook
 
-1. Read it first with `read_document`. The grid shows each cell's value by row number and column letter, and `formulas` lists each formula cell.
+1. Read it first with `read_document`. The grid shows each cell's value by row number and column letter, a formula with no value yet shows as the formula, and `formulas` lists each formula cell.
 2. Call `edit_xlsx` with one entry in `changes` per cell. `expect` is what the cell holds now, exactly as read: its value, or its formula starting with `=`, or `""` for an empty cell. Then give the new `value`, or `clear: true`.
 3. To add rows at the bottom of a sheet, use `append`; they go after the last filled row, and each row starts at column A, so put nulls first for a list that starts further right. New cells take the look of the rows above when the list repeats one, and otherwise the look the column declares, so they may come out plain; a date always becomes a date. If a column computes each row with a formula filled down, such as `=B2*C2` in D2, give every new row its own copy, such as `=B7*C7` in D7: new rows get no formulas by themselves.
 4. To add an item to a list that ends in a total row, `append` would put it below the total. Instead, when the row below the total is empty, move the total down one row in the same `edit_xlsx` call: write the new item into the total row's cells, and write the total into the row below with its range grown to cover the new item. A total in row 6 summing rows 2 to 5 moves to row 7 as `=SUM(B2:B6)`. Before you do, look through every sheet's `formulas` from `read_document`, and in the same call change:
@@ -71,7 +71,7 @@ Before telling the user the work is done:
 
 1. Read the file back with `read_document`. Check that every sheet, label, and input is where you meant it to be.
 2. For each formula in `formulas`, check that its references point at the right cells: a total covers every item row and no header or blank row, and a copied formula moves with its row.
-3. Formulas show no values in that read; that is expected. Do not report computed numbers you did not compute yourself.
+3. A formula the spreadsheet program has not computed yet shows in its cell as the formula itself, such as `=SUM(C2:C5)`. That is expected and means the formula is there: do not add it again. Do not report computed numbers you did not compute yourself.
 4. Tell the user:
    - the file's name and where it is
    - that the formulas compute when they open it in their spreadsheet program

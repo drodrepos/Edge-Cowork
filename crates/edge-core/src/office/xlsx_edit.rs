@@ -738,6 +738,41 @@ fn edit_sheet(
      -> Option<Next> {
         let reference = format!("{}{r}", col_letters(col));
         let label = format!("{sheet}!{reference}");
+        // A number sent in quotes: what the cell holds now, or failing
+        // that the cell above it, says whether a number belongs here.
+        // Over a number it is the number, since a total skips text
+        // without a word; anywhere else it is the text that was sent.
+        // A cell that only carries a look says nothing, so it is passed
+        // over, here and above. Asked only for text that reads as a number.
+        let over_a_number = || {
+            existing
+                .filter(|n| has_content(*n))
+                .or_else(|| {
+                    let column = by_column.get(&col)?;
+                    let at = column.partition_point(|(row, _)| *row < r);
+                    column[..at]
+                        .iter()
+                        .rev()
+                        .map(|(_, n)| *n)
+                        .find(|n| has_content(*n))
+                })
+                .is_some_and(holds_number)
+        };
+        let settled;
+        let content = match content {
+            Content::Text(t) if plain_number(t.trim()) && over_a_number() => {
+                settled = Content::Number(t.trim().to_string());
+                &settled
+            }
+            Content::Text(t) if dressed_number(t.trim()) && over_a_number() => {
+                refusals.push(format!(
+                    "{label}: \"{}\" is a number written as text where a number belongs, and totals skip text. Send the number alone, such as 1850 for \"$1,850\" or 0.45 for \"45%\"; the cell keeps its number format",
+                    t.trim()
+                ));
+                return None;
+            }
+            other => other,
+        };
         if *content == Content::Empty {
             return Some(match existing.and_then(|n| attr(n, "s")) {
                 Some(s) => Next::Xml(format!(
@@ -1175,6 +1210,59 @@ fn rebuild_row(text: &str, row: &RowIndex, changed: Vec<(u32, Next)>) -> String 
         .collect();
     let cells: String = body.into_iter().map(|(_, x)| x).collect();
     format!("{tag}{cells}{others}</{q}>")
+}
+
+/// A cell that holds something: a value, text, or a formula. One with
+/// none of these is there only for its look.
+fn has_content(cell: Node) -> bool {
+    ["v", "is", "f"]
+        .iter()
+        .any(|name| child(cell, name).is_some())
+}
+
+/// A cell whose stored value is a number, typed or computed.
+fn holds_number(cell: Node) -> bool {
+    matches!(attr(cell, "t"), None | Some("n"))
+        && child(cell, "v")
+            .and_then(|v| v.text())
+            .is_some_and(|v| v.trim().parse::<f64>().is_ok())
+}
+
+/// Digits, with one `.` among them at most and no zero in front of a
+/// whole part, few enough for a cell to hold exactly.
+fn unsigned_number(s: &str) -> bool {
+    let (whole, part) = match s.split_once('.') {
+        Some((whole, part)) => (whole, Some(part)),
+        None => (s, None),
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    digits(whole)
+        && part.is_none_or(digits)
+        && (whole == "0" || !whole.starts_with('0'))
+        && whole.len() + part.map_or(0, str::len) <= 15
+}
+
+/// Text that is one plain number and reads only one way: `9.99`, `-3`,
+/// `1200`. Not `00123`, which is a code.
+fn plain_number(s: &str) -> bool {
+    unsigned_number(s.strip_prefix('-').unwrap_or(s))
+}
+
+/// A number dressed as a person would write it: a currency sign, commas
+/// between thousands, or a percent sign, as in `$1,850` and `45%`. It
+/// can read two ways (`1,850` is 1.85 in much of Europe), so it is sent
+/// back, not guessed.
+fn dressed_number(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let bare = s.trim_start_matches(['$', '€', '£', '¥']);
+    let bare = bare.strip_suffix('%').unwrap_or(bare);
+    let whole = bare.split_once('.').map_or(bare, |(whole, _)| whole);
+    let mut groups = whole.split(',');
+    let first = groups.next().unwrap_or_default();
+    let grouped =
+        !whole.contains(',') || ((1..=3).contains(&first.len()) && groups.all(|g| g.len() == 3));
+    let dressed = bare.len() < s.len() || whole.contains(',');
+    dressed && grouped && unsigned_number(&bare.replace(',', ""))
 }
 
 fn expect_matches(expect: &str, shown: &str, formula: Option<&str>) -> bool {

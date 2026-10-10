@@ -8916,3 +8916,250 @@ async fn an_empty_reply_is_not_asked_again_and_goes_back_as_a_marker() {
         ]
     );
 }
+
+/// A harness whose catalog holds an xlsx and a docx skill, as the app's
+/// bundled ones are named, so both formats' tools start out held back.
+async fn with_format_skills(turns: Vec<MockTurn>) -> Harness {
+    with_format_skills_scripted(|_| turns).await
+}
+
+async fn with_format_skills_scripted<F>(script: F) -> Harness
+where
+    F: FnOnce(&Path) -> Vec<MockTurn>,
+{
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut h = Harness::start_scripted(mode, script).await;
+    let skills_dir = h._data.path().join("skills");
+    for (name, keywords) in [("xlsx", "spreadsheet"), ("docx", "word document")] {
+        std::fs::create_dir_all(skills_dir.join(name)).unwrap();
+        std::fs::write(
+            skills_dir.join(name).join("SKILL.md"),
+            format!(
+                "---\nname: {name}\ndescription: Make or change {name} files.\nmetadata:\n  keywords: {keywords}\n---\n\nCheck every total.\n"
+            ),
+        )
+        .unwrap();
+    }
+    let dirs = edge_core::skills::SkillDirs {
+        bundled: None,
+        user: skills_dir,
+    };
+    let registry = Arc::new(ToolRegistry::standard().with_skills(dirs.clone()));
+    let config = RuntimeConfig {
+        model: "mock-model".into(),
+        skills: dirs,
+        ..Default::default()
+    };
+    h.reload_config(mode, registry, config);
+    h
+}
+
+fn tools_sent(request: &serde_json::Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn sent(request: &serde_json::Value, tool: &str) -> bool {
+    tools_sent(request).iter().any(|t| t == tool)
+}
+
+/// A format's tools are not sent until the model loads the format's
+/// skill, and from then on they are, the other formats' still held back.
+#[tokio::test]
+async fn a_formats_tools_arrive_once_its_skill_is_loaded() {
+    let mut h = with_format_skills(vec![
+        MockTurn::tool_call("c1", "use_skill", &json!({"name": "xlsx"})),
+        MockTurn::text("Ready."),
+        MockTurn::text("Still ready."),
+    ])
+    .await;
+    h.rt.send_message("Lay out the team's costs in a file.")
+        .unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+
+    let requests = h.server.requests().await;
+    let system = requests[0]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains("come with the docx, xlsx, pptx, and pdf skills"));
+    for held in ["create_xlsx", "edit_xlsx", "create_docx", "edit_docx"] {
+        assert!(
+            !sent(&requests[0], held),
+            "{held} was sent before its skill"
+        );
+    }
+    for always in [
+        "read_document",
+        "write_file",
+        "move_path",
+        "delete_path",
+        "use_skill",
+    ] {
+        assert!(
+            sent(&requests[0], always),
+            "{always} is sent on every request"
+        );
+    }
+    // No pptx or pdf skill is listed here, so nothing could bring those
+    // tools in later: they are sent from the start.
+    assert!(sent(&requests[0], "create_pptx") && sent(&requests[0], "edit_pdf"));
+
+    assert!(sent(&requests[1], "create_xlsx") && sent(&requests[1], "edit_xlsx"));
+    assert!(!sent(&requests[1], "create_docx"));
+    let order = tools_sent(&requests[1]);
+    let at = |t: &str| order.iter().position(|o| o == t).unwrap();
+    assert!(at("read_document") < at("create_xlsx") && at("edit_xlsx") < at("write_file"));
+
+    // A restart reads the same log and sends the same tools.
+    h.reload(PermissionMode::AskToMakeChanges);
+    let skills_dir = h._data.path().join("skills");
+    let dirs = edge_core::skills::SkillDirs {
+        bundled: None,
+        user: skills_dir,
+    };
+    h.reload_config(
+        PermissionMode::AskToMakeChanges,
+        Arc::new(ToolRegistry::standard().with_skills(dirs.clone())),
+        RuntimeConfig {
+            model: "mock-model".into(),
+            skills: dirs,
+            ..Default::default()
+        },
+    );
+    h.rt.send_message("And now?").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    assert!(sent(&requests[2], "create_xlsx") && !sent(&requests[2], "create_docx"));
+}
+
+/// The user's own words bring the tools in with the first request, so a
+/// model that never loads a skill still has them.
+#[tokio::test]
+async fn a_formats_tools_arrive_when_the_users_message_mentions_it() {
+    let mut h = with_format_skills(vec![MockTurn::text("On it.")]).await;
+    h.rt.send_message("Make me a spreadsheet of the team's costs.")
+        .unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    assert!(sent(&requests[0], "create_xlsx") && sent(&requests[0], "edit_xlsx"));
+    assert!(!sent(&requests[0], "create_docx"));
+}
+
+/// "Update the budget in my folder": the message names no format, the
+/// model finds the workbook by looking, and reading it brings the tools.
+#[tokio::test]
+async fn a_formats_tools_arrive_once_a_file_of_it_is_read() {
+    let mut h = with_format_skills_scripted(|grant| {
+        vec![
+            MockTurn::tool_call(
+                "c1",
+                "read_document",
+                &json!({"path": grant.join("budget.xlsx").to_string_lossy()}),
+            ),
+            MockTurn::text("Read."),
+        ]
+    })
+    .await;
+    h.rt.send_message("Update the budget in my folder.")
+        .unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    assert!(!sent(&requests[0], "edit_xlsx"));
+    assert!(sent(&requests[1], "edit_xlsx") && !sent(&requests[1], "edit_docx"));
+}
+
+/// Review of 2026-10-10: a model sent to create_xlsx by a refusal calls
+/// it without ever having been sent its definition. The call runs and
+/// fails on its guessed arguments, and the next request carries the
+/// definition, so the second try is not blind.
+#[tokio::test]
+async fn a_formats_tools_arrive_once_one_of_them_is_called() {
+    let mut h = with_format_skills_scripted(|grant| {
+        vec![
+            MockTurn::tool_call(
+                "c1",
+                "create_xlsx",
+                &json!({"path": grant.join("costs.xlsx").to_string_lossy(), "table": "a,b"}),
+            ),
+            MockTurn::text("I will try again."),
+        ]
+    })
+    .await;
+    h.rt.send_message("Lay out the team's costs in a file.")
+        .unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(h.tool_status("c1"), ToolResultStatus::Error);
+    let requests = h.server.requests().await;
+    assert!(!sent(&requests[0], "create_xlsx"));
+    assert!(sent(&requests[1], "create_xlsx") && sent(&requests[1], "edit_xlsx"));
+    assert!(!sent(&requests[1], "create_docx"));
+}
+
+/// Text written into a document's name would be a file no program opens:
+/// the call fails before any card, and the error names the way through.
+#[tokio::test]
+async fn the_text_tools_refuse_a_document_name_before_any_card() {
+    let mut h = Harness::start_scripted(PermissionMode::AskEveryTime, |grant| {
+        vec![
+            MockTurn::tool_call(
+                "c1",
+                "write_file",
+                &json!({"path": grant.join("costs.xlsx").to_string_lossy(), "content": "a,b\n1,2\n"}),
+            ),
+            MockTurn::text("I will load the skill."),
+        ]
+    })
+    .await;
+    h.rt.send_message("Lay out the costs.").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(h.tool_status("c1"), ToolResultStatus::Error);
+    let result = h.tool_result("c1");
+    assert!(result.contains("create_xlsx or edit_xlsx"));
+    assert!(result.contains("load the xlsx skill with use_skill"));
+    assert!(!h.grant.path().join("costs.xlsx").exists());
+    assert!(
+        !h.entries()
+            .iter()
+            .any(|e| matches!(e, SessionEntry::ApprovalRequest { .. })),
+        "a call that cannot run asks nothing"
+    );
+}
+
+/// Live check, 2026-10-10. End to end: a turn that ends in thinking alone
+/// is logged as a reply, and the model's next request holds it as what
+/// it said; thinking before a tool call stays thinking.
+#[tokio::test]
+async fn an_answer_written_as_thinking_is_logged_and_replayed_as_the_reply() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |grant| {
+        vec![
+            MockTurn::tool_call("c1", "list_dir", &json!({"path": grant.to_string_lossy()})),
+            MockTurn::text("<think>Done. The folder is empty.</think>"),
+            MockTurn::text("You are welcome."),
+        ]
+    })
+    .await;
+    h.rt.send_message("What is in my folder?").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let last = h
+        .entries()
+        .into_iter()
+        .rev()
+        .find(|e| matches!(e, SessionEntry::Assistant { .. }))
+        .unwrap();
+    assert!(
+        matches!(
+            &last,
+            SessionEntry::Assistant { content: Some(text), thinking: None, thinking_ms: None, tool_calls, .. }
+                if text == "Done. The folder is empty." && tool_calls.is_empty()
+        ),
+        "{last:?}"
+    );
+
+    h.rt.send_message("Thanks.").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    let sent = serde_json::to_string(&requests[2]["messages"]).unwrap();
+    assert!(sent.contains("Done. The folder is empty."), "{sent}");
+}

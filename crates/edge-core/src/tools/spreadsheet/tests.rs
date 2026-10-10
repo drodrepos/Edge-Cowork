@@ -183,7 +183,8 @@ async fn golden_workbooks_are_built_from_the_spec_the_core_sends() {
         let workbook = part(&path, "xl/workbook.xml");
         assert!(workbook.contains("fullCalcOnLoad=\"1\""), "{workbook}");
 
-        // Read back: every formula as written, none with a value.
+        // Read back: every formula as written, none with a value, each
+        // shown in its cell of the grid until it has one.
         let read = ReadDocument::default()
             .execute(
                 json!({"path": path.to_string_lossy()}),
@@ -199,7 +200,7 @@ async fn golden_workbooks_are_built_from_the_spec_the_core_sends() {
         assert!(formulas.contains(&json!({"ref": "C6", "value": "", "formula": "=SUM(C2:C5)"})));
         let content = read["content"].as_str().unwrap();
         assert!(
-            content.contains("| 2 | Rent | Housing | 1850 |  | 2026-01-01 |"),
+            content.contains("| 2 | Rent | Housing | 1850 | =C2*12 | 2026-01-01 |"),
             "{content}"
         );
         assert!(content.contains("| 6 | Reviewed | TRUE |"), "{content}");
@@ -429,6 +430,10 @@ async fn an_edit_lands_and_reads_back() {
     let content = read["content"].as_str().unwrap();
     assert!(content.contains("| 2 | Rent | 1350 |"), "{content}");
     assert!(content.contains("| 4 | Gym | 40 |"), "{content}");
+    // Live check, 2026-10-10: a small model read a workbook it had just
+    // made, saw the total's cell empty, and added a second total. A
+    // formula with no result yet shows as its formula.
+    assert!(content.contains("| =B2+B4 |"), "{content}");
     assert_eq!(
         read["sheets"][0]["formulas"],
         json!([{"ref": "B3", "value": "", "formula": "=B2+B4"}])
@@ -568,4 +573,213 @@ Springfield</t></is></c></row>"#;
     let sheet = part(&path, "xl/worksheets/sheet1.xml");
     assert!(sheet.contains("14 Main St\nSpringfield"), "{sheet}");
     assert!(!sheet.contains("br"), "{sheet}");
+}
+
+/// Live check, 2026-10-10: a small model changed a price with
+/// `"value": "9.99"`, the cell became text, the spreadsheet program
+/// flagged "Number stored as text", and the total left the item out.
+#[tokio::test]
+async fn a_number_sent_in_quotes_is_stored_as_a_number() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let path = workbook(&grant);
+    run(
+        &EditXlsx,
+        &c,
+        json!({
+            "path": path.to_string_lossy(),
+            "changes": [{"sheet": "Budget", "cell": "B2", "expect": "1200", "value": "9.99"}]
+        }),
+    )
+    .await
+    .unwrap();
+    let sheet = part(&path, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("<v>9.99</v>"), "{sheet}");
+    assert!(!sheet.contains(">9.99</t>"), "{sheet}");
+}
+
+/// Review of 2026-10-10: the rule first turned every quoted number
+/// into a number, which changed a header "2024", an item number "1.10",
+/// and a postcode. What the cell holds now decides: a quoted number is a
+/// number only over a number.
+#[tokio::test]
+async fn a_quoted_number_stays_text_where_no_number_was() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let path = workbook(&grant);
+    run(
+        &EditXlsx,
+        &c,
+        json!({
+            "path": path.to_string_lossy(),
+            "changes": [
+                {"sheet": "Budget", "cell": "A2", "expect": "Rent", "value": "2024"},
+                {"sheet": "Budget", "cell": "D1", "expect": "", "value": "1.10"}
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    let sheet = part(&path, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains(">2024</t>"), "{sheet}");
+    assert!(sheet.contains(">1.10</t>"), "{sheet}");
+    assert!(
+        !sheet.contains("<v>2024</v>") && !sheet.contains("<v>1.1"),
+        "{sheet}"
+    );
+}
+
+/// A number written with a sign or commas can read two ways, so over a
+/// number it is sent back with what to send; the cell keeps its format.
+/// Where no number was, it is the text it looks like.
+#[tokio::test]
+async fn a_dressed_number_is_refused_over_a_number_and_kept_as_text_elsewhere() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let path = workbook(&grant);
+    let before = std::fs::read(&path).unwrap();
+    let err = message(
+        run(
+            &EditXlsx,
+            &c,
+            json!({
+                "path": path.to_string_lossy(),
+                "changes": [{"sheet": "Budget", "cell": "B2", "expect": "1200", "value": "$1,850"}]
+            }),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(
+        err.contains("Budget!B2: \"$1,850\" is a number written as text where a number belongs"),
+        "{err}"
+    );
+    assert!(err.contains("the cell keeps its number format"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    run(
+        &EditXlsx,
+        &c,
+        json!({
+            "path": path.to_string_lossy(),
+            "changes": [{"sheet": "Budget", "cell": "A2", "expect": "Rent", "value": "45%"}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(part(&path, "xl/worksheets/sheet1.xml").contains(">45%</t>"));
+}
+
+/// A row added under a column of numbers: its quoted price is a number,
+/// its quoted label under a column of text is text.
+#[tokio::test]
+async fn an_appended_quoted_number_follows_the_cell_above() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let path = workbook(&grant);
+    run(
+        &EditXlsx,
+        &c,
+        json!({
+            "path": path.to_string_lossy(),
+            "append": [{"sheet": "Budget", "rows": [["2024", "40"]]}]
+        }),
+    )
+    .await
+    .unwrap();
+    let sheet = part(&path, "xl/worksheets/sheet1.xml");
+    assert!(sheet.contains("<v>40</v>"), "{sheet}");
+    assert!(sheet.contains(">2024</t>"), "{sheet}");
+}
+
+/// A new workbook has no cell to judge by: what is sent in quotes is
+/// text, as it was before, and nothing is refused for how it looks.
+#[tokio::test]
+async fn a_new_workbook_keeps_quoted_values_as_text() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let engine = FakeEngine::returning(Vec::new());
+    let path = grant.path().join("years.xlsx");
+    let _ = run(
+        &create(&engine),
+        &c,
+        json!({"path": path.to_string_lossy(), "sheets": [{"name": "S", "rows": [["Item", "2024", "10%"], ["Rent", 1850, "$1,850"]]}]}),
+    )
+    .await;
+    let seen = serde_json::to_string(&engine.seen.lock().unwrap()[0]).unwrap();
+    assert!(seen.contains(r#"{"t":"s","v":"2024"}"#), "{seen}");
+    assert!(seen.contains(r#"{"t":"s","v":"10%"}"#), "{seen}");
+    assert!(seen.contains(r#"{"t":"s","v":"$1,850"}"#), "{seen}");
+    assert!(seen.contains(r#"{"t":"n","v":1850}"#), "{seen}");
+}
+
+/// Live check, 2026-10-10: a small model sent `sheets` inside quotes
+/// three times running, told each time only that a list "is required".
+#[tokio::test]
+async fn a_list_sent_as_text_is_called_that() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let engine = FakeEngine::returning(Vec::new());
+    let path = grant.path().join("supplies.xlsx");
+    let err = message(
+        run(
+            &create(&engine),
+            &c,
+            json!({"path": path.to_string_lossy(), "sheets": "[{\"name\": \"Supplies\", \"rows\": [[None, \"Item\"]]}]"}),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(
+        err.contains("It arrived as text: send the list itself, without quotes around it."),
+        "{err}"
+    );
+    let err = message(
+        run(
+            &create(&engine),
+            &c,
+            json!({"path": path.to_string_lossy()}),
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(!err.contains("arrived as text"), "{err}");
+}
+
+/// Live check, 2026-10-10, the same total end to end: the grid and the
+/// formula list show 93.04, and an edit that expects 93.04 goes through.
+#[tokio::test]
+async fn a_total_saved_with_a_long_tail_reads_and_matches_as_the_number_it_is() {
+    let grant = TempDir::new().unwrap();
+    let c = ctx(&grant);
+    let rows = r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Pens</t></is></c><c r="B1"><v>63.05</v></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Paper</t></is></c><c r="B2"><v>29.99</v></c></row><row r="3"><c r="A3" t="inlineStr"><is><t>Total</t></is></c><c r="B3"><f>SUM(B1:B2)</f><v>93.039999999999992</v></c></row>"#;
+    let path = testkit::write(
+        grant.path(),
+        "supplies.xlsx",
+        &testkit::xlsx(&[("Supplies", rows)], None, None),
+    );
+    let read = ReadDocument::default()
+        .execute(
+            json!({"path": path.to_string_lossy()}),
+            &c,
+            &ExecOpts::default(),
+        )
+        .await
+        .unwrap();
+    let content = read["content"].as_str().unwrap();
+    assert!(content.contains("| 3 | Total | 93.04 |"), "{content}");
+    assert_eq!(
+        read["sheets"][0]["formulas"],
+        json!([{"ref": "B3", "value": "93.04", "formula": "=SUM(B1:B2)"}])
+    );
+    run(
+        &EditXlsx,
+        &c,
+        json!({
+            "path": path.to_string_lossy(),
+            "changes": [{"sheet": "Supplies", "cell": "B3", "expect": 93.04, "value": "=SUM(B1:B2)*1"}]
+        }),
+    )
+    .await
+    .unwrap();
 }

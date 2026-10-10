@@ -269,6 +269,27 @@ fn local_ending(raw: &str, start: usize, end: usize) -> &'static str {
     "\n"
 }
 
+/// Text written under one of the [`crate::tools::offer::FORMATS`] names
+/// is a file no program opens, so the two text tools refuse the name and
+/// say which tools do that work.
+fn text_only(tool: &str, raw: &str) -> Result<(), ToolError> {
+    let Some(format) = crate::tools::offer::format_of(raw) else {
+        return Ok(());
+    };
+    use crate::tools::{pdf, slides, spreadsheet, word};
+    let (create, edit) = match format {
+        "docx" => (word::CREATE_DOCX, word::EDIT_DOCX),
+        "xlsx" => (spreadsheet::CREATE_XLSX, spreadsheet::EDIT_XLSX),
+        "pptx" => (slides::CREATE_PPTX, slides::EDIT_PPTX),
+        "pdf" => (pdf::CREATE_PDF, pdf::EDIT_PDF),
+        _ => return Ok(()),
+    };
+    Err(ToolError::Failed(format!(
+        "{tool} writes plain text, which would leave {} a file no program can open. Use {create} or {edit} for it. If you do not have them, load the {format} skill with use_skill first: its tools arrive with your next step.",
+        display_name(raw)
+    )))
+}
+
 // --------------------------------------------------------------- write_file
 
 pub struct WriteFile;
@@ -319,6 +340,9 @@ impl Tool for WriteFile {
     fn whole_file_content<'a>(&self, args: &'a Value) -> Option<&'a str> {
         args.get("content")?.as_str()
     }
+    async fn check(&self, args: &Value, _ctx: &ToolCtx) -> Result<(), ToolError> {
+        text_only(WRITE_FILE, opt_str(args, "path").unwrap_or_default())
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "Write {}",
@@ -332,6 +356,7 @@ impl Tool for WriteFile {
         _opts: &ExecOpts,
     ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
+        text_only(WRITE_FILE, raw)?;
         let content = args
             .get("content")
             .and_then(Value::as_str)
@@ -423,6 +448,9 @@ impl Tool for EditFile {
     fn run_leaves_a_file(&self) -> bool {
         true
     }
+    async fn check(&self, args: &Value, _ctx: &ToolCtx) -> Result<(), ToolError> {
+        text_only(self.name(), opt_str(args, "path").unwrap_or_default())
+    }
     fn summarize(&self, args: &Value) -> String {
         format!(
             "Edit {}",
@@ -436,6 +464,7 @@ impl Tool for EditFile {
         _opts: &ExecOpts,
     ) -> Result<Value, ToolError> {
         let raw = req_str(&args, "path")?;
+        text_only(self.name(), raw)?;
         let old_text = req_str(&args, "old_text")?;
         let new_text = args
             .get("new_text")
@@ -2220,13 +2249,7 @@ mod tests {
         )
         .await
         .unwrap();
-        run(
-            &WriteFile,
-            &f,
-            json!({"path": p(&f, "budget.xlsx"), "content": "IRREPLACEABLE"}),
-        )
-        .await
-        .unwrap();
+        std::fs::write(f.grant.path().join("budget.xlsx"), "IRREPLACEABLE").unwrap();
 
         let args = json!({
             "source": p(&f, "new.txt"),
@@ -2343,6 +2366,89 @@ mod tests {
             "report.docx is not UTF-8 text, so read_file cannot show it. If it is a Word, Excel, PowerPoint, PDF, or CSV file, use read_document; text in another encoding must be re-saved as UTF-8 first"
         );
         assert_eq!(err.to_result_value()["error"]["type"], "failed");
+    }
+
+    /// The filter itself, apart from the loop: a format's tools are held
+    /// back only while a skill of its name is listed, and come in once
+    /// the log shows the task has turned to it.
+    #[test]
+    fn a_request_carries_a_formats_tools_only_once_the_task_turns_to_it() {
+        use crate::storage::sessions::{SessionEntry, SkillHints};
+        let r = crate::tools::ToolRegistry::standard();
+        let skill = |name: &str| crate::skills::Skill {
+            name: name.into(),
+            description: String::new(),
+            keywords: vec![],
+            origin: crate::skills::Origin::Bundled,
+            dir: "/nowhere".into(),
+        };
+        let all = ["docx", "xlsx", "pptx", "pdf"].map(skill);
+        let names = |entries: &[SessionEntry], skills: &[crate::skills::Skill]| -> Vec<String> {
+            r.offered(entries, skills)
+                .into_iter()
+                .map(|d| d.name)
+                .collect()
+        };
+
+        assert_eq!(names(&[], &[]).len(), 21, "no skills listed: every tool");
+        let held = names(&[], &all);
+        assert_eq!(held.len(), 12);
+        assert!(held.contains(&"read_document".to_string()));
+        assert!(
+            !held
+                .iter()
+                .any(|n| n.starts_with("create_") || n == "combine_pdf")
+        );
+
+        let asked = SessionEntry::User {
+            id: "u".into(),
+            ts: 0,
+            content: "three PDFs into one".into(),
+            queued: false,
+            skill_hints: SkillHints {
+                named: vec![],
+                mentioned: vec!["pdf".into()],
+            },
+        };
+        let with_pdf = names(&[asked], &all);
+        assert_eq!(with_pdf.len(), 15);
+        for tool in ["create_pdf", "edit_pdf", "combine_pdf"] {
+            assert!(with_pdf.contains(&tool.to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_text_tools_refuse_document_names_and_say_which_tools_to_use() {
+        let f = fx();
+        for (name, format) in [
+            ("report.docx", "docx"),
+            ("Budget.XLSX", "xlsx"),
+            ("deck.pptx", "pptx"),
+            ("form.pdf", "pdf"),
+        ] {
+            let write = json!({"path": p(&f, name), "content": "text"});
+            let edit = json!({"path": p(&f, name), "old_text": "a", "new_text": "b"});
+            let ctx = &f.ctx;
+            for err in [
+                WriteFile.check(&write, ctx).await.unwrap_err(),
+                run(&WriteFile, &f, write.clone()).await.unwrap_err(),
+                EditFile.check(&edit, ctx).await.unwrap_err(),
+                run(&EditFile, &f, edit.clone()).await.unwrap_err(),
+            ] {
+                let message = err.to_string();
+                assert!(
+                    message.contains(&format!("create_{format} or edit_{format}")),
+                    "{message}"
+                );
+                assert!(message.contains(&format!("load the {format} skill with use_skill")));
+                assert!(message.contains(name));
+            }
+            assert!(!f.grant.path().join(name).exists());
+        }
+        for text in ["notes.md", "figures.csv", "docx", "report.docx.txt"] {
+            let args = json!({"path": p(&f, text), "content": "text"});
+            assert!(WriteFile.check(&args, &f.ctx).await.is_ok());
+        }
     }
 
     #[test]

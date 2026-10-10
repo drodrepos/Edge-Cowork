@@ -9,7 +9,7 @@ metadata:
 
 Three tools do the work. `create_pdf` makes a new PDF from markdown. `edit_pdf` changes an existing PDF in place: its pages, its form, and its annotations. `combine_pdf` makes a new PDF from pages of existing ones.
 
-The words printed on an existing PDF's pages cannot be changed. When the user wants different text, read the PDF, write the new version with `create_pdf` (or `create_docx` if they will keep editing it), and say it is a new file made from the old one's text.
+The words printed on an existing PDF's pages cannot be changed. When the user wants different text, read the PDF, write the new version with `create_pdf` (or as a Word document if they will keep editing it: load the docx skill first, which brings `create_docx`), and say it is a new file made from the old one's text.
 
 ## 1. Choose the format
 
@@ -19,7 +19,7 @@ The words printed on an existing PDF's pages cannot be changed. When the user wa
 
 ## 2. Create a new PDF
 
-Call `create_pdf` with the path and the whole document as `content` in markdown. It takes the same markdown as `create_docx`:
+Call `create_pdf` with the path and the whole document as `content` in markdown:
 
 - `#` to `######` headings: one `#` for the title, `##` for sections, never skipping a level. The first heading becomes the PDF's title.
 - `**bold**`, `*italic*`, `~~struck~~`, `` `code` ``, and `[links](https://example.com)` to web or email addresses.

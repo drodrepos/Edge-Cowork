@@ -1154,3 +1154,74 @@ fn a_saved_workbook_awaits_its_results_again_once_a_cell_is_changed() {
     let no_formulas = testkit::write(dir.path(), "plain.xlsx", &marked);
     assert!(!first_sheet_awaits_results(&no_formulas, Deadline::none()));
 }
+
+#[test]
+fn a_plain_number_reads_one_way_and_a_dressed_one_is_told_apart() {
+    for plain in ["9.99", "-3", "1200", "0", "0.5", "123456789012345"] {
+        assert!(plain_number(plain), "{plain}");
+        assert!(!dressed_number(plain), "{plain}");
+    }
+    for text in [
+        "00123",
+        "1.",
+        ".5",
+        "1e5",
+        "12 boxes",
+        "1234567890123456",
+        "+7",
+        "1,2",
+    ] {
+        assert!(!plain_number(text), "{text}");
+        assert!(!dressed_number(text), "{text}");
+    }
+    for dressed in ["$1,850", "1,850", "$1850", "45%", "-€12.50", "1,234,567.89"] {
+        assert!(dressed_number(dressed), "{dressed}");
+        assert!(!plain_number(dressed), "{dressed}");
+    }
+    assert!(!dressed_number("$5 off"));
+}
+
+fn text(t: &str) -> Content {
+    Content::Text(t.to_string())
+}
+
+fn sheet_after(bytes: &[u8], changes: &[Change], appends: &[Append]) -> String {
+    let done = run(bytes, changes, appends).unwrap();
+    part(&done.bytes, "xl/worksheets/sheet1.xml").unwrap()
+}
+
+/// Review of 2026-10-10: a column formatted further down than it is
+/// filled. The empty cells carry only a look; the numbers above them say
+/// what belongs there.
+#[test]
+fn a_blank_formatted_cell_does_not_hide_the_numbers_above_it() {
+    let rows =
+        format!(r#"{BUDGET}<row r="5"><c r="B5" s="1"/></row><row r="6"><c r="B6" s="1"/></row>"#);
+    let bytes = book(&sheet_xml(&rows), "");
+
+    // An append lands on row 5, whose B cell is there but empty.
+    let sheet = sheet_after(
+        &bytes,
+        &[],
+        &[Append {
+            sheet: "Budget".into(),
+            rows: vec![vec![text("Gym"), text("40")]],
+        }],
+    );
+    assert!(
+        sheet.contains(r#"<c r="B5" s="1"><v>40</v></c>"#),
+        "{sheet}"
+    );
+    assert!(sheet.contains(">Gym</t>"), "{sheet}");
+
+    // A change two rows below the numbers, past an empty formatted cell.
+    let sheet = sheet_after(&bytes, &[set("B6", "", text("12.5"))], &[]);
+    assert!(sheet.contains("<v>12.5</v>"), "{sheet}");
+    assert!(!sheet.contains(">12.5</t>"), "{sheet}");
+}
+
+#[test]
+fn a_long_dressed_number_is_told_apart_like_a_plain_one() {
+    assert!(dressed_number("$123,456,789,012,345"));
+    assert!(!dressed_number("$1,234,567,890,123,456"));
+}

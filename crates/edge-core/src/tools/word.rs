@@ -308,6 +308,9 @@ impl Tool for CreateDocx {
     fn name(&self) -> &'static str {
         CREATE_DOCX
     }
+    fn format(&self) -> Option<&'static str> {
+        Some("docx")
+    }
     fn tier(&self) -> RiskTier {
         RiskTier::Write
     }
@@ -434,8 +437,11 @@ fn changes(args: &Value) -> Result<Vec<Change>, ToolError> {
         let items = match args.get(kind) {
             None | Some(Value::Null) => continue,
             Some(Value::Array(items)) => items,
-            Some(_) => {
-                problems.push(format!("{kind} is a list"));
+            Some(other) => {
+                problems.push(format!(
+                    "{kind} is a list.{}",
+                    crate::tools::sent_as_text(Some(other))
+                ));
                 continue;
             }
         };
@@ -620,6 +626,9 @@ fn verify_edit(path: &Path, expected: &[Expected]) -> Result<(), String> {
 impl Tool for EditDocx {
     fn name(&self) -> &'static str {
         EDIT_DOCX
+    }
+    fn format(&self) -> Option<&'static str> {
+        Some("docx")
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Write

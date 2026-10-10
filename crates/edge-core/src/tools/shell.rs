@@ -21,6 +21,60 @@ use std::os::unix::process::CommandExt as _;
 use crate::sandbox::seatbelt;
 use crate::tools::{ExecOpts, Tool, ToolCtx, ToolError, opt_str, opt_u64, req_str};
 
+pub const RUN_COMMAND: &str = "run_command";
+
+/// Where a command's programs are looked for, in order.
+const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin";
+
+/// The folders people install programs into, in the order [`PATH`]
+/// searches them.
+const INSTALL_DIRS: [&str; 2] = ["/usr/local/bin", "/opt/homebrew/bin"];
+
+/// Programs knowledge work reaches for that macOS 14 does not ship:
+/// audio and video, converting documents, images, reading scanned pages,
+/// and JSON.
+const OPTIONAL: [&str; 5] = ["ffmpeg", "pandoc", "magick", "tesseract", "jq"];
+
+/// What the prompt tells the model about this machine's command line, so
+/// it proposes a command that can run and not one the user approves only
+/// to watch fail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellTools {
+    pub installed: Vec<&'static str>,
+    pub missing: Vec<&'static str>,
+    /// The command that starts Python, when one was found.
+    pub python: Option<String>,
+}
+
+/// Looks for each program by name alone and starts nothing.
+pub fn shell_tools() -> ShellTools {
+    found_in(
+        std::path::Path::new("/usr/bin"),
+        &INSTALL_DIRS.map(std::path::Path::new),
+    )
+}
+
+fn found_in(system: &std::path::Path, install: &[&std::path::Path]) -> ShellTools {
+    let installed_as = |name: &str| install.iter().map(|d| d.join(name)).find(|p| p.is_file());
+    let (installed, missing) = OPTIONAL
+        .into_iter()
+        .partition(|name| system.join(name).is_file() || installed_as(name).is_some());
+    // The python3 in the system folder is a stand-in for the one in
+    // Apple's developer tools, which a confined command cannot read, and
+    // it is found before any other by name. So an installed Python is
+    // given by its whole path: python3, or failing that the newest
+    // python3.N, which is the name an install can leave on its own.
+    let python = std::iter::once("python3".to_string())
+        .chain((9..=20).rev().map(|minor| format!("python3.{minor}")))
+        .find_map(|name| installed_as(&name))
+        .map(|p| p.to_string_lossy().into_owned());
+    ShellTools {
+        installed,
+        missing,
+        python,
+    }
+}
+
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 600;
 /// Per-stream cap; stdout and stderr together stay near the plan's ~200KB.
@@ -198,7 +252,7 @@ impl RunCommand {
 #[async_trait]
 impl Tool for RunCommand {
     fn name(&self) -> &'static str {
-        "run_command"
+        RUN_COMMAND
     }
     fn tier(&self) -> RiskTier {
         RiskTier::Shell
@@ -272,10 +326,7 @@ impl Tool for RunCommand {
         std_cmd
             .current_dir(&cwd)
             .env_clear()
-            .env(
-                "PATH",
-                "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin",
-            )
+            .env("PATH", PATH)
             // HOME points into the sandbox's writable scratch: tools that
             // write dotfiles must land somewhere allowed, and the real home
             // is deliberately unreadable.
@@ -504,6 +555,69 @@ async fn collect_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn programs(dir: &std::path::Path, names: &[&str]) {
+        for name in names {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+    }
+
+    /// A Mac with nothing installed: the system folder holds Apple's
+    /// stand-in python3, which does not count.
+    #[test]
+    fn a_mac_with_nothing_installed_has_no_python_and_none_of_the_programs() {
+        let system = TempDir::new().unwrap();
+        let empty = TempDir::new().unwrap();
+        programs(system.path(), &["python3", "sqlite3"]);
+        let found = found_in(system.path(), &[empty.path()]);
+        assert!(found.installed.is_empty());
+        assert_eq!(found.missing, OPTIONAL);
+        assert_eq!(found.python, None);
+    }
+
+    #[test]
+    fn installed_programs_are_listed_and_python_is_given_by_its_whole_path() {
+        let system = TempDir::new().unwrap();
+        let local = TempDir::new().unwrap();
+        let brew = TempDir::new().unwrap();
+        programs(system.path(), &["python3", "jq"]);
+        programs(brew.path(), &["ffmpeg", "python3", "uv"]);
+        let found = found_in(system.path(), &[local.path(), brew.path()]);
+        assert_eq!(found.installed, ["ffmpeg", "jq"]);
+        assert_eq!(found.missing, ["pandoc", "magick", "tesseract"]);
+        assert_eq!(
+            found.python,
+            Some(brew.path().join("python3").to_string_lossy().into_owned())
+        );
+    }
+
+    /// Review of 2026-10-10, on a machine holding python3.14 and no
+    /// python3: the versioned name is a Python, and a program that only
+    /// finds Pythons is not one.
+    #[test]
+    fn with_no_python3_the_newest_versioned_python_is_given() {
+        let system = TempDir::new().unwrap();
+        let brew = TempDir::new().unwrap();
+        programs(system.path(), &["python3"]);
+        programs(
+            brew.path(),
+            &["python3.9", "python3.14", "python3.12", "uv"],
+        );
+        let found = found_in(system.path(), &[brew.path()]);
+        assert_eq!(
+            found.python,
+            Some(
+                brew.path()
+                    .join("python3.14")
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+
+        let only_uv = TempDir::new().unwrap();
+        programs(only_uv.path(), &["uv"]);
+        assert_eq!(found_in(system.path(), &[only_uv.path()]).python, None);
+    }
     use crate::sandbox::PathGuard;
     use crate::sandbox::backup::BackupStore;
     use crate::sandbox::testutil::MockTrasher;
@@ -883,17 +997,15 @@ mod tests {
     /// permitted" before running a line of code.
     #[tokio::test]
     async fn a_homebrew_interpreter_still_runs_under_confinement() {
-        let python = std::path::Path::new("/opt/homebrew/bin/python3");
-        if !python.exists() {
-            return; // no Homebrew Python here; the unit test below still binds
-        }
+        // The Python the prompt would name on this machine, by the
+        // path it would give.
+        let Some(python) = shell_tools().python else {
+            return; // no installed Python here; the unit test below still binds
+        };
         let f = fx();
-        let out = run(
-            &f,
-            json!({"command": "/opt/homebrew/bin/python3 -c 'print(7)'"}),
-        )
-        .await
-        .unwrap();
+        let out = run(&f, json!({"command": format!("{python} -c 'print(7)'")}))
+            .await
+            .unwrap();
         assert_eq!(
             out["exit_code"], 0,
             "a Homebrew interpreter must run confined: {}",
