@@ -2820,6 +2820,7 @@ mod streamed_tests {
 
     #[test]
     fn runs_of_thought_add_up_and_the_time_between_them_does_not_count() {
+        let began = std::time::Instant::now();
         let mut s = Streamed::default();
         assert!(s.think("a"), "the first thought is announced");
         assert!(!s.think("b"), "later thoughts in the run are not");
@@ -2838,7 +2839,15 @@ mod streamed_tests {
         assert!(s.thinking_over());
         let total = s.thinking_ms;
         assert!(total >= first + 20, "the second run counts: {total}");
-        assert!(total < first + 60, "the gap between runs does not: {total}");
+        // A sleep can run long on a loaded machine and never short, so
+        // the bound is against this test's own clock: everything since
+        // the start, less the gap, which lasted at least its 60. Counted
+        // whole milliseconds may lose one to rounding.
+        let whole = began.elapsed().as_millis() as u64;
+        assert!(
+            total + 60 <= whole + 1,
+            "the gap between runs does not: {total} of {whole}"
+        );
         assert_eq!(s.record(), (Some("abc".into()), Some(total)));
     }
 
