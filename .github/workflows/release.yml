@@ -32,7 +32,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           # Keep in sync with .mise.toml; setup-node cannot read that format.
-          node-version: "24.18.0"
+          node-version: "24.22.1"
           cache: npm
 
       - uses: Swatinem/rust-cache@v2
