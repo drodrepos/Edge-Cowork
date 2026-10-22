@@ -32,7 +32,7 @@ fn headings_paragraphs_and_inline_formatting_become_runs() {
     };
     assert_eq!(
         runs_text(&p.runs),
-        "First bold and italic and gone and code, then a link."
+        "First bold and italic and gone and code,\nthen a link."
     );
     assert!(
         p.runs
@@ -101,6 +101,26 @@ fn every_list_numbers_on_its_own_and_nesting_sets_the_level() {
             ("six".into(), at(2, 0)),
         ]
     );
+}
+
+#[test]
+fn a_single_line_break_is_kept_as_in_the_chat() {
+    let doc = parse("• Apples\n• Pears\n\n- one\n  more\n\n> said\n> twice\n").unwrap();
+    assert_eq!(
+        doc.blocks[0],
+        para(
+            Style::Normal,
+            vec![text("• Apples"), Run::Break, text("• Pears")]
+        )
+    );
+    let Block::Para(item) = &doc.blocks[1] else {
+        panic!()
+    };
+    assert_eq!(item.runs, vec![text("one"), Run::Break, text("more")]);
+    let Block::Para(quote) = &doc.blocks[2] else {
+        panic!()
+    };
+    assert_eq!(quote.runs, vec![text("said"), Run::Break, text("twice")]);
 }
 
 #[test]

@@ -5,6 +5,7 @@
 mod appearance;
 mod commands;
 mod docengine;
+mod navigation;
 mod notify;
 mod pdf;
 mod pdf_print;
@@ -25,7 +26,12 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
+        .plugin(navigation::guard())
         .setup(|app| {
             let state = AppState::bootstrap(app.handle())?;
             let engine = std::sync::Arc::new(docengine::WindowEngine::new(app.handle().clone()));

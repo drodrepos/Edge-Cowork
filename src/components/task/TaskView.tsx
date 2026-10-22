@@ -13,8 +13,6 @@ import {
   Square,
   X,
 } from "lucide-react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { activeModel, useAppStore } from "@/stores/appStore";
 import {
   isParkedStatus,
@@ -31,6 +29,7 @@ import {
 } from "@/components/ui/primitives";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { FileCards } from "./FileCards";
+import { ReplyMarkdown } from "./ReplyMarkdown";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
@@ -208,8 +207,8 @@ export function TaskView({
   ]);
 
   // Grow the composer with its content. `field-sizing: content` does this
-  // in CSS on newer WebKit; this measurement covers the macOS 14 engines
-  // that predate it, and computes the same height where both apply.
+  // in CSS on newer WebKit; this measurement covers the engines that
+  // predate it, and computes the same height where both apply.
   useEffect(() => {
     const el = inputRef.current;
     if (!el) return;
@@ -491,9 +490,7 @@ export function TaskView({
                         ) : null}
                         {item.text ? (
                           <div className="ec-prose selectable">
-                            <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
-                              {item.text}
-                            </ReactMarkdown>
+                            <ReplyMarkdown text={item.text} />
                           </div>
                         ) : null}
                         {item.interrupted ? (
@@ -590,9 +587,7 @@ export function TaskView({
                 {streaming ? (
                   <div className="ec-msg ec-msg--assistant">
                     <div className="ec-prose selectable">
-                      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml>
-                        {streaming}
-                      </ReactMarkdown>
+                      <ReplyMarkdown text={streaming} />
                     </div>
                   </div>
                 ) : null}

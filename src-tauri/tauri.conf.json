@@ -38,7 +38,7 @@
     "shortDescription": "Agentic knowledge work on your own files",
     "longDescription": "Edge Cowork runs AI-assisted knowledge work against folders on your own computer, using local models or your own API keys.",
     "macOS": {
-      "minimumSystemVersion": "14.0"
+      "minimumSystemVersion": "26.0"
     }
   }
 }

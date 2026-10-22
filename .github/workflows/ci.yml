@@ -16,9 +16,9 @@ env:
 jobs:
   rust:
     name: Rust
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # rust-toolchain.toml pins the version; this action honours it.
       - uses: dtolnay/rust-toolchain@stable
@@ -81,14 +81,13 @@ jobs:
 
   frontend:
     name: Frontend
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          # Keep in sync with .mise.toml; setup-node cannot read that format.
-          node-version: "24.22.1"
+          node-version-file: .mise.toml
           cache: npm
 
       - run: npm ci
@@ -98,16 +97,15 @@ jobs:
 
   app:
     name: App build
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          # Keep in sync with .mise.toml; setup-node cannot read that format.
-          node-version: "24.22.1"
+          node-version-file: .mise.toml
           cache: npm
 
       - uses: Swatinem/rust-cache@v2
@@ -120,3 +118,6 @@ jobs:
       # Signing and notarization are exercised by release.yml.
       - name: Build app
         run: npm run tauri build -- --debug --no-bundle
+
+      - name: Test app
+        run: cargo test -p edge-app

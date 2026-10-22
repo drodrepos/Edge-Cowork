@@ -570,8 +570,7 @@ pub fn parse(markdown: &str) -> Result<Doc, Vec<String>> {
             Event::End(tag) => r.end(tag),
             Event::Text(text) => r.text(&text, false),
             Event::Code(text) => r.text(&text, true),
-            Event::SoftBreak => r.text(" ", false),
-            Event::HardBreak => r.push(Run::Break),
+            Event::SoftBreak | Event::HardBreak => r.push(Run::Break),
             Event::Rule => {
                 r.close_para();
                 r.doc.blocks.push(Block::Rule);

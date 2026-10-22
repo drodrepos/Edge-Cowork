@@ -7,8 +7,8 @@
 // The manifest is what running apps poll (releases/latest/download/latest.json),
 // so its schema is a compatibility surface. Two deliberate choices:
 //
-// - The universal tarball is listed under both darwin targets: the updater
-//   client asks for its own architecture, never "universal".
+// - Only darwin-aarch64 is listed: the app is built for Apple silicon
+//   alone, and an Intel Mac must never be offered that build.
 // - `minimum_safe_version` is the forced-update floor. Governance: it moves
 //   only when running an older build is dangerous — never for features. The
 //   client-side gate ships in M5; carrying the field from the first manifest
@@ -40,7 +40,6 @@ const manifest = {
   minimum_safe_version: process.env.MINIMUM_SAFE_VERSION || "1.0.0",
   platforms: {
     "darwin-aarch64": entry,
-    "darwin-x86_64": entry,
   },
 };
 

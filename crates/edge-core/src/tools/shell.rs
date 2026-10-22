@@ -30,7 +30,7 @@ const PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/b
 /// searches them.
 const INSTALL_DIRS: [&str; 2] = ["/usr/local/bin", "/opt/homebrew/bin"];
 
-/// Programs knowledge work reaches for that macOS 14 does not ship:
+/// Programs knowledge work reaches for that macOS does not ship:
 /// audio and video, converting documents, images, reading scanned pages,
 /// and JSON.
 const OPTIONAL: [&str; 5] = ["ffmpeg", "pandoc", "magick", "tesseract", "jq"];

@@ -143,7 +143,7 @@ export function SettingsPanel({
         </nav>
 
         <div className="ec-settings__pane">
-          {pane === "models" ? <ModelsPane /> : null}
+          {pane === "models" ? <ModelsPane onChosen={onClose} /> : null}
           {pane === "search" ? <WebSearchPane /> : null}
           {pane === "folders" ? <FoldersPane /> : null}
           {pane === "profiles" ? <ProfilesPane /> : null}
@@ -158,7 +158,7 @@ export function SettingsPanel({
 
 // ----------------------------------------------------------------- models
 
-function ModelsPane() {
+function ModelsPane({ onChosen }: { onChosen: () => void }) {
   const settings = useAppStore((s) => s.settings);
   const saveModel = useAppStore((s) => s.saveModel);
   const deleteModel = useAppStore((s) => s.deleteModel);
@@ -198,6 +198,16 @@ function ModelsPane() {
       searches_web: false,
       thinking: "default",
     });
+  };
+
+  const choose = async (configId: string) => {
+    setError(null);
+    try {
+      await setActiveModel(configId);
+      onChosen();
+    } catch (e) {
+      setError(String(e));
+    }
   };
 
   const configs = settings?.model_configs ?? [];
@@ -250,11 +260,7 @@ function ModelsPane() {
         <ul className="ec-settings__models">
           {configs.map((config) => (
             <li key={config.id} className="ec-model">
-              <button
-                className="ec-model__pick"
-                onClick={() => void setActiveModel(config.id)}
-                aria-pressed={settings?.active_model_id === config.id}
-              >
+              <div className="ec-model__static">
                 <span className="ec-model__icon">
                   {config.kind === "cloud" ? (
                     <Cloud size={14} strokeWidth={1.75} />
@@ -269,11 +275,20 @@ function ModelsPane() {
                     {config.model}
                   </span>
                 </span>
-                {settings?.active_model_id === config.id ? (
-                  <span className="ec-model__active">In use</span>
-                ) : null}
-              </button>
+              </div>
+              {settings?.active_model_id === config.id ? (
+                <span className="ec-model__active">In use</span>
+              ) : (
+                <Button
+                  aria-label={`Select ${config.label}`}
+                  disabled={editing !== null}
+                  onClick={() => void choose(config.id)}
+                >
+                  Select
+                </Button>
+              )}
               <Button
+                aria-label={`Edit ${config.label}`}
                 disabled={editing !== null}
                 onClick={() => setEditing(config)}
               >

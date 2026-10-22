@@ -20,19 +20,18 @@ env:
 
 jobs:
   macos:
-    name: macOS (universal)
-    runs-on: macos-14
+    name: macOS (Apple silicon)
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: aarch64-apple-darwin
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          # Keep in sync with .mise.toml; setup-node cannot read that format.
-          node-version: "24.22.1"
+          node-version-file: .mise.toml
           cache: npm
 
       - uses: Swatinem/rust-cache@v2
@@ -125,14 +124,14 @@ jobs:
         # restoring a previous run's bundle artifacts — the stage step's
         # globs must match exactly the files this build produced.
         run: |
-          rm -rf target/universal-apple-darwin/release/bundle
-          npm run tauri build -- --target universal-apple-darwin --config src-tauri/tauri.release.conf.json
+          rm -rf target/aarch64-apple-darwin/release/bundle
+          npm run tauri build -- --target aarch64-apple-darwin --config src-tauri/tauri.release.conf.json
 
       # Fails loudly if a signed build did not actually end up signed and
       # stapled — the whole point of running this early.
       - name: Verify signature and notarization
         run: |
-          APP="target/universal-apple-darwin/release/bundle/macos/Edge Cowork.app"
+          APP="target/aarch64-apple-darwin/release/bundle/macos/Edge Cowork.app"
           if [ -z "${{ secrets.APPLE_SIGNING_IDENTITY }}" ]; then
             echo "::warning::No signing identity configured — unsigned build."
             echo "Add the APPLE_* secrets once Developer Program enrollment completes."
@@ -152,8 +151,8 @@ jobs:
         id: assets
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          BASE="EdgeCowork_${VERSION}_universal"
-          BUNDLE=target/universal-apple-darwin/release/bundle
+          BASE="EdgeCowork_${VERSION}_aarch64"
+          BUNDLE=target/aarch64-apple-darwin/release/bundle
           mkdir -p dist-release
           cp "$BUNDLE"/dmg/*.dmg "dist-release/$BASE.dmg"
           cp "$BUNDLE"/macos/*.app.tar.gz "dist-release/$BASE.app.tar.gz"
