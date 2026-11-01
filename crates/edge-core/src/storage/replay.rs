@@ -178,6 +178,12 @@ pub struct ReplayState {
     /// True when this run's blast-radius pause card was approved — "keep
     /// approving for the rest of this turn" must survive drive rebuilds.
     pub bulk_resumed: bool,
+    /// Web actions the current run made with no card, since its fresh
+    /// message: a branch copies no recorded end, and a run the app never
+    /// finished recorded none, and neither one's count belongs to this run.
+    pub web_actions: u32,
+    /// True when this run's web check-in was approved.
+    pub web_resumed: bool,
 }
 
 /// What the run in progress comes to, read from the log so that a card
@@ -293,6 +299,14 @@ struct Request {
     superseded: bool,
 }
 
+impl Request {
+    fn is_web_action(&self) -> bool {
+        self.call
+            .as_ref()
+            .is_some_and(|c| crate::tools::web::is_web_action(&c.name))
+    }
+}
+
 /// Rebuild wire history and pending state from a session log.
 ///
 /// Every derivation here is **positional**: state is scoped to the assistant
@@ -349,6 +363,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
     // fresh (non-queued) message, which only reaches a crashed session.
     let mut unattended_calls: Vec<ToolCall> = Vec::new();
     let mut bulk_resumed = false;
+    let mut web_actions: u32 = 0;
+    let mut web_resumed = false;
 
     for entry in entries {
         match entry {
@@ -373,11 +389,15 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 }
                 if !queued {
                     bulk_resumed = false;
+                    web_actions = 0;
+                    web_resumed = false;
                 }
             }
             SessionEntry::Event { kind, .. } if kind == RUN_ENDED => {
                 unattended_calls.clear();
                 bulk_resumed = false;
+                web_actions = 0;
+                web_resumed = false;
             }
             SessionEntry::Assistant {
                 id: step_id,
@@ -470,6 +490,9 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                     // A result with no approval card claiming the call means
                     // it ran unattended (by mode or by a remembered rule).
                     if !claimed.contains(&i) {
+                        if crate::tools::web::is_web_action(&turn_calls[i].name) {
+                            web_actions += 1;
+                        }
                         unattended_calls.push(turn_calls[i].clone());
                     }
                 }
@@ -526,15 +549,17 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                             if r.call_index == Some(i) {
                                 r.superseded = true;
                                 // A pause approval it carried is withdrawn
-                                // with it (at most one pause card exists
-                                // per run, so unwinding cannot clobber a
-                                // different card's resume).
+                                // with it.
                                 if r.paused_after.is_some()
                                     && decisions
                                         .get(&r.id)
                                         .is_some_and(|d| d.decision == ApprovalOutcome::Approved)
                                 {
-                                    bulk_resumed = false;
+                                    if r.is_web_action() {
+                                        web_resumed = false;
+                                    } else {
+                                        bulk_resumed = false;
+                                    }
                                 }
                             }
                         }
@@ -583,13 +608,17 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 // Approving the pause card resumes bulk work for the rest
                 // of the run; the flag must outlive the drive that set it.
                 if *decision == ApprovalOutcome::Approved
-                    && requests
+                    && let Some(pause) = requests
                         .iter()
                         .rev()
                         .find(|r| r.id == *request_id)
-                        .is_some_and(|r| r.paused_after.is_some())
+                        .filter(|r| r.paused_after.is_some())
                 {
-                    bulk_resumed = true;
+                    if pause.is_web_action() {
+                        web_resumed = true;
+                    } else {
+                        bulk_resumed = true;
+                    }
                 }
             }
             SessionEntry::Event { .. } => {}
@@ -687,6 +716,8 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
         remembered_calls,
         unattended_calls,
         bulk_resumed,
+        web_actions,
+        web_resumed,
     }
 }
 
@@ -1719,6 +1750,102 @@ mod tests {
         let state = replay(&ended);
         assert!(state.unattended_calls.is_empty());
         assert!(!state.bulk_resumed);
+    }
+
+    /// The review's reproduction: a branch copies a 25-search run's reply and
+    /// not the end recorded after it, and a run the app never finished
+    /// recorded none. The web count is this run's, from its fresh message; a
+    /// message queued during the run does not reset it.
+    #[test]
+    fn the_web_count_starts_at_the_run_s_fresh_message() {
+        let searched = vec![
+            user("u1", "research this"),
+            through(
+                assistant_calls(
+                    "a1",
+                    vec![
+                        call("c1", "web_search"),
+                        call("c2", "web_fetch"),
+                        call("c3", "read_file"),
+                    ],
+                ),
+                "u1",
+            ),
+            tool_ok("c1", "web_search"),
+            tool_ok("c2", "web_fetch"),
+            tool_ok("c3", "read_file"),
+        ];
+        assert_eq!(replay(&searched).web_actions, 2);
+
+        let mut queued_meanwhile = searched.clone();
+        queued_meanwhile.push(queued("u2", "and this too"));
+        assert_eq!(replay(&queued_meanwhile).web_actions, 2);
+
+        let mut next = searched.clone();
+        next.push(user("u2", "now something else"));
+        assert_eq!(replay(&next).web_actions, 0);
+
+        let mut ended = searched.clone();
+        ended.push(run_ended());
+        assert_eq!(replay(&ended).web_actions, 0);
+
+        // The new run's own web actions count from nothing.
+        next.push(through(
+            assistant_calls("a2", vec![call("c4", "web_search")]),
+            "u2",
+        ));
+        next.push(tool_ok("c4", "web_search"));
+        assert_eq!(replay(&next).web_actions, 1);
+    }
+
+    /// Approving the web check-in holds for the run, across a rebuilt
+    /// engine, and says nothing about the pause for file changes.
+    #[test]
+    fn an_approved_web_check_in_lasts_the_run_and_lifts_only_itself() {
+        let pause = |id: &str, call_id: &str, tool: &str| {
+            let mut entry = request_for(id, call_id, tool);
+            if let SessionEntry::ApprovalRequest { paused_after, .. } = &mut entry {
+                *paused_after = Some(20);
+            }
+            entry
+        };
+        let run = vec![
+            user("u1", "research this"),
+            through(
+                assistant_calls(
+                    "a1",
+                    vec![call("c1", "web_search"), call("c2", "web_search")],
+                ),
+                "u1",
+            ),
+            tool_ok("c1", "web_search"),
+            pause("r2", "c2", "web_search"),
+            decision("r2", ApprovalOutcome::Approved, false),
+            tool_ok("c2", "web_search"),
+        ];
+        let mid_run = replay(&run);
+        assert!(mid_run.web_resumed);
+        assert!(!mid_run.bulk_resumed);
+        assert_eq!(mid_run.unattended_calls.len(), 1);
+
+        let mut ended = run.clone();
+        ended.push(run_ended());
+        assert!(!replay(&ended).web_resumed);
+
+        let mut next = run.clone();
+        next.push(user("u2", "something else"));
+        assert!(!replay(&next).web_resumed);
+
+        // The pause for file changes lifts only itself in turn.
+        let writes = vec![
+            user("u1", "tidy"),
+            through(assistant_calls("a1", vec![call("c1", "write_file")]), "u1"),
+            pause("r1", "c1", "write_file"),
+            decision("r1", ApprovalOutcome::Approved, false),
+        ];
+        let state = replay(&writes);
+        assert!(state.bulk_resumed);
+        assert!(!state.web_resumed);
     }
 
     /// The engine's own account of which step answered each message —

@@ -41,16 +41,21 @@ pub enum RiskTier {
 /// taught number and the enforced number agree.
 pub const BULK_PAUSE_THRESHOLD: u32 = 20;
 
+/// Web searches and page reads a run may make with no card before it stops
+/// to check in. A run left to itself can go on reading until someone
+/// presses Stop.
+pub const WEB_PAUSE_THRESHOLD: u32 = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateDecision {
     Allow,
     RequireApproval,
-    /// A remembered rule covers this mutation, but it has already
-    /// auto-approved [`BULK_PAUSE_THRESHOLD`] mutations this run. The
-    /// runaway case (a prompt-injected or confused model rewriting a whole
-    /// folder) is caught here; one approval resumes deliberate bulk work.
+    /// This call would run with no card, but enough already have this run
+    /// ([`BULK_PAUSE_THRESHOLD`] file changes, [`WEB_PAUSE_THRESHOLD`] web
+    /// actions). The runaway case (a prompt-injected or confused model) is
+    /// caught here; one approval resumes deliberate work of that kind.
     PauseForReview {
-        /// Mutations the rule auto-approved so far this run.
+        /// Calls of this kind that ran with no card so far this run.
         auto_approved: u32,
     },
 }
@@ -103,6 +108,11 @@ pub struct PermissionGate {
     /// Set when the user answered the pause card with "keep going": rules
     /// approve freely for the rest of the run.
     bulk_resumed: bool,
+    /// Web actions that ran with no card this run.
+    web_actions: u32,
+    /// Set when the user answered the web check-in with "keep going". It
+    /// says nothing about file changes, which have their own pause.
+    web_resumed: bool,
 }
 
 impl PermissionGate {
@@ -112,6 +122,8 @@ impl PermissionGate {
             rules: Vec::new(),
             rule_mutations: 0,
             bulk_resumed: false,
+            web_actions: 0,
+            web_resumed: false,
         }
     }
 
@@ -164,18 +176,20 @@ impl PermissionGate {
         match tier {
             RiskTier::Interaction => GateDecision::Allow,
             RiskTier::Delete | RiskTier::Shell => GateDecision::RequireApproval,
-            // Reads never mutate anything, so a rule covering them is not
-            // blast radius — no counting on this arm.
-            RiskTier::Read | RiskTier::Network => match self.mode {
-                PermissionMode::AskToMakeChanges => GateDecision::Allow,
-                PermissionMode::AskEveryTime => {
-                    if self.remembered(tool, paths) {
-                        GateDecision::Allow
-                    } else {
-                        GateDecision::RequireApproval
-                    }
+            RiskTier::Read | RiskTier::Network => {
+                if self.mode == PermissionMode::AskEveryTime && !self.remembered(tool, paths) {
+                    return GateDecision::RequireApproval;
                 }
-            },
+                if tier == RiskTier::Network && !self.web_resumed {
+                    if self.web_actions >= WEB_PAUSE_THRESHOLD {
+                        return GateDecision::PauseForReview {
+                            auto_approved: self.web_actions,
+                        };
+                    }
+                    self.web_actions += 1;
+                }
+                GateDecision::Allow
+            }
             RiskTier::Write => {
                 if !self.remembered(tool, paths) {
                     return GateDecision::RequireApproval;
@@ -217,11 +231,33 @@ impl PermissionGate {
         self.bulk_resumed
     }
 
+    /// The user answered the web check-in with "keep going": web actions
+    /// flow freely for the rest of this run.
+    pub fn resume_web(&mut self) {
+        self.web_resumed = true;
+    }
+
+    /// The web half of [`Self::restore_run_state`].
+    pub fn restore_web_state(&mut self, web_actions: u32, web_resumed: bool) {
+        self.web_actions = web_actions;
+        self.web_resumed = web_resumed;
+    }
+
+    pub fn web_actions(&self) -> u32 {
+        self.web_actions
+    }
+
+    pub fn is_web_resumed(&self) -> bool {
+        self.web_resumed
+    }
+
     /// A run settled. The next run starts with a fresh blast radius and no
     /// standing bulk resume — "the rest of this turn" means exactly that.
     pub fn run_ended(&mut self) {
         self.rule_mutations = 0;
         self.bulk_resumed = false;
+        self.web_actions = 0;
+        self.web_resumed = false;
     }
 
     fn remembered(&self, tool: &str, paths: &[PathBuf]) -> bool {
@@ -468,6 +504,106 @@ mod tests {
                 auto_approved: BULK_PAUSE_THRESHOLD
             }
         );
+    }
+
+    #[test]
+    fn web_actions_pause_after_the_threshold_and_resume_on_approval() {
+        let mut gate = PermissionGate::new(AskToMakeChanges);
+        for i in 0..WEB_PAUSE_THRESHOLD {
+            assert_eq!(
+                gate.check("web_search", RiskTier::Network, &[]),
+                Allow,
+                "web action {i} is inside the budget"
+            );
+        }
+        let paused = GateDecision::PauseForReview {
+            auto_approved: WEB_PAUSE_THRESHOLD,
+        };
+        assert_eq!(gate.check("web_fetch", RiskTier::Network, &[]), paused);
+        // A declined card leaves the count where it is, so no call slips by.
+        assert_eq!(gate.check("web_search", RiskTier::Network, &[]), paused);
+
+        gate.resume_web();
+        for _ in 0..(WEB_PAUSE_THRESHOLD * 2) {
+            assert_eq!(gate.check("web_search", RiskTier::Network, &[]), Allow);
+        }
+
+        gate.run_ended();
+        for _ in 0..WEB_PAUSE_THRESHOLD {
+            assert_eq!(gate.check("web_search", RiskTier::Network, &[]), Allow);
+        }
+        assert_eq!(gate.check("web_search", RiskTier::Network, &[]), paused);
+    }
+
+    /// Approving more reading must not let remembered file changes run
+    /// unchecked, and the other way round.
+    #[test]
+    fn approving_one_pause_never_lifts_the_other() {
+        let paths = [PathBuf::from("/g/a.txt")];
+        let exhausted = || {
+            let mut gate = PermissionGate::new(AskToMakeChanges);
+            gate.remember("write_file", RiskTier::Write, None).unwrap();
+            for _ in 0..BULK_PAUSE_THRESHOLD {
+                gate.check("write_file", RiskTier::Write, &paths);
+            }
+            for _ in 0..WEB_PAUSE_THRESHOLD {
+                gate.check("web_search", RiskTier::Network, &[]);
+            }
+            gate
+        };
+        let web_paused = GateDecision::PauseForReview {
+            auto_approved: WEB_PAUSE_THRESHOLD,
+        };
+        let writes_paused = GateDecision::PauseForReview {
+            auto_approved: BULK_PAUSE_THRESHOLD,
+        };
+
+        let mut gate = exhausted();
+        gate.resume_web();
+        assert_eq!(gate.check("web_search", RiskTier::Network, &[]), Allow);
+        assert_eq!(
+            gate.check("write_file", RiskTier::Write, &paths),
+            writes_paused
+        );
+
+        let mut gate = exhausted();
+        gate.resume_bulk();
+        assert_eq!(gate.check("write_file", RiskTier::Write, &paths), Allow);
+        assert_eq!(gate.check("web_search", RiskTier::Network, &[]), web_paused);
+    }
+
+    #[test]
+    fn a_web_action_the_user_is_asked_about_spends_nothing() {
+        let mut gate = PermissionGate::new(AskEveryTime);
+        for _ in 0..(WEB_PAUSE_THRESHOLD * 2) {
+            assert_eq!(
+                gate.check("web_search", RiskTier::Network, &[]),
+                RequireApproval
+            );
+        }
+        assert_eq!(gate.web_actions(), 0);
+        // A search the user chose to always allow runs with no card, so it
+        // does count.
+        gate.remember("web_search", RiskTier::Network, None)
+            .unwrap();
+        for _ in 0..WEB_PAUSE_THRESHOLD {
+            assert_eq!(gate.check("web_search", RiskTier::Network, &[]), Allow);
+        }
+        assert_eq!(
+            gate.check("web_search", RiskTier::Network, &[]),
+            GateDecision::PauseForReview {
+                auto_approved: WEB_PAUSE_THRESHOLD
+            }
+        );
+    }
+
+    #[test]
+    fn file_reads_never_count_as_web_actions() {
+        let mut gate = PermissionGate::new(AskToMakeChanges);
+        for _ in 0..(WEB_PAUSE_THRESHOLD * 2) {
+            assert_eq!(gate.check("read_file", RiskTier::Read, &[]), Allow);
+        }
+        assert_eq!(gate.web_actions(), 0);
     }
 
     #[test]

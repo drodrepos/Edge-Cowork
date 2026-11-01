@@ -3,7 +3,7 @@
  * be tested without a DOM.
  */
 
-import type { PendingApproval, TrashItem } from "@/ipc/types";
+import type { PendingApproval, RiskTier, TrashItem } from "@/ipc/types";
 import { formatBytes } from "@/lib/formatBytes";
 
 /**
@@ -49,6 +49,17 @@ export function defaultFocus(
     return "deny";
   }
   return "allow";
+}
+
+/** What a pause card says about the run so far. "Changes", not "files": the
+    count is auto-approved write actions, and twenty edits to one document
+    must not read as twenty files. */
+export function pauseLine(pausedAfter: number, tier: RiskTier): string {
+  const done =
+    tier === "network"
+      ? `${pausedAfter} web searches and page reads`
+      : `${pausedAfter} changes`;
+  return `This turn has already made ${done} automatically. Allowing continues without asking for the rest of this turn.`;
 }
 
 const REASON_CHARS = 160;

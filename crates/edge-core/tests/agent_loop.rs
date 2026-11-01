@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{AnsweredQuestions, RunOutcome, RuntimeConfig, SessionRuntime};
-use edge_core::permission::{PermissionGate, PermissionMode, RiskTier};
+use edge_core::permission::{PermissionGate, PermissionMode, RiskTier, WEB_PAUSE_THRESHOLD};
 use edge_core::protocol::ToolCall;
 use edge_core::provider::openai_compat::OpenAiCompat;
 use edge_core::sandbox::backup::BackupStore;
@@ -521,6 +521,190 @@ impl SearchProvider for FakeSearch {
 
 fn web_registry() -> Arc<ToolRegistry> {
     Arc::new(ToolRegistry::standard().with_web(Arc::new(FakeSearch)))
+}
+
+fn searches(count: usize) -> Vec<MockTurn> {
+    (0..count)
+        .map(|i| {
+            MockTurn::tool_call(
+                &format!("s{i}"),
+                "web_search",
+                &json!({"query": format!("question {i}")}),
+            )
+        })
+        .collect()
+}
+
+fn check_in(events: &[AgentEvent]) -> Option<(Option<u32>, bool, RiskTier)> {
+    events.iter().find_map(|e| match e {
+        AgentEvent::PermissionRequest {
+            paused_after,
+            can_remember,
+            tier,
+            ..
+        } => Some((*paused_after, *can_remember, *tier)),
+        _ => None,
+    })
+}
+
+/// The live run behind this: a task kept searching and reading until it was
+/// stopped by hand. The 21st web action stops on a card, whose approval
+/// outlasts the rebuilt engine and covers the rest of the run.
+#[tokio::test]
+async fn a_long_run_of_web_actions_stops_to_check_in_and_one_approval_covers_the_rest() {
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut turns = searches(23);
+    turns.push(MockTurn::text("Here is what I found."));
+    let mut h = Harness::start(turns, mode).await;
+    h.reload_full(mode, "", web_registry(), false);
+
+    h.rt.send_message("research this").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        check_in(&h.drain_events()),
+        Some((Some(WEB_PAUSE_THRESHOLD), false, RiskTier::Network))
+    );
+    assert_eq!(
+        h.entries()
+            .iter()
+            .filter(|e| matches!(e, SessionEntry::Tool { .. }))
+            .count(),
+        20
+    );
+
+    // Quit and reopen: the same card, the same count.
+    h.reload_full(mode, "", web_registry(), false);
+    assert_eq!(h.rt.gate().web_actions(), WEB_PAUSE_THRESHOLD);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        check_in(&h.drain_events()),
+        Some((Some(WEB_PAUSE_THRESHOLD), false, RiskTier::Network))
+    );
+
+    // Answered on a rebuilt engine, as the app answers every card.
+    h.reload_full(mode, "", web_registry(), false);
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    let events = h.drain_events();
+    assert_eq!(check_in(&events), None, "no second card in this run");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::TurnFinished {
+            action_count: 23,
+            ..
+        }
+    )));
+}
+
+/// The two pauses stay apart through a live run and a rebuilt engine:
+/// approving more web reading leaves the file-change flag alone. Read while
+/// the run is parked, since a run's end clears both.
+#[tokio::test]
+async fn approving_the_web_check_in_leaves_the_file_change_pause_alone() {
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut h = Harness::start_scripted(mode, |g| {
+        let mut turns = searches(21);
+        turns.push(MockTurn::tool_call(
+            "w1",
+            "write_file",
+            &json!({"path": g.join("notes.md").to_string_lossy(), "content": "a"}),
+        ));
+        turns.push(MockTurn::text("Done."));
+        turns
+    })
+    .await;
+    h.reload_full(mode, "", web_registry(), false);
+
+    h.rt.send_message("research and save").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+    assert!(!h.rt.gate().is_web_resumed());
+
+    h.reload_full(mode, "", web_registry(), false);
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingApproval,
+        "parked on the write's own card"
+    );
+    assert!(h.rt.gate().is_web_resumed());
+    assert!(!h.rt.gate().is_bulk_resumed());
+
+    h.reload_full(mode, "", web_registry(), false);
+    assert!(h.rt.gate().is_web_resumed());
+    assert!(!h.rt.gate().is_bulk_resumed());
+    assert_eq!(h.rt.gate().web_actions(), WEB_PAUSE_THRESHOLD);
+
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+}
+
+/// Declining leaves the limit in place: another web action, another card.
+#[tokio::test]
+async fn declining_the_web_check_in_does_not_let_the_next_action_through() {
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut turns = searches(22);
+    turns.push(MockTurn::text("I'll work with what I have."));
+    let mut h = Harness::start(turns, mode).await;
+    h.reload_full(mode, "", web_registry(), false);
+
+    h.rt.send_message("research this").unwrap();
+    h.rt.run_until_blocked().await.unwrap();
+    h.drain_events();
+
+    h.reload_full(mode, "", web_registry(), false);
+    assert_eq!(
+        h.rt.resolve_approval(None, false, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::AwaitingApproval,
+        "the model's next web action asks again"
+    );
+    assert_eq!(
+        check_in(&h.drain_events()),
+        Some((Some(WEB_PAUSE_THRESHOLD), false, RiskTier::Network))
+    );
+
+    h.reload_full(mode, "", web_registry(), false);
+    assert_eq!(
+        h.rt.resolve_approval(None, false, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+}
+
+/// Each run has its own budget.
+#[tokio::test]
+async fn the_next_run_starts_with_a_fresh_count_of_web_actions() {
+    let mode = PermissionMode::AskToMakeChanges;
+    let mut turns = searches(15);
+    turns.push(MockTurn::text("First answer."));
+    turns.extend(searches(15));
+    turns.push(MockTurn::text("Second answer."));
+    let mut h = Harness::start(turns, mode).await;
+    h.reload_full(mode, "", web_registry(), false);
+
+    h.rt.send_message("first").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    h.reload_full(mode, "", web_registry(), false);
+    h.rt.send_message("second").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert_eq!(check_in(&h.drain_events()), None);
 }
 
 fn tool_names(request: &serde_json::Value) -> Vec<String> {

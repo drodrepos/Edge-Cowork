@@ -156,8 +156,6 @@ enum DispatchOutcome {
 struct ApprovalCard {
     call: ToolCall,
     remaining: Vec<ToolCall>,
-    /// This card is the blast-radius pause; approving it resumes
-    /// automatic rule approvals for the rest of the run.
     paused_after: Option<u32>,
     /// The backup taken for this request, and whether THIS request caused
     /// the clone — a denial discards only a fresh clone, never a baseline
@@ -506,6 +504,8 @@ impl SessionRuntime {
                 .count() as u32;
             rt.gate
                 .restore_run_state(rule_writes, replayed.bulk_resumed);
+            rt.gate
+                .restore_web_state(replayed.web_actions, replayed.web_resumed);
         }
         Ok(rt)
     }
@@ -2281,7 +2281,11 @@ impl SessionRuntime {
         // forfeit bookkeeping below (eighth round: the early return there
         // skipped this and every later call carded individually).
         if approved && paused_after.is_some() {
-            self.gate.resume_bulk();
+            if crate::tools::web::is_web_action(&call.name) {
+                self.gate.resume_web();
+            } else {
+                self.gate.resume_bulk();
+            }
         }
 
         // The bare card's approval lands on the file's record BEFORE the

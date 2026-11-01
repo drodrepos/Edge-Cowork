@@ -3,6 +3,7 @@ import {
   confinementLine,
   defaultFocus,
   describeTrashItem,
+  pauseLine,
   reasonLine,
   shouldTakeFocus,
 } from "./approvalCard";
@@ -182,5 +183,19 @@ describe("the model's sentence on a card", () => {
   it("is kept to a length, so it cannot crowd out the rest of the card", () => {
     const line = reasonLine({ reason: "x".repeat(500) });
     expect(line).toBe(`${"x".repeat(160)}…`);
+  });
+});
+
+describe("what a pause card says", () => {
+  it("names web actions on the web check-in", () => {
+    expect(pauseLine(20, "network")).toBe(
+      "This turn has already made 20 web searches and page reads automatically. Allowing continues without asking for the rest of this turn.",
+    );
+  });
+
+  it("names changes on the pause for file changes", () => {
+    expect(pauseLine(20, "write")).toBe(
+      "This turn has already made 20 changes automatically. Allowing continues without asking for the rest of this turn.",
+    );
   });
 });

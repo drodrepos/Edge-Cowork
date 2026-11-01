@@ -40,6 +40,11 @@ impl ToolRegistry {
     }
 }
 
+/// A call counted against the run's web check-in, and answered by it.
+pub fn is_web_action(tool: &str) -> bool {
+    tool == WEB_SEARCH || tool == WEB_FETCH
+}
+
 /// Stands in for a search provider where only the web tools' wording is
 /// wanted.
 pub(crate) struct NoSearch;
