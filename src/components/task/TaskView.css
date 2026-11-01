@@ -422,7 +422,7 @@ button.ec-task__branched:hover {
 
 .ec-task__error {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   margin: 0 0 var(--s4);
   padding: 8px 10px;
@@ -430,6 +430,27 @@ button.ec-task__branched:hover {
   background: var(--danger-bg);
   color: var(--danger);
   font-size: 12.5px;
+}
+.ec-task__error svg {
+  flex: none;
+  margin-top: 2px;
+}
+.ec-task__error-body {
+  min-width: 0;
+}
+.ec-task__error-body p {
+  margin: 0;
+}
+.ec-task__error-body summary {
+  margin-top: var(--s1);
+  font-size: 11px;
+  cursor: default;
+}
+.ec-task__error-body pre {
+  margin: var(--s1) 0 0;
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .ec-task__setup {

@@ -5,8 +5,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::permission::RiskTier;
-use crate::protocol::{ChatMessage, ToolCall};
+use crate::protocol::{ChatMessage, StopReason, ToolCall};
 use crate::storage::sessions::{ApprovalOutcome, SessionEntry, SkillHints, ToolResultStatus};
+use crate::tools::interaction::{ASK_USER, UPDATE_PLAN};
 use crate::tools::trash::TrashDetail;
 
 /// The ask_user tool is intercepted by the loop, never dispatched.
@@ -28,6 +29,11 @@ pub const RUN_ENDED: &str = "run_ended";
 /// The system prompt explains the note; it never says what to do next —
 /// the user's following messages do.
 pub const CUT_OFF_NOTE: &str = "[This reply was cut off here.]";
+
+/// The same for a reply the provider stopped at the model's length limit:
+/// a call the limit cut leaves nothing in the log, so this is the only way
+/// the model learns that an action it was writing never ran.
+pub const LENGTH_LIMIT_NOTE: &str = "[This reply reached your length limit and was cut off here. Any action you were still writing did not run.]";
 
 /// Sent, on the wire only, for a finished reply that held nothing: no
 /// text and no calls.
@@ -174,6 +180,91 @@ pub struct ReplayState {
     pub bulk_resumed: bool,
 }
 
+/// What the run in progress comes to, read from the log so that a card
+/// answered in between, which rebuilds the engine, loses nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunReceipt {
+    /// From the run's first entry to `now`, less the time spent waiting on
+    /// the user's answer to a card.
+    pub duration_ms: u64,
+    /// The action rows the run leaves in the transcript: every call, the
+    /// declined and failed ones too, except a plan update that took.
+    pub rows: u32,
+}
+
+/// Read before the run's end is recorded. The run starts at its fresh
+/// message, or after the last recorded end when it has none: a branch copies
+/// no end, and a run the app never finished recorded none.
+pub fn run_receipt(entries: &[SessionEntry], now: u64) -> RunReceipt {
+    let since = entries
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, e)| match e {
+            SessionEntry::User { queued: false, .. } => Some(i),
+            SessionEntry::Event { kind, .. } if kind == RUN_ENDED => Some(i + 1),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let mut scope = entries[since..]
+        .iter()
+        .filter(|e| !matches!(e, SessionEntry::Event { .. }))
+        .peekable();
+    let Some(start) = scope.peek().map(|e| entry_ts(e)) else {
+        return RunReceipt::default();
+    };
+    let mut rows: u32 = 0;
+    let mut waited: u64 = 0;
+    // Calls run one at a time, so at most one card is open; a card shown
+    // again goes on from the first showing.
+    let mut card_since: Option<u64> = None;
+    let mut last_step = start;
+    for entry in scope {
+        match entry {
+            SessionEntry::User { .. } => continue,
+            SessionEntry::Assistant { tool_calls, .. } => rows += tool_calls.len() as u32,
+            SessionEntry::ApprovalRequest { ts, .. } => {
+                card_since.get_or_insert(*ts);
+            }
+            SessionEntry::ApprovalDecision { ts, .. } => {
+                if let Some(from) = card_since.take() {
+                    waited += ts.saturating_sub(from);
+                }
+            }
+            SessionEntry::Tool {
+                name, status, ts, ..
+            } => {
+                if name == UPDATE_PLAN && *status == ToolResultStatus::Ok {
+                    rows = rows.saturating_sub(1);
+                }
+                if name == ASK_USER {
+                    waited += ts.saturating_sub(last_step);
+                }
+            }
+            SessionEntry::Event { .. } => {}
+        }
+        last_step = entry_ts(entry);
+    }
+    if let Some(from) = card_since {
+        waited += now.saturating_sub(from);
+    }
+    RunReceipt {
+        duration_ms: now.saturating_sub(start).saturating_sub(waited),
+        rows,
+    }
+}
+
+fn entry_ts(entry: &SessionEntry) -> u64 {
+    match entry {
+        SessionEntry::User { ts, .. }
+        | SessionEntry::Assistant { ts, .. }
+        | SessionEntry::Tool { ts, .. }
+        | SessionEntry::ApprovalRequest { ts, .. }
+        | SessionEntry::ApprovalDecision { ts, .. }
+        | SessionEntry::Event { ts, .. } => *ts,
+    }
+}
+
 /// One logged approval request, with the call it referred to captured at
 /// the moment it was made. Resolving the call by id afterwards is what let a
 /// later same-id call stand in for the one the user actually saw.
@@ -312,9 +403,14 @@ pub fn replay(entries: &[SessionEntry]) -> ReplayState {
                 flush_held(&mut held, &mut messages, &mut placed);
                 let cut_off = super::sessions::cut_off(*interrupted, *stop);
                 let wire_content = if cut_off {
+                    let note = if *stop == Some(StopReason::Length) {
+                        LENGTH_LIMIT_NOTE
+                    } else {
+                        CUT_OFF_NOTE
+                    };
                     Some(match content.as_deref().map(str::trim_end) {
-                        Some(text) if !text.is_empty() => format!("{text}\n\n{CUT_OFF_NOTE}"),
-                        _ => CUT_OFF_NOTE.to_string(),
+                        Some(text) if !text.is_empty() => format!("{text}\n\n{note}"),
+                        _ => note.to_string(),
                     })
                 } else {
                     content.clone()
@@ -629,7 +725,7 @@ fn flush_held(held: &mut Vec<HeldUser>, messages: &mut Vec<ChatMessage>, placed:
 mod tests {
     use super::*;
     use crate::permission::PermissionMode;
-    use crate::protocol::{Role, StopReason, Usage};
+    use crate::protocol::{Role, Usage};
     use crate::storage::sessions::{SessionEntry, SessionStore, ToolResultStatus};
     use serde_json::json;
 
@@ -1497,7 +1593,7 @@ mod tests {
     /// at its length limit while the model was still thinking went back as
     /// empty. It was cut off, and goes with the cut-off note.
     #[test]
-    fn a_reply_stopped_at_the_length_limit_goes_as_cut_off_not_empty() {
+    fn a_reply_stopped_at_the_length_limit_says_so_and_is_not_empty() {
         let state = replay(&[
             user("u1", "write the report"),
             SessionEntry::Assistant {
@@ -1516,7 +1612,7 @@ mod tests {
         ]);
         let last = state.messages.last().unwrap();
         assert_eq!(last.role, Role::Assistant);
-        assert_eq!(last.content.as_deref(), Some(CUT_OFF_NOTE));
+        assert_eq!(last.content.as_deref(), Some(LENGTH_LIMIT_NOTE));
     }
 
     /// A reply the log marks interrupted goes to the model with the note;
@@ -1953,5 +2049,242 @@ mod tests {
             Some(PendingInteraction::Approval(_))
         ));
         assert_eq!(state.messages.len(), 2);
+    }
+
+    mod receipt {
+        use super::*;
+        use crate::protocol::ToolCall;
+
+        fn fresh(ts: u64) -> SessionEntry {
+            SessionEntry::User {
+                id: format!("u{ts}"),
+                ts,
+                content: "go".into(),
+                queued: false,
+                skill_hints: Default::default(),
+            }
+        }
+
+        fn step(ts: u64, names: &[&str]) -> SessionEntry {
+            SessionEntry::Assistant {
+                id: format!("a{ts}"),
+                ts,
+                content: None,
+                tool_calls: names
+                    .iter()
+                    .map(|name| ToolCall {
+                        id: format!("c{ts}"),
+                        name: (*name).into(),
+                        arguments: serde_json::json!({}),
+                    })
+                    .collect(),
+                model: "m".into(),
+                usage: None,
+                stop: None,
+                interrupted: false,
+                answers_through: None,
+                thinking: None,
+                thinking_ms: None,
+            }
+        }
+
+        fn result(ts: u64, name: &str, status: ToolResultStatus) -> SessionEntry {
+            SessionEntry::Tool {
+                ts,
+                call_id: "c".into(),
+                name: name.into(),
+                status,
+                result: serde_json::json!({}),
+            }
+        }
+
+        fn card(ts: u64, id: &str) -> SessionEntry {
+            let mut entry = request_for(id, "c", "write_file");
+            if let SessionEntry::ApprovalRequest { ts: at, .. } = &mut entry {
+                *at = ts;
+            }
+            entry
+        }
+
+        fn answer(ts: u64, id: &str) -> SessionEntry {
+            SessionEntry::ApprovalDecision {
+                request_id: id.into(),
+                ts,
+                decision: ApprovalOutcome::Approved,
+                message: None,
+                remember: false,
+            }
+        }
+
+        fn ended(ts: u64) -> SessionEntry {
+            SessionEntry::Event {
+                kind: RUN_ENDED.into(),
+                ts,
+                data: serde_json::json!({}),
+            }
+        }
+
+        /// The live run behind the note: a run that parked on four cards
+        /// ended with "Worked for 3s · 1 action" over four rows.
+        #[test]
+        fn four_cards_leave_four_actions_and_only_the_time_spent_working() {
+            let mut log = vec![fresh(1_000)];
+            let mut at = 1_000;
+            for id in ["r1", "r2", "r3", "r4"] {
+                log.push(step(at + 1_000, &["write_file"]));
+                log.push(card(at + 2_000, id));
+                log.push(answer(at + 62_000, id));
+                log.push(result(at + 63_000, "write_file", ToolResultStatus::Ok));
+                at += 63_000;
+            }
+            let now = at + 1_000;
+            assert_eq!(
+                run_receipt(&log, now),
+                RunReceipt {
+                    duration_ms: now - 1_000 - 4 * 60_000,
+                    rows: 4,
+                }
+            );
+        }
+
+        #[test]
+        fn declined_and_failed_calls_are_rows_and_a_plan_update_that_took_is_not() {
+            let log = vec![
+                fresh(0),
+                step(
+                    1,
+                    &["write_file", "read_file", "update_plan", "update_plan"],
+                ),
+                result(2, "write_file", ToolResultStatus::Denied),
+                result(3, "read_file", ToolResultStatus::Error),
+                result(4, "update_plan", ToolResultStatus::Ok),
+                result(5, "update_plan", ToolResultStatus::Error),
+            ];
+            assert_eq!(run_receipt(&log, 10).rows, 3);
+        }
+
+        #[test]
+        fn only_the_run_in_progress_counts() {
+            let log = vec![
+                fresh(0),
+                step(1, &["read_file"]),
+                result(2, "read_file", ToolResultStatus::Ok),
+                ended(3),
+                SessionEntry::Event {
+                    kind: "model_changed".into(),
+                    ts: 50,
+                    data: serde_json::json!({}),
+                },
+                fresh(100),
+                step(110, &["read_file", "list_dir"]),
+            ];
+            assert_eq!(
+                run_receipt(&log, 120),
+                RunReceipt {
+                    duration_ms: 20,
+                    rows: 2,
+                }
+            );
+        }
+
+        /// The review's reproduction: a branch copies the parent's reply and
+        /// not the end recorded after it. Three days later, one message and
+        /// ten seconds of work read "Worked for 3 days · 2 actions".
+        #[test]
+        fn a_branch_s_first_run_starts_at_its_own_message() {
+            const DAY: u64 = 86_400_000;
+            let log = vec![
+                fresh(0),
+                step(1, &["read_file", "list_dir"]),
+                result(2, "read_file", ToolResultStatus::Ok),
+                result(3, "list_dir", ToolResultStatus::Ok),
+                step(4, &[]),
+                fresh(3 * DAY),
+            ];
+            assert_eq!(
+                run_receipt(&log, 3 * DAY + 10_000),
+                RunReceipt {
+                    duration_ms: 10_000,
+                    rows: 0,
+                }
+            );
+        }
+
+        /// The review's reproduction: closing the window mid-run records no
+        /// end, and the message sent 20 hours later starts a new run.
+        #[test]
+        fn a_new_message_after_a_run_the_app_never_finished_starts_afresh() {
+            const HOUR: u64 = 3_600_000;
+            let log = vec![
+                fresh(0),
+                step(1, &["read_file", "list_dir"]),
+                result(2, "read_file", ToolResultStatus::Ok),
+                fresh(20 * HOUR),
+            ];
+            assert_eq!(
+                run_receipt(&log, 20 * HOUR + 10_000),
+                RunReceipt {
+                    duration_ms: 10_000,
+                    rows: 0,
+                }
+            );
+        }
+
+        #[test]
+        fn a_message_queued_during_a_run_stays_in_that_run() {
+            let mut queued = fresh(50);
+            if let SessionEntry::User { queued: q, .. } = &mut queued {
+                *q = true;
+            }
+            let log = vec![
+                fresh(0),
+                step(10, &["read_file"]),
+                queued,
+                result(60, "read_file", ToolResultStatus::Ok),
+                step(70, &["list_dir"]),
+            ];
+            assert_eq!(
+                run_receipt(&log, 100),
+                RunReceipt {
+                    duration_ms: 100,
+                    rows: 2,
+                }
+            );
+        }
+
+        #[test]
+        fn a_question_waits_on_the_user_too() {
+            let mut queued = fresh(500);
+            if let SessionEntry::User { queued: q, .. } = &mut queued {
+                *q = true;
+            }
+            let log = vec![
+                fresh(0),
+                step(10, &["ask_user"]),
+                queued,
+                result(1_000, "ask_user", ToolResultStatus::Ok),
+            ];
+            assert_eq!(run_receipt(&log, 1_010).duration_ms, 20);
+        }
+
+        #[test]
+        fn a_card_shown_again_or_left_open_is_waiting_all_the_same() {
+            let shown_again = vec![
+                fresh(0),
+                step(10, &["write_file"]),
+                card(20, "r1"),
+                card(25, "r2"),
+                answer(1_020, "r2"),
+            ];
+            assert_eq!(run_receipt(&shown_again, 1_030).duration_ms, 30);
+            let left_open = vec![fresh(0), step(10, &["write_file"]), card(20, "r1")];
+            assert_eq!(run_receipt(&left_open, 1_000).duration_ms, 20);
+        }
+
+        #[test]
+        fn a_log_with_no_run_in_it_comes_to_nothing() {
+            assert_eq!(run_receipt(&[], 5), RunReceipt::default());
+            assert_eq!(run_receipt(&[ended(1)], 5), RunReceipt::default());
+        }
     }
 }

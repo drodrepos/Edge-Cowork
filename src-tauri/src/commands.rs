@@ -310,6 +310,9 @@ pub struct Transcript {
     /// User entry id → the assistant entry that answered it. A queued
     /// message absent here is still waiting.
     pub answered: std::collections::HashMap<String, String>,
+    /// Assistant entry id → what each of its calls' rows says, by the
+    /// call's position in the step.
+    pub labels: std::collections::HashMap<String, Vec<String>>,
     /// The log holds an open interaction — replay's pending, the same
     /// fact the send decision reads — so a message sent now queues
     /// behind it. The view draws the card when the log lets it; when it
@@ -372,10 +375,12 @@ pub async fn get_transcript(
         let entries = sessions.entries(&session_id)?;
         let replayed = edge_core::storage::replay::replay(&entries);
         let logged = edge_core::agent::changes::from_log(&entries, &ToolRegistry::standard());
+        let labels = ToolRegistry::wording().action_labels(&entries);
         Ok(Transcript {
             entries,
             waiting: replayed.pending.is_some(),
             answered: replayed.answered,
+            labels,
             changed: logged.list,
             changed_version: logged.version,
             files: logged
@@ -1671,7 +1676,7 @@ pub async fn add_custom_endpoint(
     // up later as an empty model list.
     discovery::list_models(&base)
         .await
-        .map_err(|e| AppError::Message(format!("Could not reach {base}: {e}")))?;
+        .map_err(|e| AppError::Message(e.to_string()))?;
     state.update_settings(|s| {
         if !s.custom_endpoints.contains(&base) {
             s.custom_endpoints.push(base.clone());
@@ -1888,6 +1893,7 @@ mod tests {
         let reply = Transcript {
             entries: Vec::new(),
             answered: std::collections::HashMap::new(),
+            labels: [("a1".to_string(), vec!["Read a.txt".to_string()])].into(),
             waiting: false,
             changed: vec!["/g/check.txt".into()],
             changed_version: 3,
@@ -1908,6 +1914,7 @@ mod tests {
         };
         let json = serde_json::to_value(&reply).unwrap();
         assert_eq!(json["changedVersion"], 3);
+        assert_eq!(json["labels"]["a1"][0], "Read a.txt");
         assert_eq!(json["changed"][0], "/g/check.txt");
         assert!(json.get("changed_version").is_none());
         assert_eq!(

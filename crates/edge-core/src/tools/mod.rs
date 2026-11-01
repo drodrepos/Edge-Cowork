@@ -240,6 +240,38 @@ pub trait Tool: Send + Sync {
     ) -> Result<Value, ToolError>;
 }
 
+/// The argument carrying the model's sentence to the user on a card.
+pub const REASON: &str = "reason";
+
+/// A call's row when the app has no tool by that name: the name came from
+/// the model and can be anything.
+pub const UNKNOWN_ACTION: &str = "An action this app doesn't have";
+
+/// A tool as the model is told of it. An action the user may be asked to
+/// approve also takes the sentence that card shows; a call without one
+/// still runs.
+fn announced(tool: &dyn Tool) -> ToolDef {
+    let mut def = tool.def();
+    if matches!(
+        tool.tier(),
+        RiskTier::Write | RiskTier::Shell | RiskTier::Delete
+    ) {
+        if let Some(properties) = def.parameters["properties"].as_object_mut() {
+            properties.insert(
+                REASON.into(),
+                serde_json::json!({
+                    "type": "string",
+                    "description": "One short sentence for the user, in plain words with no jargon, saying why this is needed. Example: Checking the word count of slow.md",
+                }),
+            );
+        }
+        if let Some(required) = def.parameters["required"].as_array_mut() {
+            required.push(REASON.into());
+        }
+    }
+    def
+}
+
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: HashMap<&'static str, Arc<dyn Tool>>,
@@ -294,7 +326,7 @@ impl ToolRegistry {
         self.order
             .iter()
             .filter_map(|n| self.tools.get(n))
-            .map(|t| t.def())
+            .map(|t| announced(t.as_ref()))
             .collect()
     }
 
@@ -319,7 +351,43 @@ impl ToolRegistry {
                     in_use.contains(&format) || !skills.iter().any(|s| s.name == format)
                 })
             })
-            .map(|t| t.def())
+            .map(|t| announced(t.as_ref()))
+            .collect()
+    }
+
+    /// Every tool a task's log can name, for wording its calls. Nothing in
+    /// this registry ever runs.
+    pub fn wording() -> Self {
+        Self::standard()
+            .with_skills(crate::skills::SkillDirs::default())
+            .with_web(Arc::new(web::NoSearch))
+    }
+
+    /// What a call's row says.
+    pub fn action_label(&self, call: &crate::protocol::ToolCall) -> String {
+        self.get(&call.name).map_or_else(
+            || UNKNOWN_ACTION.to_string(),
+            |tool| tool.summarize(&call.arguments),
+        )
+    }
+
+    /// Every step's row labels, by the step's id and the call's position:
+    /// models reuse call ids, so an id cannot name a row.
+    pub fn action_labels(
+        &self,
+        entries: &[crate::storage::sessions::SessionEntry],
+    ) -> HashMap<String, Vec<String>> {
+        entries
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::storage::sessions::SessionEntry::Assistant { id, tool_calls, .. }
+                    if !tool_calls.is_empty() =>
+                {
+                    let labels = tool_calls.iter().map(|c| self.action_label(c)).collect();
+                    Some((id.clone(), labels))
+                }
+                _ => None,
+            })
             .collect()
     }
 
@@ -366,4 +434,96 @@ pub(crate) fn display_name(path: &str) -> &str {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path)
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+    use crate::protocol::{ToolCall, ToolDef};
+    use crate::storage::sessions::SessionEntry;
+    use serde_json::json;
+
+    fn labelled(name: &str, arguments: Value) -> String {
+        ToolRegistry::wording().action_label(&ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments,
+        })
+    }
+
+    #[test]
+    fn a_row_never_reads_as_a_tool_name_whichever_tools_the_task_had() {
+        for name in ToolRegistry::wording().names() {
+            let label = labelled(name, json!({}));
+            assert_ne!(label, name, "{name}");
+            assert!(!label.is_empty(), "{name}");
+        }
+        for (name, args, label) in [
+            ("list_dir", json!({"path": "/g/reports"}), "List reports"),
+            (
+                "web_search",
+                json!({"query": "tides"}),
+                "Search the web for “tides”",
+            ),
+            (
+                "web_fetch",
+                json!({"url": "https://example.com"}),
+                "Read https://example.com",
+            ),
+            ("use_skill", json!({"name": "pdf"}), "Load the pdf skill"),
+        ] {
+            assert_eq!(labelled(name, args), label);
+        }
+        assert_eq!(labelled("made_up", json!({})), UNKNOWN_ACTION);
+    }
+
+    #[test]
+    fn each_step_s_labels_follow_its_calls_by_position_even_when_ids_repeat() {
+        let call = |name: &str, path: &str| ToolCall {
+            id: "same".into(),
+            name: name.into(),
+            arguments: json!({"path": path}),
+        };
+        let step = |id: &str, tool_calls: Vec<ToolCall>| SessionEntry::Assistant {
+            id: id.into(),
+            ts: 0,
+            content: None,
+            tool_calls,
+            model: "m".into(),
+            usage: None,
+            stop: None,
+            interrupted: false,
+            answers_through: None,
+            thinking: None,
+            thinking_ms: None,
+        };
+        let labels = ToolRegistry::wording().action_labels(&[
+            step(
+                "a1",
+                vec![call("read_file", "/g/a.md"), call("list_dir", "/g/b")],
+            ),
+            step("a2", Vec::new()),
+        ]);
+        assert_eq!(labels["a1"], ["Read a.md", "List b"]);
+        assert!(!labels.contains_key("a2"));
+    }
+
+    #[test]
+    fn only_actions_that_change_things_are_told_to_give_a_reason() {
+        let registry = ToolRegistry::wording();
+        let asks = |def: &ToolDef| {
+            def.parameters["properties"].get(REASON).is_some()
+                && def.parameters["required"]
+                    .as_array()
+                    .is_some_and(|r| r.iter().any(|f| f == REASON))
+        };
+        let defs = registry.defs();
+        assert!(defs.iter().any(|d| d.name == "run_command" && asks(d)));
+        assert!(defs.iter().any(|d| d.name == "delete_path" && asks(d)));
+        for def in defs {
+            let tier = registry.get(&def.name).unwrap().tier();
+            let changes = matches!(tier, RiskTier::Write | RiskTier::Shell | RiskTier::Delete);
+            assert_eq!(asks(&def), changes, "{}", def.name);
+        }
+    }
 }

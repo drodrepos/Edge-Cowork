@@ -51,6 +51,24 @@ export function defaultFocus(
   return "allow";
 }
 
+const REASON_CHARS = 160;
+
+/**
+ * The model's own sentence on why it is asking, from the call's arguments,
+ * so a live card and a reopened one read the same. One short line: however
+ * the model wrote it, it cannot crowd out what the app says on the card.
+ */
+export function reasonLine(args: unknown): string | null {
+  const reason = (args as { reason?: unknown } | null)?.reason;
+  if (typeof reason !== "string") return null;
+  const line = reason.trim().replace(/\s+/g, " ");
+  if (!line) return null;
+  const chars = [...line];
+  return chars.length > REASON_CHARS
+    ? `${chars.slice(0, REASON_CHARS).join("")}…`
+    : line;
+}
+
 const count = new Intl.NumberFormat("en-US");
 
 /**

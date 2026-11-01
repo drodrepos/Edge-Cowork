@@ -6,10 +6,6 @@ import type { TrashItem } from "./TrashItem";
  */
 export type TrashDetail = { 
 /**
- * The model's one line on why, verbatim. Absent when it gave none.
- */
-reason?: string, 
-/**
  * One row per path, in the order the model named them — including
  * the ones that go with another ([`plan`]), labelled as such, so the
  * rows and the title's count agree.

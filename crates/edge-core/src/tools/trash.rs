@@ -3,8 +3,9 @@
 //! "Move 3 items to Trash" is a headline, not a decision's worth of
 //! information. The card also names each entry, says whether it is a file
 //! or a folder, and how big — the blast-radius signal — and carries the
-//! model's one-line reason for asking. The plan's words: "file list +
-//! sizes + Trash note", with `reason` shown.
+//! model's one-line reason for asking, which the card reads from the
+//! call's own arguments. The plan's words: "file list + sizes + Trash
+//! note", with `reason` shown.
 //!
 //! The runtime computes this ONCE, when the card is made, and persists it
 //! on the approval entry. A card rebuilt after a restart then shows the
@@ -31,12 +32,11 @@ use crate::sandbox::{PathGuard, SandboxError};
 pub const TRASH_WALK_CAP: u64 = 1000;
 
 /// A tool's answer to "what would this call send to the Trash?": the raw
-/// paths as the model gave them, plus its stated reason. The runtime
+/// paths as the model gave them. The runtime
 /// resolves and stats them — see [`describe`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrashProposal {
     pub paths: Vec<String>,
-    pub reason: Option<String>,
 }
 
 /// What kind of entry a path names, as the card says it.
@@ -91,10 +91,6 @@ pub struct TrashItem {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[ts(export, export_to = "../../../src/ipc/generated/")]
 pub struct TrashDetail {
-    /// The model's one line on why, verbatim. Absent when it gave none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub reason: Option<String>,
     /// One row per path, in the order the model named them — including
     /// the ones that go with another ([`plan`]), labelled as such, so the
     /// rows and the title's count agree.
@@ -283,10 +279,7 @@ fn describe_with_cap(guard: &PathGuard, proposal: TrashProposal, cap: u64) -> Tr
             ),
         })
         .collect();
-    TrashDetail {
-        reason: proposal.reason,
-        items,
-    }
+    TrashDetail { items }
 }
 
 fn bare(raw: String, kind: TrashItemKind) -> TrashItem {
@@ -396,11 +389,8 @@ mod tests {
         dir.path().join(name).to_string_lossy().into_owned()
     }
 
-    fn proposal(paths: Vec<String>, reason: Option<&str>) -> TrashProposal {
-        TrashProposal {
-            paths,
-            reason: reason.map(String::from),
-        }
+    fn proposal(paths: Vec<String>) -> TrashProposal {
+        TrashProposal { paths }
     }
 
     fn names(d: &TrashDetail) -> Vec<&str> {
@@ -411,14 +401,10 @@ mod tests {
     }
 
     #[test]
-    fn a_file_reports_its_size_and_the_reason_rides_along() {
+    fn a_file_reports_its_size() {
         let f = fx();
         std::fs::write(f.grant.path().join("a.txt"), "hello").unwrap();
-        let d = describe(
-            &f.guard,
-            proposal(vec![raw(&f.grant, "a.txt")], Some("superseded")),
-        );
-        assert_eq!(d.reason.as_deref(), Some("superseded"));
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "a.txt")]));
         assert_eq!(d.items.len(), 1);
         let item = &d.items[0];
         assert_eq!(item.kind, TrashItemKind::File);
@@ -435,21 +421,20 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("one.md"), "12345").unwrap(); // 5
         std::fs::write(dir.join("sub").join("two.md"), "1234567").unwrap(); // 7
-        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "docs")], None));
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "docs")]));
         let item = &d.items[0];
         assert_eq!(item.kind, TrashItemKind::Folder);
         // one.md, sub, sub/two.md
         assert_eq!(item.items, Some(3));
         assert_eq!(item.bytes, Some(12));
         assert!(!item.capped);
-        assert_eq!(d.reason, None);
     }
 
     #[test]
     fn an_empty_folder_is_a_folder_with_zero_items() {
         let f = fx();
         std::fs::create_dir(f.grant.path().join("empty")).unwrap();
-        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "empty")], None));
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "empty")]));
         assert_eq!(d.items[0].kind, TrashItemKind::Folder);
         assert_eq!(d.items[0].items, Some(0));
         assert_eq!(d.items[0].bytes, Some(0));
@@ -468,7 +453,7 @@ mod tests {
             std::fs::write(dir.join(n), "0123456789").unwrap();
         }
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "locked")], None));
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "locked")]));
         // Restore before asserting so a failure still cleans up.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(d.items[0].kind, TrashItemKind::Folder);
@@ -485,7 +470,7 @@ mod tests {
         for i in 0..10 {
             std::fs::write(dir.join(format!("{i}.txt")), "x").unwrap();
         }
-        let d = describe_with_cap(&f.guard, proposal(vec![raw(&f.grant, "many")], None), 4);
+        let d = describe_with_cap(&f.guard, proposal(vec![raw(&f.grant, "many")]), 4);
         let item = &d.items[0];
         assert!(item.capped, "the cap was hit");
         assert_eq!(item.items, Some(4), "counting stopped at the cap");
@@ -495,7 +480,7 @@ mod tests {
         );
 
         // Exactly at the cap is not capped: every entry was seen.
-        let d = describe_with_cap(&f.guard, proposal(vec![raw(&f.grant, "many")], None), 10);
+        let d = describe_with_cap(&f.guard, proposal(vec![raw(&f.grant, "many")]), 10);
         assert!(!d.items[0].capped);
         assert_eq!(d.items[0].items, Some(10));
     }
@@ -512,7 +497,7 @@ mod tests {
             f.grant.path().join("link.txt"),
         )
         .unwrap();
-        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "link.txt")], None));
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "link.txt")]));
         assert_eq!(d.items[0].kind, TrashItemKind::Link);
         assert_eq!(d.items[0].bytes, None);
 
@@ -526,7 +511,7 @@ mod tests {
         let dir = f.grant.path().join("holder");
         std::fs::create_dir(&dir).unwrap();
         symlink(&big, dir.join("big-link")).unwrap();
-        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "holder")], None));
+        let d = describe(&f.guard, proposal(vec![raw(&f.grant, "holder")]));
         assert_eq!(d.items[0].kind, TrashItemKind::Folder);
         assert_eq!(d.items[0].items, Some(1));
         assert_eq!(d.items[0].bytes, Some(0));
@@ -538,14 +523,11 @@ mod tests {
         std::fs::write(f.outside.path().join("o.txt"), "o").unwrap();
         let d = describe(
             &f.guard,
-            proposal(
-                vec![
-                    raw(&f.grant, "nope.txt"),
-                    raw(&f.outside, "o.txt"),
-                    "relative/path.txt".into(),
-                ],
-                None,
-            ),
+            proposal(vec![
+                raw(&f.grant, "nope.txt"),
+                raw(&f.outside, "o.txt"),
+                "relative/path.txt".into(),
+            ]),
         );
         assert_eq!(d.items[0].kind, TrashItemKind::Missing);
         assert_eq!(d.items[1].kind, TrashItemKind::Outside);
@@ -620,7 +602,7 @@ mod tests {
 
         // The card reads the same plan: one row per path, folded ones
         // labelled, so the rows match the title's count.
-        let d = describe(&f.guard, proposal(raws, None));
+        let d = describe(&f.guard, proposal(raws));
         assert_eq!(
             names(&d),
             vec!["b.txt", "a.txt", "b.txt", "a.txt", "drafts", "old.md"]
@@ -711,7 +693,6 @@ mod tests {
     #[test]
     fn serde_shape_omits_what_is_absent_and_reads_it_back() {
         let d = TrashDetail {
-            reason: None,
             items: vec![TrashItem {
                 path: "/g/x".into(),
                 kind: TrashItemKind::Missing,
@@ -726,7 +707,6 @@ mod tests {
         assert_eq!(back, d);
 
         let full = TrashDetail {
-            reason: Some("why".into()),
             items: vec![TrashItem {
                 path: "/g/d".into(),
                 kind: TrashItemKind::Folder,
@@ -738,7 +718,7 @@ mod tests {
         let json = serde_json::to_string(&full).unwrap();
         assert_eq!(
             json,
-            r#"{"reason":"why","items":[{"path":"/g/d","kind":"folder","bytes":10,"items":1000,"capped":true}]}"#
+            r#"{"items":[{"path":"/g/d","kind":"folder","bytes":10,"items":1000,"capped":true}]}"#
         );
         assert_eq!(serde_json::from_str::<TrashDetail>(&json).unwrap(), full);
     }

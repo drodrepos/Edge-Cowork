@@ -30,6 +30,7 @@ import {
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { FileCards } from "./FileCards";
 import { ReplyMarkdown } from "./ReplyMarkdown";
+import { RunError } from "./RunError";
 import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
@@ -496,6 +497,11 @@ export function TaskView({
                         {item.interrupted ? (
                           <span className="ec-msg__note">Stopped</span>
                         ) : null}
+                        {item.cutShort ? (
+                          <span className="ec-msg__note">
+                            Cut short by the model’s length limit
+                          </span>
+                        ) : null}
                         {sessionId && files[item.key]?.length ? (
                           <FileCards
                             sessionId={sessionId}
@@ -609,12 +615,7 @@ export function TaskView({
                   </p>
                 ) : null}
 
-                {error ? (
-                  <p className="ec-task__error">
-                    <X size={14} strokeWidth={1.75} />
-                    {error}
-                  </p>
-                ) : null}
+                {error ? <RunError message={error} /> : null}
               </div>
             </div>
             {railShown && narrow ? (

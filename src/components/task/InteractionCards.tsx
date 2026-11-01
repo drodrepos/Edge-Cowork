@@ -20,6 +20,7 @@ import {
   confinementLine,
   describeTrashItem,
   shouldTakeFocus,
+  reasonLine,
 } from "./approvalCard";
 import "./InteractionCards.css";
 
@@ -59,6 +60,7 @@ export function ApprovalCard({
     });
     return () => cancelAnimationFrame(id);
   }, [request.requestId, focus, denying]);
+  const reason = reasonLine(request.args);
   return (
     <section
       className={`ec-card ec-card--approval${request.destructive ? " is-destructive" : ""}${escalated ? " is-escalation" : ""}`}
@@ -82,10 +84,7 @@ export function ApprovalCard({
         </p>
       ) : null}
 
-      {request.trashDetail?.reason ? (
-        // The model's own one line on why, verbatim and quoted as such.
-        <p className="ec-card__reason">“{request.trashDetail.reason}”</p>
-      ) : null}
+      {reason ? <p className="ec-card__reason">“{reason}”</p> : null}
 
       {request.tier === "shell" && !escalated ? (
         // The confinement statement is only printed because Seatbelt makes

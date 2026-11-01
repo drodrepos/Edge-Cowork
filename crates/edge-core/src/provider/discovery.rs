@@ -41,7 +41,11 @@ pub async fn list_models(base_url: &str) -> Result<Vec<String>, ProviderError> {
         .timeout(TOTAL_TIMEOUT)
         .build()?;
     let base = base_url.trim_end_matches('/');
-    let response = client.get(format!("{base}/models")).send().await?;
+    let response = client
+        .get(format!("{base}/models"))
+        .send()
+        .await
+        .map_err(|e| ProviderError::sending(e, base))?;
     let status = response.status();
     if !status.is_success() {
         return Err(ProviderError::Api {

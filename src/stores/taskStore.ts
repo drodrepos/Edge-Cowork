@@ -29,6 +29,10 @@ const ASK_USER = "ask_user";
     or refused it: the rail's checklist takes over once it is accepted. */
 export const PLAN_ROW_LABEL = "Updating the plan";
 
+/** A row with no wording from the engine, which words every call it logged:
+    a tool's own name never reaches the screen. */
+const UNLABELLED_ROW = "An action";
+
 /**
  * Accept an ask_user payload only if `AskUserArgs::parse` in the engine
  * would: 1-4 questions with text, a header of at most 12 characters, and
@@ -133,6 +137,8 @@ export interface TranscriptItem {
     note?: string;
   }[];
   interrupted?: boolean;
+  /** The provider stopped this step at the model's length limit. */
+  cutShort?: boolean;
   /** A call of this step has no result in the log — the engine's own
       reason to refuse a branch here (a card still waiting ahead of it, a
       crash before the result landed). */
@@ -706,7 +712,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       !fromLog.pendingApproval &&
       status === "awaiting_approval";
     set({
-      items: withNewerThan(toItems(entries, answered, transcript.files), get().items),
+      items: withNewerThan(toItems(entries, answered, transcript.files, transcript.labels), get().items),
       ...fromLog,
       plan: planFromLog(entries),
       ...newerChanged(transcript.changed, transcript.changedVersion),
@@ -844,7 +850,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
     const { entries, answered, waiting } = transcript;
     const pending = pendingFromLog(entries);
     const patch: Partial<TaskStore> = {
-      items: withNewerThan(toItems(entries, answered, transcript.files), get().items),
+      items: withNewerThan(toItems(entries, answered, transcript.files, transcript.labels), get().items),
       ...pending,
       interrupted: interruptedFrom(waiting, pending),
       error: null,
@@ -1518,6 +1524,7 @@ export function toItems(
   entries: SessionEntry[],
   answered: Record<string, string> = {},
   files: Record<string, CardFile[]> = {},
+  labels: Record<string, string[]> = {},
 ): TranscriptItem[] {
   // Approval requests and results are logged *after* the assistant turn that
   // announced the call, so each turn claims the entries between it and the
@@ -1538,6 +1545,7 @@ export function toItems(
   const collectTurn = (
     index: number,
     calls: { id: string; name: string }[],
+    stepLabels: string[] = [],
   ) => {
     const requests: { callId: string; tool: string; summary: string }[] = [];
     const results: {
@@ -1615,7 +1623,7 @@ export function toItems(
           ? requests[reqFor[i]].summary
           : c.name === UPDATE_PLAN
             ? PLAN_ROW_LABEL
-            : c.name,
+            : (stepLabels[i] ?? UNLABELLED_ROW),
       outcome: resFor[i] >= 0 ? results[resFor[i]] : undefined,
     }));
   };
@@ -1659,7 +1667,7 @@ export function toItems(
       case "assistant": {
         for (const item of beforeStep.get(entry.id) ?? []) items.push(item);
         const calls = entry.tool_calls ?? [];
-        const paired = collectTurn(index, calls);
+        const paired = collectTurn(index, calls, labels[entry.id]);
         const actions = calls
           .map((c, i) => ({
             callId: c.id,
@@ -1675,10 +1683,18 @@ export function toItems(
         const unsettled = paired.some((p) => p.outcome === undefined);
         const text = entry.content ?? "";
         const thinking = entry.thinking ?? "";
+        const cutShort = entry.stop === "length";
         // A turn with neither text nor calls is an interruption artefact;
         // an empty bubble would only confuse. A reply that closed its
-        // turn without words still has its file cards to show.
-        if (text || actions.length || thinking || files[entry.id]?.length) {
+        // turn without words still has its file cards to show, and one the
+        // length limit stopped still has that to say.
+        if (
+          text ||
+          actions.length ||
+          thinking ||
+          cutShort ||
+          files[entry.id]?.length
+        ) {
           items.push({
             key: entry.id,
             kind: "assistant",
@@ -1686,6 +1702,7 @@ export function toItems(
             actions: actions.length ? actions : undefined,
             ...(unsettled ? { unsettled: true } : {}),
             interrupted: entry.interrupted,
+            ...(cutShort ? { cutShort } : {}),
             ...(thinking
               ? {
                   thinking,

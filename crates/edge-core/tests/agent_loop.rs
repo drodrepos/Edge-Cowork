@@ -770,6 +770,194 @@ async fn write_parks_for_approval_then_executes_in_decision_order() {
     assert!(decision_pos < result_pos);
 }
 
+/// The live run behind this: four cards ended with "1 action" over four
+/// rows, because every answer rebuilds the runtime. The receipt counts the
+/// rows the run leaves, the declined one too.
+#[tokio::test]
+async fn receipt_counts_every_row_of_a_run_that_parked_on_several_cards() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        let write = |id: &str, name: &str| {
+            MockTurn::tool_call(
+                id,
+                "write_file",
+                &json!({"path": g.join(name).to_string_lossy(), "content": "a"}),
+            )
+        };
+        vec![
+            write("w1", "a.md"),
+            write("w2", "b.md"),
+            write("w3", "c.md"),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write them").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    for approved in [true, false] {
+        h.reload(PermissionMode::AskToMakeChanges);
+        assert_eq!(
+            h.rt.resolve_approval(None, approved, None, false)
+                .await
+                .unwrap(),
+            SessionStatus::AwaitingApproval
+        );
+    }
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+
+    let receipts: Vec<u32> = h
+        .drain_events()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TurnFinished { action_count, .. } => Some(*action_count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(receipts, [3]);
+}
+
+/// A long document cut off inside its tool call: no error, nothing written,
+/// the step logged as stopped at the length limit rather than by the user.
+#[tokio::test]
+async fn a_tool_call_the_length_limit_cut_ends_the_run_with_a_length_stop() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn {
+                chunks: vec![
+                    SseChunk::ToolCallDelta {
+                        index: Some(0),
+                        id: Some("w1".into()),
+                        name: Some("write_file".into()),
+                        args_fragment: format!(
+                            r#"{{"path":"{}","content":"The first ha"#,
+                            g.join("report.md").to_string_lossy()
+                        ),
+                    },
+                    SseChunk::FinishReason("length".into()),
+                    SseChunk::Done,
+                ],
+            },
+            MockTurn::text("It was cut off, so I'll write it in smaller pieces."),
+        ]
+    })
+    .await;
+
+    h.rt.send_message("write the report").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    assert!(
+        !h.drain_events()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Error { .. }))
+    );
+    assert!(!h.grant.path().join("report.md").exists());
+    let step = h
+        .store
+        .entries(&h.session_id)
+        .unwrap()
+        .into_iter()
+        .find_map(|e| match e {
+            SessionEntry::Assistant {
+                stop,
+                interrupted,
+                tool_calls,
+                ..
+            } => Some((stop, interrupted, tool_calls.len())),
+            _ => None,
+        });
+    assert_eq!(
+        step,
+        Some((Some(edge_core::protocol::StopReason::Length), false, 0))
+    );
+
+    // What the review found: the next request must tell the model that the
+    // limit stopped it and that the action it was writing did not run.
+    h.rt.send_message("continue").unwrap();
+    assert_eq!(h.rt.run_until_blocked().await.unwrap(), SessionStatus::Idle);
+    let requests = h.server.requests().await;
+    let next = requests.last().unwrap();
+    let replies: Vec<&str> = next["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "assistant")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert_eq!(replies, [edge_core::storage::replay::LENGTH_LIMIT_NOTE]);
+    assert!(
+        next["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains(edge_core::storage::replay::LENGTH_LIMIT_NOTE),
+        "the system prompt explains the note"
+    );
+}
+
+/// The sentence for the user reaches the card in the call's arguments, the
+/// same on the card a rebuilt runtime shows again.
+#[tokio::test]
+async fn a_card_carries_the_model_s_reason_live_and_when_shown_again() {
+    let mut h = Harness::start_scripted(PermissionMode::AskToMakeChanges, |g| {
+        vec![
+            MockTurn::tool_call(
+                "w1",
+                "write_file",
+                &json!({
+                    "path": g.join("a.md").to_string_lossy(),
+                    "content": "a",
+                    "reason": "Saving your notes",
+                }),
+            ),
+            MockTurn::text("Done."),
+        ]
+    })
+    .await;
+    let reason_on_card = |events: Vec<AgentEvent>| {
+        events.iter().find_map(|e| match e {
+            AgentEvent::PermissionRequest { args, .. } => args["reason"].as_str().map(String::from),
+            _ => None,
+        })
+    };
+
+    h.rt.send_message("save them").unwrap();
+    assert_eq!(
+        h.rt.run_until_blocked().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        reason_on_card(h.drain_events()).as_deref(),
+        Some("Saving your notes")
+    );
+
+    h.reload(PermissionMode::AskToMakeChanges);
+    assert_eq!(
+        h.rt.resume().await.unwrap(),
+        SessionStatus::AwaitingApproval
+    );
+    assert_eq!(
+        reason_on_card(h.drain_events()).as_deref(),
+        Some("Saving your notes")
+    );
+    assert_eq!(
+        h.rt.resolve_approval(None, true, None, false)
+            .await
+            .unwrap(),
+        SessionStatus::Idle
+    );
+    assert_eq!(
+        std::fs::read_to_string(h.grant.path().join("a.md")).unwrap(),
+        "a"
+    );
+}
+
 /// The app rebuilds the runtime for every IPC command, so an approval is
 /// resolved on a runtime whose run clock hasn't started yet. The action
 /// counter used to be zeroed when the loop started — erasing the approved
@@ -7656,8 +7844,7 @@ fn deletion_card(events: &[AgentEvent]) -> Option<(bool, bool, Option<TrashDetai
 }
 
 /// The delete flow end to end. The card a deletion parks on itemises what
-/// goes to the Trash — each entry's kind and size, and the model's reason
-/// — both when first shown and when re-shown by a runtime rebuilt from the
+/// goes to the Trash — each entry's kind and size — both when first shown and when re-shown by a runtime rebuilt from the
 /// log after a restart; approving moves the entries to the Trash and the
 /// model is told what went.
 #[tokio::test]
@@ -7697,10 +7884,6 @@ async fn a_deletion_card_itemises_the_trash_and_approval_moves_the_entries_there
     assert!(destructive, "a deletion card is destructive");
     assert!(!can_remember, "a deletion is never rememberable");
     let detail = detail.expect("a deletion card itemises the Trash");
-    assert_eq!(
-        detail.reason.as_deref(),
-        Some("Superseded by the new draft")
-    );
     assert_eq!(detail.items.len(), 2, "{detail:?}");
     assert_eq!(detail.items[0].kind, TrashItemKind::File);
     assert_eq!(detail.items[0].bytes, Some(10));
@@ -7786,7 +7969,7 @@ async fn a_denied_deletion_leaves_the_file_and_carries_the_users_message() {
     );
     let (destructive, _, detail) = deletion_card(&h.drain_events()).expect("a card was shown");
     assert!(destructive);
-    assert_eq!(detail.and_then(|d| d.reason).as_deref(), Some("clutter"));
+    assert!(detail.is_some());
 
     assert_eq!(
         h.rt.resolve_approval(None, false, Some("Keep it, I still need it".into()), false)

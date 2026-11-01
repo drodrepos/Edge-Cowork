@@ -872,8 +872,7 @@ impl Tool for MovePath {
     /// Trash — the same path `mutation_targets` backs up — and only when
     /// something is there: a destination that does not exist yet is not
     /// replaced, and a card listing it as "not found" under "it moves to
-    /// the Trash" read as a broken call (review of 2026-08-21). No reason:
-    /// the tool has no such argument.
+    /// the Trash" read as a broken call (review of 2026-08-21).
     fn trash_proposal(&self, args: &Value, guard: &PathGuard) -> Option<TrashProposal> {
         // Only "nothing there" drops the destination; a destination the
         // sandbox refuses stays, so the card can label it ("outside the
@@ -889,10 +888,7 @@ impl Tool for MovePath {
                 )
             })
             .collect();
-        (!paths.is_empty()).then_some(TrashProposal {
-            paths,
-            reason: None,
-        })
+        (!paths.is_empty()).then_some(TrashProposal { paths })
     }
     fn run_leaves_a_file(&self) -> bool {
         true
@@ -1062,8 +1058,7 @@ impl Tool for DeletePath {
             description: "Move files or folders to the Trash (recoverable — nothing is permanently deleted). Always requires the user's approval.".into(),
             parameters: schema(
                 json!({
-                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths to trash"},
-                    "reason": {"type": "string", "description": "One line shown to the user explaining why"}
+                    "paths": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths to trash"}
                 }),
                 &["paths"],
             ),
@@ -1097,13 +1092,7 @@ impl Tool for DeletePath {
         // Nothing proposed (malformed arguments) is nothing to itemise:
         // the card keeps its plain path list instead of showing an empty
         // one, and execute refuses the call.
-        (!paths.is_empty()).then(|| TrashProposal {
-            paths,
-            reason: opt_str(args, "reason")
-                .map(str::trim)
-                .filter(|r| !r.is_empty())
-                .map(String::from),
-        })
+        (!paths.is_empty()).then_some(TrashProposal { paths })
     }
     fn summarize(&self, args: &Value) -> String {
         let paths = self.arg_paths(args);

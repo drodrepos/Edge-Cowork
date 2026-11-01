@@ -10,7 +10,7 @@ use crate::agent::prompt::WebAccess;
 use crate::permission::RiskTier;
 use crate::protocol::ToolDef;
 use crate::search::adapters::PAGE_CHARS;
-use crate::search::{SearchError, SearchProvider, SearchQuery};
+use crate::search::{Page, SearchError, SearchHit, SearchKind, SearchProvider, SearchQuery};
 use crate::tools::fs::schema;
 
 pub const WEB_SEARCH: &str = "web_search";
@@ -37,6 +37,33 @@ impl ToolRegistry {
             self.register(Arc::new(WebFetch::new(provider)));
         }
         self
+    }
+}
+
+/// Stands in for a search provider where only the web tools' wording is
+/// wanted.
+pub(crate) struct NoSearch;
+
+#[async_trait]
+impl SearchProvider for NoSearch {
+    fn kind(&self) -> SearchKind {
+        SearchKind::Tavily
+    }
+    fn reads_pages(&self) -> bool {
+        true
+    }
+    async fn search(&self, _query: &SearchQuery) -> Result<Vec<SearchHit>, SearchError> {
+        Err(no_search())
+    }
+    async fn read(&self, _url: &str) -> Result<Page, SearchError> {
+        Err(no_search())
+    }
+}
+
+fn no_search() -> SearchError {
+    SearchError::Transport {
+        provider: "none",
+        detail: "no search provider".into(),
     }
 }
 

@@ -3,6 +3,7 @@ import {
   confinementLine,
   defaultFocus,
   describeTrashItem,
+  reasonLine,
   shouldTakeFocus,
 } from "./approvalCard";
 import type { TrashItem } from "@/ipc/types";
@@ -148,5 +149,38 @@ describe("confinementLine", () => {
       "Runs offline, reading and changing files only in Reports.",
     );
     expect(confinementLine([], true)).toBe("Runs offline.");
+  });
+});
+
+describe("the model's sentence on a card", () => {
+  it("is read from the call's arguments", () => {
+    expect(
+      reasonLine({ command: "wc -w a.md", reason: "Checking the word count" }),
+    ).toBe("Checking the word count");
+  });
+
+  it("is absent when the model gave none, or an empty one", () => {
+    for (const args of [
+      {},
+      null,
+      undefined,
+      "text",
+      { reason: "" },
+      { reason: "   " },
+      { reason: 7 },
+    ]) {
+      expect(reasonLine(args)).toBeNull();
+    }
+  });
+
+  it("stays one line however it was written", () => {
+    expect(reasonLine({ reason: "  Two\n\nlines\there " })).toBe(
+      "Two lines here",
+    );
+  });
+
+  it("is kept to a length, so it cannot crowd out the rest of the card", () => {
+    const line = reasonLine({ reason: "x".repeat(500) });
+    expect(line).toBe(`${"x".repeat(160)}…`);
   });
 });

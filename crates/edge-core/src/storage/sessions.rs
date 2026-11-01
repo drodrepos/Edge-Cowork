@@ -1881,7 +1881,6 @@ mod tests {
             escalation: None,
             target_digest: None,
             trash_detail: Some(TrashDetail {
-                reason: Some("superseded".into()),
                 items: vec![TrashItem {
                     path: "/g/old.md".into(),
                     kind: TrashItemKind::File,
@@ -1896,7 +1895,9 @@ mod tests {
         };
         let line = serde_json::to_string(&entry).unwrap();
         assert!(
-            line.contains(r#""trash_detail":{"reason":"superseded","items":[{"path":"/g/old.md","kind":"file","bytes":10}]}"#),
+            line.contains(
+                r#""trash_detail":{"items":[{"path":"/g/old.md","kind":"file","bytes":10}]}"#
+            ),
             "{line}"
         );
         let back: SessionEntry = serde_json::from_str(&line).unwrap();

@@ -336,7 +336,7 @@ pub struct SessionRuntime {
     changed: Vec<String>,
     /// How many tool results the log holds: the changed list's version.
     tool_entries: u64,
-    run_start: Option<Instant>,
+    run_started: bool,
     run_actions: u32,
     /// Model turns this run has started: with none, and no action, the
     /// run did nothing and earns no receipt (a drive that found nothing
@@ -391,7 +391,7 @@ impl SessionRuntime {
             plan: None,
             changed: Vec::new(),
             tool_entries: 0,
-            run_start: None,
+            run_started: false,
             run_actions: 0,
             run_turns: 0,
             end_logged: false,
@@ -725,13 +725,7 @@ impl SessionRuntime {
         if self.pending.is_some() {
             return Ok(RunOutcome::Ended(self.status));
         }
-        // Only the clock starts here. The action counter must NOT reset:
-        // resolve_approval executes the approved call before entering this
-        // loop, and zeroing the counter here erased that work from the
-        // "Worked for … · N actions" receipt.
-        if self.run_start.is_none() {
-            self.run_start = Some(Instant::now());
-        }
+        self.run_started = true;
         // A Stop ends the run, wherever it landed. The token is only
         // watched while a reply streams, so a Stop pressed during a tool
         // arrives here, after the tool: the run ends now instead of going
@@ -784,6 +778,11 @@ impl SessionRuntime {
     /// for the next one. Public for the host's locked finish (see
     /// [`Self::run_until_quiet`]).
     pub fn finish_run(&mut self) -> Result<SessionStatus, RuntimeError> {
+        let receipt = self
+            .store
+            .entries(&self.meta.id)
+            .ok()
+            .map(|entries| replay::run_receipt(&entries, now_ms()));
         // The end of the run is recorded in the log before anything else:
         // replay resets the blast-radius state there, and the host asks
         // whether a message was logged after it. Recorded first, a crash
@@ -819,12 +818,13 @@ impl SessionRuntime {
         // A run that started no turn and ran no action did nothing — a
         // drive that found the log already answered — and earns no
         // receipt.
-        if let Some(start) = self.run_start.take()
+        if std::mem::take(&mut self.run_started)
             && (self.run_turns > 0 || self.run_actions > 0)
+            && let Some(receipt) = receipt
         {
             self.emit(AgentEvent::TurnFinished {
-                duration_ms: start.elapsed().as_millis() as u64,
-                action_count: self.run_actions,
+                duration_ms: receipt.duration_ms,
+                action_count: receipt.rows,
             });
         }
         // The counters reset when a run ends, not when one starts, so work
@@ -871,9 +871,7 @@ impl SessionRuntime {
                     let tool = self.registry.get(&call.name);
                     self.refuse_call(
                         call,
-                        tool.as_ref()
-                            .map(|t| t.summarize(&call.arguments))
-                            .unwrap_or_else(|| call.name.clone()),
+                        self.registry.action_label(call),
                         json!({"error": {"type": "not_run", "message": format!("Not run: {} had failed the same way {REPEATS} times, so the run stopped.", stuck.tool)}}),
                         tool.as_ref().map(|t| t.tier()),
                     )?;
@@ -1036,7 +1034,7 @@ impl SessionRuntime {
                     None => {
                         self.persist_assistant(&mut streamed, &[], usage, None, true, seen.clone())?;
                         self.emit(AgentEvent::Error {
-                            message: "model stream ended unexpectedly".into(),
+                            message: crate::provider::CONNECTION_DROPPED.into(),
                             recoverable: true,
                         });
                         let _ = self.finish_run();
@@ -1721,7 +1719,7 @@ impl SessionRuntime {
             .unwrap_or(RiskTier::Write);
         let summary = tool
             .map(|t| t.summarize(&call.arguments))
-            .unwrap_or_else(|| call.name.clone());
+            .unwrap_or_else(|| crate::tools::UNKNOWN_ACTION.to_string());
         (tier, summary)
     }
 
@@ -2350,9 +2348,7 @@ impl SessionRuntime {
             // is told why and the queue carries on, exactly as it does
             // when the bookkeeping above fails.
             if let Some(message) = refusal {
-                let summary = tool
-                    .as_ref()
-                    .map_or_else(|| call.name.clone(), |t| t.summarize(&call.arguments));
+                let summary = self.registry.action_label(&call);
                 let tier = tool.as_ref().map(|t| t.tier());
                 self.refuse_call(
                     &call,
@@ -2702,7 +2698,7 @@ fn repeated_failure(entries: &[SessionEntry]) -> Option<Stuck> {
                 let args = arguments.get(call_id.as_str()).copied();
                 let count = match counts
                     .iter_mut()
-                    .find(|(tool, a, e, _)| tool == name && *a == args && *e == error)
+                    .find(|(tool, a, e, _)| tool == name && same_request(*a, args) && *e == error)
                 {
                     Some(found) => {
                         found.3 += 1;
@@ -2729,6 +2725,21 @@ fn repeated_failure(entries: &[SessionEntry]) -> Option<Stuck> {
         }
     }
     None
+}
+
+/// Whether two calls ask for the same thing. The sentence for the user is
+/// not part of the request: a model rewording it is still repeating itself.
+fn same_request(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let bare = |v: Option<&Value>| {
+        v.map(|v| {
+            let mut v = v.clone();
+            if let Some(args) = v.as_object_mut() {
+                args.remove(crate::tools::REASON);
+            }
+            v
+        })
+    };
+    bare(a) == bare(b)
 }
 
 /// The first reason a tool's error gives, without the call-again
@@ -2934,6 +2945,52 @@ mod repeated_failure_tests {
 
     fn edit(table: i64) -> [SessionEntry; 2] {
         call("edit_docx", json!({"table": table}), ERR, "no table 0")
+    }
+
+    #[test]
+    fn rewording_the_sentence_for_the_user_does_not_make_a_new_call() {
+        let attempt = |reason: &str| {
+            call(
+                "edit_docx",
+                json!({"table": 0, "reason": reason}),
+                ERR,
+                "no table 0",
+            )
+        };
+        let reworded = log(vec![
+            attempt("Fixing the table"),
+            attempt("Correcting the table"),
+            attempt("Trying the table again"),
+        ]);
+        assert_eq!(
+            repeated_failure(&reworded),
+            Some(Stuck {
+                tool: "edit_docx".into(),
+                message: "no table 0".into(),
+            })
+        );
+        // Asking for something else is still a different call.
+        let different = log(vec![
+            call(
+                "edit_docx",
+                json!({"table": 0, "reason": "a"}),
+                ERR,
+                "no table 0",
+            ),
+            call(
+                "edit_docx",
+                json!({"table": 1, "reason": "a"}),
+                ERR,
+                "no table 0",
+            ),
+            call(
+                "edit_docx",
+                json!({"table": 2, "reason": "a"}),
+                ERR,
+                "no table 0",
+            ),
+        ]);
+        assert_eq!(repeated_failure(&different), None);
     }
 
     #[test]

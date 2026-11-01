@@ -59,6 +59,7 @@ const transcript = (
 ): Transcript => ({
   entries: entries as SessionEntry[],
   answered,
+  labels: {},
   waiting: waitingIn(entries),
   changed,
   changedVersion,
@@ -278,7 +279,8 @@ describe("toItems", () => {
     // A model can announce the same id twice in a single turn. Keyed by id,
     // both rows read the last result — a finished read flipping red seconds
     // later when a write failed.
-    const items = toItems([
+    const items = toItems(
+    [
       {
         t: "assistant",
         id: "a1",
@@ -303,7 +305,8 @@ describe("toItems", () => {
   it("gives a gated call's summary to that call, not an earlier namesake", () => {
     // Only some calls are gated. Matching a summary by id alone let the
     // completed ungated read wear the label written for the gated write.
-    const items = toItems([
+    const items = toItems(
+    [
       {
         t: "assistant",
         id: "a1",
@@ -318,11 +321,60 @@ describe("toItems", () => {
       },
       toolResult("c1", "read_file"),
       approvalRequest("r1", "c1", "Write report.md"),
-    ]);
+    ],
+    {},
+    {},
+    { a1: ["Read a.md", "Write something else"] },
+    );
 
     const actions = items[0].actions ?? [];
-    expect(actions[0].summary).toBe("read_file");
+    expect(actions[0].summary).toBe("Read a.md");
     expect(actions[1].summary).toBe("Write report.md");
+  });
+
+  it("never shows a tool's own name on a row", () => {
+    const log: SessionEntry[] = [
+      {
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        tool_calls: [
+          { id: "c1", name: "list_dir", arguments: { path: "/g/reports" } },
+        ],
+        model: "m",
+        interrupted: false,
+      },
+      toolResult("c1", "list_dir"),
+    ];
+    const worded = toItems(log, {}, {}, { a1: ["List reports"] });
+    expect(worded[0].actions?.[0].summary).toBe("List reports");
+    const unworded = toItems(log);
+    expect(unworded[0].actions?.[0].summary).not.toContain("list_dir");
+  });
+
+  it("says when the length limit stopped a reply", () => {
+    const step = (over: Partial<Extract<SessionEntry, { t: "assistant" }>>) =>
+      ({
+        t: "assistant",
+        id: "a1",
+        ts: 2,
+        content: null,
+        model: "m",
+        interrupted: false,
+        ...over,
+      }) as SessionEntry;
+    expect(
+      toItems([step({ content: "The first half", stop: "length" })])[0].cutShort,
+    ).toBe(true);
+    expect(
+      toItems([step({ thinking: "Hmm", stop: "length" })])[0].cutShort,
+    ).toBe(true);
+    // Nothing said and nothing thought: the line is all there is to show.
+    expect(toItems([step({ stop: "length" })])[0].cutShort).toBe(true);
+    expect(toItems([step({ content: "Done", stop: "end_turn" })])[0].cutShort).toBe(
+      undefined,
+    );
   });
 
   it("names every tool error, not just the sandbox one", () => {
@@ -1665,7 +1717,6 @@ describe("open", () => {
           summary: "Move 2 items to Trash",
           risk: "delete",
           trash_detail: {
-            reason: "stale",
             items: [
               { path: "/g/old.md", kind: "file", bytes: 10 },
               { path: "/g/drafts", kind: "folder", bytes: 5, items: 2 },
@@ -1682,7 +1733,6 @@ describe("open", () => {
     // The restored card shows what the live one did: the itemised Trash
     // list the engine logged when it made the card, and the call's own
     // arguments as the turn announced them.
-    expect(pending?.trashDetail?.reason).toBe("stale");
     expect(pending?.trashDetail?.items.map((i) => i.kind)).toEqual([
       "file",
       "folder",

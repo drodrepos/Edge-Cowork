@@ -355,6 +355,66 @@ fn final_error(events: &[ProviderEvent]) -> Option<&str> {
     }
 }
 
+/// The review's reproduction: a model writing a long report through a tool
+/// hits its limit inside the call's arguments. That is a length stop, not an
+/// error, and nothing of the half-written call can run.
+#[tokio::test]
+async fn a_call_the_length_limit_cut_is_a_length_stop_with_nothing_to_run() {
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![
+            SseChunk::Text("Writing it now.".into()),
+            SseChunk::ToolCallDelta {
+                index: Some(0),
+                id: Some("w1".into()),
+                name: Some("write_file".into()),
+                args_fragment: r#"{"path":"/g/report.md","content":"The first ha"#.into(),
+            },
+            SseChunk::FinishReason("length".into()),
+            SseChunk::Done,
+        ],
+    }])
+    .await;
+    let events = collect(&server).await;
+    assert_eq!(final_error(&events), None);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallReady(_)))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(ProviderEvent::Done(StopReason::Length))
+    ));
+}
+
+/// The same broken call with no length limit behind it is a real failure,
+/// said in a sentence, with a bounded detail beneath.
+#[tokio::test]
+async fn a_call_the_app_cannot_read_is_said_plainly_and_kept_to_a_length() {
+    let long = "x".repeat(36_000);
+    let server = MockServer::start(vec![MockTurn {
+        chunks: vec![
+            SseChunk::ToolCallDelta {
+                index: Some(0),
+                id: Some("w1".into()),
+                name: Some("write_file".into()),
+                args_fragment: format!(r#"{{"content":"{long}"#),
+            },
+            SseChunk::FinishReason("tool_calls".into()),
+            SseChunk::Done,
+        ],
+    }])
+    .await;
+    let events = collect(&server).await;
+    let error = final_error(&events).expect("an error");
+    let (sentence, detail) = error.split_once('\n').expect("a detail");
+    assert_eq!(
+        sentence,
+        "The model sent an action the app couldn't read. Try asking again."
+    );
+    assert!(detail.chars().count() <= 401, "{}", detail.chars().count());
+}
+
 /// Live run of the PDF tools, 2026-09-30: replies cut off within a second,
 /// empty, over and over in one task, and all anyone saw was "stream ended
 /// unexpectedly". A provider that stops a reply sends its reason inside
@@ -378,7 +438,7 @@ async fn an_error_the_provider_sends_inside_the_stream_is_shown_in_its_words() {
     assert_eq!(
         final_error(&events),
         Some(
-            "the provider stopped the reply: Provider returned error (code 400): messages: an assistant message must not be empty"
+            "The provider stopped the reply: Provider returned error (code 400): messages: an assistant message must not be empty"
         )
     );
 }
@@ -409,13 +469,13 @@ async fn an_error_given_as_plain_text_or_beside_a_finish_is_shown_too() {
     let first = collect(&server).await;
     assert_eq!(
         final_error(&first),
-        Some("the provider stopped the reply: Rate limit exceeded")
+        Some("The provider stopped the reply: Rate limit exceeded")
     );
     let second = collect(&server).await;
     assert_eq!(joined_text(&second), "partial");
     assert_eq!(
         final_error(&second),
-        Some("the provider stopped the reply: Upstream timed out (code timeout)")
+        Some("The provider stopped the reply: Upstream timed out (code timeout)")
     );
 }
 
@@ -428,6 +488,6 @@ async fn a_finish_marked_error_with_no_reason_still_ends_as_an_error() {
     let events = collect(&server).await;
     assert_eq!(
         final_error(&events),
-        Some("the provider stopped the reply and gave no reason")
+        Some("The provider stopped the reply and gave no reason.")
     );
 }

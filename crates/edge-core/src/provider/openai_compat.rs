@@ -154,41 +154,11 @@ struct StreamChunk {
     error: Option<serde_json::Value>,
 }
 
-/// The provider's own account of a stopped reply: its message, its code,
-/// and the upstream detail some providers attach, cut to a readable
-/// length.
 fn stopped_reply(error: Option<&serde_json::Value>) -> String {
-    const MAX: usize = 400;
-    let text = |v: Option<&serde_json::Value>| -> Option<String> {
-        match v? {
-            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-            serde_json::Value::Null | serde_json::Value::String(_) => None,
-            other => Some(other.to_string()),
-        }
-    };
-    let said = match error {
-        Some(serde_json::Value::Object(e)) => {
-            let mut said = text(e.get("message")).unwrap_or_default();
-            if let Some(code) = text(e.get("code")) {
-                said = format!("{said} (code {code})").trim().to_string();
-            }
-            if let Some(raw) = text(e.get("metadata").and_then(|m| m.get("raw"))) {
-                said = format!("{said}: {raw}");
-            }
-            said
-        }
-        other => text(other).unwrap_or_default(),
-    };
-    if said.is_empty() {
-        return "the provider stopped the reply and gave no reason".into();
+    match error.and_then(super::provider_said) {
+        Some(said) => format!("The provider stopped the reply: {said}"),
+        None => "The provider stopped the reply and gave no reason.".into(),
     }
-    let short: String = said.chars().take(MAX).collect();
-    let ellipsis = if said.chars().count() > MAX {
-        "…"
-    } else {
-        ""
-    };
-    format!("the provider stopped the reply: {short}{ellipsis}")
 }
 
 #[derive(Debug, Deserialize)]
@@ -276,8 +246,14 @@ impl<S> Decode<S> {
                         self.out.push_back(ProviderEvent::ToolCallReady(c));
                     }
                 }
+                // The length limit cut a call short: nothing in the step can
+                // run, and the stop below says why.
+                Err(_) if self.finish_reason.as_deref() == Some("length") => {}
                 Err(e) => {
-                    self.out.push_back(ProviderEvent::Error(e));
+                    self.out.push_back(ProviderEvent::Error(format!(
+                        "The model sent an action the app couldn't read. Try asking again.\n{}",
+                        super::capped(&e)
+                    )));
                     self.terminated = true;
                     return;
                 }
@@ -388,11 +364,15 @@ impl Provider for OpenAiCompat {
         if let Some(key) = &self.api_key {
             request = request.bearer_auth(key);
         }
-        let response = request.send().await?;
+        let response = request
+            .send()
+            .await
+            .map_err(|e| ProviderError::sending(e, &self.base_url))?;
         let status = response.status();
         if !status.is_success() {
             let body = response.text().await.unwrap_or_default();
             return Err(match status.as_u16() {
+                404 => ProviderError::NoSuchModel { body },
                 status @ (401 | 403) => ProviderError::Refused {
                     status,
                     key_sent: self.api_key.is_some(),
@@ -426,7 +406,8 @@ impl Provider for OpenAiCompat {
                     Some(Err(e)) => {
                         st.flush_content();
                         st.out.push_back(ProviderEvent::Error(format!(
-                            "stream transport error: {e}"
+                            "{}\n{e}",
+                            super::CONNECTION_DROPPED
                         )));
                         st.terminated = true;
                     }
@@ -438,9 +419,8 @@ impl Provider for OpenAiCompat {
                             st.conclude();
                         } else {
                             st.flush_content();
-                            st.out.push_back(ProviderEvent::Error(
-                                "stream ended unexpectedly (no finish_reason, no [DONE])".into(),
-                            ));
+                            st.out
+                                .push_back(ProviderEvent::Error(super::CONNECTION_DROPPED.into()));
                             st.terminated = true;
                         }
                     }
