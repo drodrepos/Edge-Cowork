@@ -49,6 +49,7 @@ const COMMANDS: &[&str] = &[
     "delete_model_config",
     "set_active_model",
     "set_model_api_key",
+    "check_tool_use",
     "add_search_provider",
     "set_search_api_key",
     "delete_search_provider",

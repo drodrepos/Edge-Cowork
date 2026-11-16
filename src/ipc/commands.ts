@@ -271,6 +271,10 @@ export const setActiveModel = (configId: string) =>
 export const setModelApiKey = (configId: string, apiKey: string | null) =>
   invoke<AppSettings>("set_model_api_key", { configId, apiKey });
 
+/** Rejects with the reason when the check could not tell. */
+export const checkToolUse = (configId: string) =>
+  invoke<AppSettings>("check_tool_use", { configId });
+
 // -- web search
 
 export const addSearchProvider = (kind: SearchKind, apiKey: string) =>

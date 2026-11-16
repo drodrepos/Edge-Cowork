@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   BookOpen,
+  Check,
   Cloud,
   Folder,
   Globe,
@@ -162,6 +163,9 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
   const deleteModel = useAppStore((s) => s.deleteModel);
   const setActiveModel = useAppStore((s) => s.setActiveModel);
   const setModelApiKey = useAppStore((s) => s.setModelApiKey);
+  const checkToolUse = useAppStore((s) => s.checkToolUse);
+  const checkingModels = useAppStore((s) => s.checkingModels);
+  const checkProblems = useAppStore((s) => s.checkProblems);
 
   const [found, setFound] = useState<DiscoveredEndpoint[] | null>(null);
   const [scanning, setScanning] = useState(false);
@@ -184,8 +188,9 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
   };
 
   const addLocal = async (endpoint: DiscoveredEndpoint, modelId: string) => {
+    const id = crypto.randomUUID();
     await saveModel({
-      id: crypto.randomUUID(),
+      id,
       label: modelId,
       kind: "local",
       base_url: endpoint.base_url,
@@ -194,7 +199,9 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
       temperature: 0.7,
       searches_web: false,
       thinking: "default",
+      tool_use: "not_checked",
     });
+    void checkToolUse(id);
   };
 
   const choose = async (configId: string) => {
@@ -220,6 +227,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
       temperature: 0.7,
       searches_web: false,
       thinking: "default",
+      tool_use: "not_checked",
     });
 
   return (
@@ -260,16 +268,30 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
           <span className="ec-settings__foundurl mono">
             {endpoint.base_url}
           </span>
-          {endpoint.model_ids.map((id) => (
-            <button
-              key={id}
-              className="ec-settings__founditem"
-              onClick={() => void addLocal(endpoint, id)}
-            >
-              <Plus size={13} strokeWidth={1.75} />
-              {id}
-            </button>
-          ))}
+          {endpoint.model_ids.map((id) => {
+            const added = configs.some(
+              (c) => c.base_url === endpoint.base_url && c.model === id,
+            );
+            return (
+              <button
+                key={id}
+                className="ec-settings__founditem"
+                disabled={added}
+                aria-label={added ? `${id}, added` : `Add ${id}`}
+                onClick={() => void addLocal(endpoint, id)}
+              >
+                {added ? (
+                  <Check size={13} strokeWidth={1.75} />
+                ) : (
+                  <Plus size={13} strokeWidth={1.75} />
+                )}
+                {id}
+                {added ? (
+                  <span className="ec-settings__founditem-added">Added</span>
+                ) : null}
+              </button>
+            );
+          })}
         </div>
       ))}
 
@@ -288,17 +310,34 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
                     <Monitor size={14} strokeWidth={1.75} />
                   )}
                 </span>
-                <span className="ec-model__text">
+                <div className="ec-model__text">
                   <span className="ec-model__label">{config.label}</span>
                   <span className="ec-model__sub">
                     {config.kind === "cloud" ? "Cloud" : "On this Mac"} ·{" "}
                     {config.model}
                   </span>
-                </span>
+                  <CheckStatus
+                    toolUse={config.tool_use}
+                    checking={checkingModels.includes(config.id)}
+                    problem={checkProblems[config.id]}
+                  />
+                </div>
               </div>
+              {config.tool_use === "works" &&
+              !(config.id in checkProblems) ? null : (
+                <Button
+                  aria-label={`Check whether ${config.label} can use the app's tools`}
+                  disabled={
+                    editing !== null || checkingModels.includes(config.id)
+                  }
+                  onClick={() => void checkToolUse(config.id)}
+                >
+                  {config.tool_use === "not_checked" ? "Check" : "Check again"}
+                </Button>
+              )}
               {settings?.active_model_id === config.id ? (
                 <span className="ec-model__active">In use</span>
-              ) : (
+              ) : config.tool_use === "unsupported" ? null : (
                 <Button
                   aria-label={`Select ${config.label}`}
                   disabled={editing !== null}
@@ -359,15 +398,81 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
           config={editing}
           onCancel={() => setEditing(null)}
           onSave={async (config, apiKey) => {
+            const before = configs.find((c) => c.id === config.id);
             await saveModel(config);
             if (apiKey !== undefined) await setModelApiKey(config.id, apiKey);
             setEditing(null);
+            const saved = useAppStore
+              .getState()
+              .settings?.model_configs.find((c) => c.id === config.id);
+            if (
+              saved &&
+              (!before ||
+                apiKey !== undefined ||
+                before.base_url !== saved.base_url ||
+                before.model !== saved.model)
+            ) {
+              void checkToolUse(config.id);
+            }
           }}
         />
       ) : null}
     </>
   );
 }
+
+/** A model's tool-use line. A check that could not tell is shown beneath
+    the stored result, which still decides whether the model can be
+    chosen. */
+function CheckStatus({
+  toolUse,
+  checking,
+  problem,
+}: {
+  toolUse: ModelConfig["tool_use"];
+  checking: boolean;
+  problem: string | undefined;
+}) {
+  if (checking) {
+    return (
+      <span className="ec-model__sub ec-model__sub--wrap">
+        Checking… this can take a minute while the model loads.
+      </span>
+    );
+  }
+  const lineEnd = problem?.indexOf("\n") ?? -1;
+  const sentence = lineEnd < 0 ? problem : problem?.slice(0, lineEnd);
+  const detail = lineEnd < 0 ? "" : problem?.slice(lineEnd + 1).trim();
+  return (
+    <>
+      {problem !== undefined && toolUse === "not_checked" ? null : (
+        <span className="ec-model__sub ec-model__sub--wrap">
+          {TOOL_USE_LINE[toolUse]}
+        </span>
+      )}
+      {problem === undefined ? null : (
+        <span className="ec-model__sub ec-model__sub--wrap">
+          Couldn't check: {sentence}
+        </span>
+      )}
+      {detail ? (
+        <details className="ec-model__details">
+          <summary>Details</summary>
+          <pre className="selectable">{detail}</pre>
+        </details>
+      ) : null}
+    </>
+  );
+}
+
+const TOOL_USE_LINE: Record<ModelConfig["tool_use"], string> = {
+  not_checked: "Not checked yet",
+  works: "Can use the app's tools",
+  answers_in_text:
+    "Couldn't use the app's tools in a test, so it may only be able to chat.",
+  unsupported:
+    "This model does not support tools, so it cannot be used with this app",
+};
 
 function ModelEditor({
   config,
@@ -561,6 +666,12 @@ function ModelEditor({
           {saving ? "Saving…" : "Save"}
         </Button>
       </div>
+      {local ? null : (
+        <p className="ec-settings__note ec-editor__after-save">
+          When the Base URL, Model or API key changes, saving sends one short
+          test request to check whether this model can use the app's tools.
+        </p>
+      )}
     </div>
   );
 }

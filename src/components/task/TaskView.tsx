@@ -465,7 +465,7 @@ export function TaskView({
                         className="ec-task__setup"
                         onClick={onOpenSettings}
                       >
-                        Add a model in Settings to get started
+                        Choose or add a model in Settings to get started
                       </button>
                     )}
                   </EmptyState>

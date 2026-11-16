@@ -17,6 +17,7 @@ const model = (searches_web: boolean): ModelConfig => ({
   temperature: 0.7,
   thinking: "default",
   searches_web,
+  tool_use: "not_checked",
 });
 
 const providers: SearchProviderConfig[] = [

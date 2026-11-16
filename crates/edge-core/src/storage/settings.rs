@@ -35,6 +35,20 @@ pub enum ModelKind {
     Cloud,
 }
 
+/// What the last tool-use check found for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub enum ToolUse {
+    #[default]
+    NotChecked,
+    Works,
+    /// The model answered in text instead of calling the tool.
+    AnswersInText,
+    /// The server refused a request that listed tools.
+    Unsupported,
+}
+
 /// How hard the model thinks before it answers, for endpoints that take
 /// an effort word. `Default` sends nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, ts_rs::TS)]
@@ -89,11 +103,24 @@ pub struct ModelConfig {
     pub searches_web: bool,
     #[serde(default)]
     pub thinking: Thinking,
+    /// Written only by the tool-use check; a save keeps the stored value.
+    #[serde(default)]
+    pub tool_use: ToolUse,
 }
 
 fn default_temperature() -> f64 {
     0.7
 }
+
+/// Said when a task starts with no model chosen: none set up, none that
+/// can be chosen, or one to choose.
+pub const NO_MODEL_SET_UP: &str = "No model is set up yet. Add one in Settings › Models.";
+pub const NO_MODEL_CHOSEN: &str = "No model is selected. Choose one in Settings › Models.";
+pub const NO_MODEL_USABLE: &str =
+    "None of your models can use the app's tools. Add one that can in Settings › Models.";
+
+/// Said when a model whose server refused the app's tools is chosen or run.
+pub const NO_TOOLS: &str = "This model does not support tools, so it cannot be used with this app. Choose another in Settings › Models.";
 
 /// Refused when a model marked "On this Mac" is given another address.
 pub const NOT_THIS_MAC: &str = "A model on this Mac needs this Mac's own address, such as http://127.0.0.1:8080/v1. For a server on another computer, use Add a cloud model.";
@@ -145,6 +172,7 @@ impl ModelConfig {
             temperature: default_temperature(),
             searches_web: false,
             thinking: Thinking::Default,
+            tool_use: ToolUse::NotChecked,
         }
     }
 }
@@ -215,6 +243,33 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    /// Make `id` the model new requests use. A model whose server refused
+    /// the app's tools is refused.
+    pub fn select_model(&mut self, id: &str) -> Result<(), &'static str> {
+        if self
+            .model(id)
+            .is_some_and(|m| m.tool_use == ToolUse::Unsupported)
+        {
+            return Err(NO_TOOLS);
+        }
+        self.active_model_id = Some(id.to_string());
+        Ok(())
+    }
+
+    pub fn no_model_reason(&self) -> &'static str {
+        if self.model_configs.is_empty() {
+            NO_MODEL_SET_UP
+        } else if self
+            .model_configs
+            .iter()
+            .all(|m| m.tool_use == ToolUse::Unsupported)
+        {
+            NO_MODEL_USABLE
+        } else {
+            NO_MODEL_CHOSEN
+        }
+    }
+
     pub fn active_model(&self) -> Option<&ModelConfig> {
         let id = self.active_model_id.as_deref()?;
         self.model_configs.iter().find(|m| m.id == id)
@@ -228,21 +283,58 @@ impl AppSettings {
     pub fn upsert_model(&mut self, mut config: ModelConfig) {
         config.tidy();
         match self.model_configs.iter_mut().find(|m| m.id == config.id) {
-            Some(existing) => *existing = config,
+            Some(existing) => {
+                config.tool_use =
+                    if existing.base_url == config.base_url && existing.model == config.model {
+                        existing.tool_use
+                    } else {
+                        ToolUse::NotChecked
+                    };
+                *existing = config;
+            }
             None => {
-                if self.active_model_id.is_none() {
-                    self.active_model_id = Some(config.id.clone());
-                }
+                config.tool_use = ToolUse::NotChecked;
                 self.model_configs.push(config);
             }
         }
     }
 
-    /// Remove a config, clearing the active selection if it pointed there.
+    /// Store a check's result, unless the model is gone or its address or
+    /// model name changed while the check ran. True when stored.
+    pub fn record_tool_use(
+        &mut self,
+        id: &str,
+        base_url: &str,
+        model: &str,
+        result: ToolUse,
+    ) -> bool {
+        match self
+            .model_configs
+            .iter_mut()
+            .find(|m| m.id == id && m.base_url == base_url && m.model == model)
+        {
+            Some(config) => {
+                config.tool_use = result;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A new key means the last check no longer speaks for the model.
+    pub fn key_changed(&mut self, id: &str, has_api_key: bool) {
+        if let Some(config) = self.model_configs.iter_mut().find(|m| m.id == id) {
+            config.has_api_key = has_api_key;
+            config.tool_use = ToolUse::NotChecked;
+        }
+    }
+
+    /// Remove a config. If it was the one in use, none is chosen in its
+    /// place: the user picks the next, since a cloud model costs money.
     pub fn remove_model(&mut self, id: &str) {
         self.model_configs.retain(|m| m.id != id);
         if self.active_model_id.as_deref() == Some(id) {
-            self.active_model_id = self.model_configs.first().map(|m| m.id.clone());
+            self.active_model_id = None;
         }
     }
 
@@ -312,19 +404,21 @@ mod tests {
 
         let back = load(&root).unwrap();
         assert_eq!(back, settings);
-        // First model added becomes active.
-        assert_eq!(back.active_model_id, Some(back.model_configs[0].id.clone()));
+        // Adding a model never chooses it: the user does, since a cloud
+        // model costs money and a model's check may not have run yet.
+        assert_eq!(back.active_model_id, None);
     }
 
     #[test]
-    fn upsert_updates_in_place_and_remove_reassigns_active() {
+    fn upsert_updates_in_place_and_removing_the_model_in_use_leaves_none_chosen() {
         let mut s = AppSettings::default();
         let mut a = ModelConfig::new_local("A", "http://a/v1", "a");
         let b = ModelConfig::new_local("B", "http://b/v1", "b");
         s.upsert_model(a.clone());
         s.upsert_model(b.clone());
         assert_eq!(s.model_configs.len(), 2);
-        assert_eq!(s.active_model_id, Some(a.id.clone()));
+        assert_eq!(s.active_model_id, None);
+        s.select_model(&a.id).unwrap();
 
         a.label = "A renamed".into();
         s.upsert_model(a.clone());
@@ -332,14 +426,43 @@ mod tests {
         assert_eq!(s.model(&a.id).unwrap().label, "A renamed");
         assert_eq!(s.model_configs[0].id, a.id, "order preserved");
 
+        s.select_model(&b.id).unwrap();
         s.remove_model(&a.id);
         assert_eq!(
             s.active_model_id.as_deref(),
             Some(b.id.as_str()),
-            "active moves to a surviving model"
+            "removing another model leaves the choice alone"
         );
+        // The user found the app choosing a paid cloud model on its own.
         s.remove_model(&b.id);
         assert_eq!(s.active_model_id, None);
+        s.upsert_model(a.clone());
+        s.select_model(&a.id).unwrap();
+        s.upsert_model(b.clone());
+        s.remove_model(&a.id);
+        assert_eq!(s.active_model_id, None);
+    }
+
+    #[test]
+    fn a_run_with_no_model_chosen_says_whether_to_add_or_to_choose_one() {
+        let mut s = AppSettings::default();
+        assert_eq!(s.no_model_reason(), NO_MODEL_SET_UP);
+        let small = ModelConfig::new_local("A", "http://a/v1", "a");
+        s.upsert_model(small.clone());
+        assert_eq!(s.no_model_reason(), NO_MODEL_CHOSEN);
+
+        // The review's reproduction: a new user's only model refuses tools,
+        // so Settings offers nothing to choose.
+        s.record_tool_use(
+            &small.id,
+            &small.base_url,
+            &small.model,
+            ToolUse::Unsupported,
+        );
+        assert_eq!(s.no_model_reason(), NO_MODEL_USABLE);
+
+        s.upsert_model(ModelConfig::new_local("B", "http://b/v1", "b"));
+        assert_eq!(s.no_model_reason(), NO_MODEL_CHOSEN);
     }
 
     #[test]
@@ -347,8 +470,94 @@ mod tests {
         let raw = r#"{"id":"m1","label":"L","kind":"local","base_url":"http://a/v1","model":"a"}"#;
         let config: ModelConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(config.thinking, Thinking::Default);
+        assert_eq!(config.tool_use, ToolUse::NotChecked);
         let back = serde_json::to_value(&config).unwrap();
         assert_eq!(back["thinking"], "default");
+        assert_eq!(back["tool_use"], "not_checked");
+    }
+
+    /// The editor sends the whole model on Save, so a form opened before a
+    /// check finished carries an old result; the stored one must win.
+    #[test]
+    fn a_save_keeps_the_stored_check_unless_the_address_or_model_changes() {
+        let mut s = AppSettings::default();
+        let config = ModelConfig::new_local("L", "http://127.0.0.1:11434/v1", "m");
+        let id = config.id.clone();
+        let mut sent = config.clone();
+        sent.tool_use = ToolUse::Works;
+        s.upsert_model(sent);
+        assert_eq!(s.model_configs[0].tool_use, ToolUse::NotChecked);
+
+        let form = s.model_configs[0].clone();
+        assert!(s.record_tool_use(&id, &form.base_url, &form.model, ToolUse::Works));
+
+        let mut renamed = form.clone();
+        renamed.label = "Renamed".into();
+        renamed.temperature = 0.2;
+        renamed.thinking = Thinking::High;
+        s.upsert_model(renamed);
+        assert_eq!(s.model_configs[0].tool_use, ToolUse::Works);
+
+        let mut other_model = form.clone();
+        other_model.model = "m2".into();
+        s.upsert_model(other_model);
+        assert_eq!(s.model_configs[0].tool_use, ToolUse::NotChecked);
+
+        assert!(s.record_tool_use(&id, "http://127.0.0.1:11434/v1", "m2", ToolUse::Unsupported));
+        let mut other_port = s.model_configs[0].clone();
+        other_port.base_url = "http://127.0.0.1:1234/v1".into();
+        s.upsert_model(other_port);
+        assert_eq!(s.model_configs[0].tool_use, ToolUse::NotChecked);
+
+        assert!(s.record_tool_use(&id, "http://127.0.0.1:1234/v1", "m2", ToolUse::Works));
+        s.key_changed(&id, true);
+        assert!(s.model_configs[0].has_api_key);
+        assert_eq!(s.model_configs[0].tool_use, ToolUse::NotChecked);
+    }
+
+    #[test]
+    fn a_model_whose_server_refused_tools_cannot_be_chosen_until_a_check_passes() {
+        let mut s = AppSettings::default();
+        let first = ModelConfig::new_local("A", "http://127.0.0.1:11434/v1", "a");
+        let small = ModelConfig::new_local("B", "http://127.0.0.1:11434/v1", "b");
+        s.upsert_model(first.clone());
+        s.upsert_model(small.clone());
+        s.select_model(&first.id).unwrap();
+        s.record_tool_use(
+            &small.id,
+            &small.base_url,
+            &small.model,
+            ToolUse::Unsupported,
+        );
+        assert_eq!(s.select_model(&small.id), Err(NO_TOOLS));
+        assert_eq!(s.active_model_id.as_deref(), Some(first.id.as_str()));
+
+        s.record_tool_use(
+            &small.id,
+            &small.base_url,
+            &small.model,
+            ToolUse::AnswersInText,
+        );
+        assert_eq!(s.select_model(&small.id), Ok(()));
+        assert_eq!(s.active_model_id.as_deref(), Some(small.id.as_str()));
+    }
+
+    #[test]
+    fn a_check_that_finishes_after_an_edit_or_a_removal_stores_nothing() {
+        let mut s = AppSettings::default();
+        let config = ModelConfig::new_local("L", "http://127.0.0.1:11434/v1", "m");
+        let id = config.id.clone();
+        s.upsert_model(config.clone());
+
+        let mut edited = config.clone();
+        edited.model = "m2".into();
+        s.upsert_model(edited);
+        assert!(!s.record_tool_use(&id, "http://127.0.0.1:11434/v1", "m", ToolUse::Works));
+        assert_eq!(s.model_configs[0].tool_use, ToolUse::NotChecked);
+
+        s.remove_model(&id);
+        assert!(!s.record_tool_use(&id, "http://127.0.0.1:11434/v1", "m2", ToolUse::Works));
+        assert!(s.model_configs.is_empty());
     }
 
     #[test]

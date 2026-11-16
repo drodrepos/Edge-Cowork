@@ -15,7 +15,9 @@ use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::protocol::{ChatMessage, ChatRequest, ProviderEvent, Role, StopReason, Usage};
+use crate::protocol::{
+    ChatMessage, ChatRequest, ProviderEvent, Role, StopReason, StreamFailure, Usage,
+};
 use crate::provider::accumulator::{DeltaToolCall, ToolCallAccumulator};
 use crate::provider::think_tags::{Piece, ThinkTags};
 use crate::provider::{EventStream, Provider, ProviderError};
@@ -154,13 +156,6 @@ struct StreamChunk {
     error: Option<serde_json::Value>,
 }
 
-fn stopped_reply(error: Option<&serde_json::Value>) -> String {
-    match error.and_then(super::provider_said) {
-        Some(said) => format!("The provider stopped the reply: {said}"),
-        None => "The provider stopped the reply and gave no reason.".into(),
-    }
-}
-
 #[derive(Debug, Deserialize)]
 struct WireChoice {
     #[serde(default)]
@@ -250,10 +245,10 @@ impl<S> Decode<S> {
                 // run, and the stop below says why.
                 Err(_) if self.finish_reason.as_deref() == Some("length") => {}
                 Err(e) => {
-                    self.out.push_back(ProviderEvent::Error(format!(
-                        "The model sent an action the app couldn't read. Try asking again.\n{}",
-                        super::capped(&e)
-                    )));
+                    self.out
+                        .push_back(ProviderEvent::Error(StreamFailure::UnreadableCall {
+                            detail: super::capped(&e),
+                        }));
                     self.terminated = true;
                     return;
                 }
@@ -293,7 +288,9 @@ impl<S> Decode<S> {
         if chunk.error.is_some() || finished_in_error {
             self.flush_content();
             self.out
-                .push_back(ProviderEvent::Error(stopped_reply(chunk.error.as_ref())));
+                .push_back(ProviderEvent::Error(StreamFailure::Stopped {
+                    said: chunk.error.as_ref().and_then(super::provider_said),
+                }));
             self.terminated = true;
             return;
         }
@@ -405,10 +402,10 @@ impl Provider for OpenAiCompat {
                     Some(Ok(event)) => st.handle_payload(&event.data),
                     Some(Err(e)) => {
                         st.flush_content();
-                        st.out.push_back(ProviderEvent::Error(format!(
-                            "{}\n{e}",
-                            super::CONNECTION_DROPPED
-                        )));
+                        st.out
+                            .push_back(ProviderEvent::Error(StreamFailure::Dropped {
+                                detail: Some(e.to_string()),
+                            }));
                         st.terminated = true;
                     }
                     None => {
@@ -420,7 +417,9 @@ impl Provider for OpenAiCompat {
                         } else {
                             st.flush_content();
                             st.out
-                                .push_back(ProviderEvent::Error(super::CONNECTION_DROPPED.into()));
+                                .push_back(ProviderEvent::Error(StreamFailure::Dropped {
+                                    detail: None,
+                                }));
                             st.terminated = true;
                         }
                     }

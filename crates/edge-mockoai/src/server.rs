@@ -22,6 +22,9 @@ struct ServerState {
     /// holding on the last one. Tests script exact turn counts and want the
     /// hold; the standalone server cycles for open-ended manual driving.
     looping: bool,
+    /// Answer the app's tool-use check with the call it asks for, outside
+    /// the script, so adding the model does not shift the script's turns.
+    answers_checks: bool,
     counter: AtomicUsize,
     requests: Mutex<Vec<serde_json::Value>>,
     rejections: Mutex<Vec<String>>,
@@ -114,24 +117,25 @@ pub struct MockServer {
 impl MockServer {
     /// Start on an ephemeral localhost port with the given script.
     pub async fn start(turns: Vec<MockTurn>) -> Self {
-        Self::bind(0, turns, false).await
+        Self::bind(0, turns, false, false).await
     }
 
     /// Start on a fixed port — for driving a real app build against it.
     pub async fn start_on(port: u16, turns: Vec<MockTurn>) -> Self {
-        Self::bind(port, turns, false).await
+        Self::bind(port, turns, false, false).await
     }
 
     /// Like [`MockServer::start_on`], but the script wraps around forever —
     /// for manual sessions that outlive a fixed turn count.
-    pub async fn start_on_looping(port: u16, turns: Vec<MockTurn>) -> Self {
-        Self::bind(port, turns, true).await
+    pub async fn start_on_looping(port: u16, turns: Vec<MockTurn>, answers_checks: bool) -> Self {
+        Self::bind(port, turns, true, answers_checks).await
     }
 
-    async fn bind(port: u16, turns: Vec<MockTurn>, looping: bool) -> Self {
+    async fn bind(port: u16, turns: Vec<MockTurn>, looping: bool, answers_checks: bool) -> Self {
         let state = Arc::new(ServerState {
             turns,
             looping,
+            answers_checks,
             counter: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
             rejections: Mutex::new(Vec::new()),
@@ -217,7 +221,16 @@ async fn chat_completions(
             system.len()
         );
     }
+    let tools = body["tools"].as_array().cloned().unwrap_or_default();
+    let is_check = tools.len() == 1 && tools[0]["function"]["name"] == "say_ready";
     state.requests.lock().await.push(body);
+    if state.answers_checks && is_check {
+        return stream(MockTurn::tool_call(
+            "call_check",
+            "say_ready",
+            &json!({"word": "ready"}),
+        ));
+    }
     let n = state.counter.fetch_add(1, Ordering::SeqCst);
     let mut turn = state
         .turns
@@ -238,6 +251,10 @@ async fn chat_completions(
         }
     }
 
+    stream(turn)
+}
+
+fn stream(turn: MockTurn) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(16);
     tokio::spawn(async move {
         for chunk in turn.chunks {

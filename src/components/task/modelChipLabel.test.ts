@@ -12,6 +12,7 @@ const model = (thinking: ModelConfig["thinking"]): ModelConfig => ({
   temperature: 0.7,
   searches_web: false,
   thinking,
+  tool_use: "not_checked",
 });
 
 describe("modelChipLabel", () => {

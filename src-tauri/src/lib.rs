@@ -97,6 +97,7 @@ pub fn run() {
             commands::delete_model_config,
             commands::set_active_model,
             commands::set_model_api_key,
+            commands::check_tool_use,
             commands::add_search_provider,
             commands::set_search_api_key,
             commands::delete_search_provider,

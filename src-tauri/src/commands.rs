@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use edge_core::agent::events::AgentEvent;
 use edge_core::agent::runtime::{AnsweredQuestions, RunOutcome, RuntimeConfig, SessionRuntime};
-use edge_core::keychain::{model_account, search_account};
+use edge_core::keychain::{SecretStore, model_account, search_account};
 use edge_core::permission::{PermissionGate, PermissionMode};
 use edge_core::provider::discovery::{self, DiscoveredEndpoint, KNOWN_LOCAL_BASES};
 use edge_core::provider::openai_compat::OpenAiCompat;
+use edge_core::provider::tool_check;
 use edge_core::sandbox::backup::BackupStore;
 use edge_core::sandbox::{PathGuard, SystemTrasher};
 use edge_core::search::{HttpSearch, SearchKind};
@@ -19,7 +20,9 @@ use edge_core::storage::new_id;
 use edge_core::storage::profiles::Profile;
 use edge_core::storage::projects::{self, DamagedProject, Project, ProjectsListing};
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
-use edge_core::storage::settings::{AppSettings, Appearance, ModelConfig, SearchProviderConfig};
+use edge_core::storage::settings::{
+    self, AppSettings, Appearance, ModelConfig, SearchProviderConfig, ToolUse,
+};
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::{ToolCtx, ToolRegistry};
 use serde::Serialize;
@@ -660,6 +663,25 @@ pub fn stop_task(state: State<'_, AppState>, session_id: String) -> AppResult<bo
     Ok(state.cancel_run(&session_id))
 }
 
+/// The provider a model's requests go through, its key read from the
+/// keychain. Blocks while the keychain answers.
+fn model_provider(
+    secrets: &dyn SecretStore,
+    model: &ModelConfig,
+) -> Arc<dyn edge_core::provider::Provider> {
+    if !model.has_api_key {
+        return Arc::new(OpenAiCompat::new(model.base_url.clone(), None));
+    }
+    match secrets.get(&model_account(&model.id)) {
+        Ok(key) => Arc::new(OpenAiCompat::new(model.base_url.clone(), Some(key))),
+        Err(e) => Arc::new(edge_core::provider::Unavailable(format!(
+            "The API key for {} could not be read from your keychain ({e}). \
+             Replace it in Settings › Models.",
+            model.label
+        ))),
+    }
+}
+
 /// Assemble a runtime for a session from current settings. Rebuilt per call
 /// so a model or mode change takes effect on the next turn, and so parked
 /// state always comes from the log rather than memory.
@@ -671,24 +693,19 @@ fn build_runtime(
     let settings = state.settings()?;
     let meta = state.sessions.load_meta(session_id)?;
 
-    let model = settings.active_model().ok_or_else(|| {
-        AppError::Message("No model is configured yet. Add one in Settings.".into())
-    })?;
+    let model = settings
+        .active_model()
+        .ok_or_else(|| AppError::Message(settings.no_model_reason().into()))?;
 
     // A key that cannot be read stops the run at its first model call, not
     // here: approvals and answers build this runtime too, and a card must
     // stay answerable while the key is unreadable.
-    let model_provider: Arc<dyn edge_core::provider::Provider> = if model.has_api_key {
-        match state.secrets.get(&model_account(&model.id)) {
-            Ok(key) => Arc::new(OpenAiCompat::new(model.base_url.clone(), Some(key))),
-            Err(e) => Arc::new(edge_core::provider::Unavailable(format!(
-                "The API key for {} could not be read from your keychain ({e}). \
-                 Replace it in Settings › Models.",
-                model.label
-            ))),
-        }
+    // A model selected before its check found that its server refuses
+    // tools: the run says so at its first model call.
+    let model_provider = if model.tool_use == ToolUse::Unsupported {
+        Arc::new(edge_core::provider::Unavailable(settings::NO_TOOLS.into()))
     } else {
-        Arc::new(OpenAiCompat::new(model.base_url.clone(), None))
+        model_provider(state.secrets.as_ref(), model)
     };
 
     let guard = task_guard(state, &meta)?;
@@ -1506,7 +1523,9 @@ pub async fn delete_model_config(
 
 #[tauri::command]
 pub fn set_active_model(state: State<'_, AppState>, config_id: String) -> AppResult<()> {
-    state.update_settings(|s| s.active_model_id = Some(config_id))
+    state
+        .update_settings(|s| s.select_model(&config_id))?
+        .map_err(|refused| AppError::Message(refused.into()))
 }
 
 /// Store (or clear) a model's API key. The key goes straight to the
@@ -1539,9 +1558,49 @@ pub async fn set_model_api_key(
     .await
     .map_err(join_err)??;
     state.update_settings(|s| {
-        if let Some(model) = s.model_configs.iter_mut().find(|m| m.id == config_id) {
-            model.has_api_key = stored;
-        }
+        s.key_changed(&config_id, stored);
+        s.clone()
+    })
+}
+
+static ONE_CHECK_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Check whether a model can call the app's tools and store what was
+/// found. An error is the reason the check could not tell; nothing is
+/// stored then. Checks wait for one another, so adding several models
+/// does not load them all at once.
+#[tauri::command]
+pub async fn check_tool_use(
+    state: State<'_, AppState>,
+    config_id: String,
+) -> AppResult<AppSettings> {
+    let _turn = ONE_CHECK_AT_A_TIME.lock().await;
+    let settings = state.settings()?;
+    let Some(model) = settings
+        .model_configs
+        .iter()
+        .find(|m| m.id == config_id)
+        .cloned()
+    else {
+        return Ok(settings);
+    };
+    let secrets = state.secrets.clone();
+    let for_provider = model.clone();
+    let provider =
+        tokio::task::spawn_blocking(move || model_provider(secrets.as_ref(), &for_provider))
+            .await
+            .map_err(join_err)?;
+    let result = tool_check::check_tool_use(
+        provider.as_ref(),
+        &model.model,
+        model.temperature,
+        model.thinking,
+        tool_check::CHECK_LIMIT,
+    )
+    .await
+    .map_err(|e| AppError::Message(e.to_string()))?;
+    state.update_settings(|s| {
+        s.record_tool_use(&model.id, &model.base_url, &model.model, result);
         s.clone()
     })
 }

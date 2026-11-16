@@ -6,6 +6,7 @@ pub mod accumulator;
 pub mod discovery;
 pub mod openai_compat;
 pub mod think_tags;
+pub mod tool_check;
 
 use std::pin::Pin;
 
@@ -13,12 +14,33 @@ use async_trait::async_trait;
 use futures_util::Stream;
 use thiserror::Error;
 
-use crate::protocol::{ChatRequest, ProviderEvent};
+use crate::protocol::{ChatRequest, ProviderEvent, StreamFailure};
 
 pub type EventStream = Pin<Box<dyn Stream<Item = ProviderEvent> + Send>>;
 
 /// Said when a reply's stream ends early.
 pub const CONNECTION_DROPPED: &str = "The connection dropped before the reply finished. Anything that arrived is kept above; send a message to continue.";
+
+impl StreamFailure {
+    /// As a task's transcript says it: a sentence, then the detail.
+    pub fn transcript(&self) -> String {
+        match self {
+            StreamFailure::Dropped { detail: None } => CONNECTION_DROPPED.into(),
+            StreamFailure::Dropped {
+                detail: Some(detail),
+            } => format!("{CONNECTION_DROPPED}\n{detail}"),
+            StreamFailure::Stopped { said: Some(said) } => {
+                format!("The provider stopped the reply: {said}")
+            }
+            StreamFailure::Stopped { said: None } => {
+                "The provider stopped the reply and gave no reason.".into()
+            }
+            StreamFailure::UnreadableCall { detail } => format!(
+                "The model sent an action the app couldn't read. Try asking again.\n{detail}"
+            ),
+        }
+    }
+}
 
 /// How much of a provider's own text a message carries.
 const SAID_CHARS: usize = 400;

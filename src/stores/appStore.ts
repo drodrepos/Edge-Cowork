@@ -33,6 +33,11 @@ interface AppStore {
   ready: boolean;
   appVersion: string;
   settings: AppSettings | null;
+  /** Models whose tool-use check is running or waiting its turn, once per
+      check asked for. */
+  checkingModels: string[];
+  /** Why a model's last check could not tell, by model id. */
+  checkProblems: Record<string, string>;
   profiles: Profile[];
   projects: Project[];
   /** Project folders whose file could not be read: shown in the sidebar
@@ -100,6 +105,7 @@ interface AppStore {
   deleteModel: (configId: string) => Promise<void>;
   setActiveModel: (configId: string) => Promise<void>;
   setModelApiKey: (configId: string, apiKey: string | null) => Promise<void>;
+  checkToolUse: (configId: string) => Promise<void>;
   addSearchProvider: (kind: SearchKind, apiKey: string) => Promise<void>;
   replaceSearchKey: (providerId: string, apiKey: string) => Promise<void>;
   deleteSearchProvider: (providerId: string) => Promise<void>;
@@ -115,6 +121,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   ready: false,
   appVersion: "",
   settings: null,
+  checkingModels: [],
+  checkProblems: {},
   profiles: [],
   projects: [],
   damagedProjects: [],
@@ -343,6 +351,31 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setModelApiKey: async (configId, apiKey) =>
     set({ settings: await api.setModelApiKey(configId, apiKey) }),
+
+  checkToolUse: async (configId) => {
+    set((s) => {
+      const { [configId]: _cleared, ...checkProblems } = s.checkProblems;
+      return { checkingModels: [...s.checkingModels, configId], checkProblems };
+    });
+    try {
+      const settings = await api.checkToolUse(configId);
+      set((s) => {
+        const { [configId]: _answered, ...checkProblems } = s.checkProblems;
+        return { settings, checkProblems };
+      });
+    } catch (e) {
+      const reason = String(e);
+      set((s) => ({
+        checkProblems: { ...s.checkProblems, [configId]: reason },
+      }));
+    } finally {
+      set((s) => {
+        const checkingModels = [...s.checkingModels];
+        checkingModels.splice(checkingModels.indexOf(configId), 1);
+        return { checkingModels };
+      });
+    }
+  },
 
   addSearchProvider: async (kind, apiKey) =>
     set({ settings: await api.addSearchProvider(kind, apiKey) }),

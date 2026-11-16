@@ -1024,16 +1024,17 @@ impl SessionRuntime {
                     Some(ProviderEvent::ToolCallReady(c)) => calls.push(c),
                     Some(ProviderEvent::Usage(u)) => usage = Some(u),
                     Some(ProviderEvent::Done(s)) => { stop = s; break; }
-                    Some(ProviderEvent::Error(message)) => {
+                    Some(ProviderEvent::Error(failure)) => {
                         self.persist_assistant(&mut streamed, &[], usage, None, true, seen.clone())?;
-                        self.emit(AgentEvent::Error { message, recoverable: true });
+                        self.emit(AgentEvent::Error { message: failure.transcript(), recoverable: true });
                         let _ = self.finish_run();
                         return Ok(TurnResult::Stopped(SessionStatus::Idle));
                     }
                     None => {
                         self.persist_assistant(&mut streamed, &[], usage, None, true, seen.clone())?;
                         self.emit(AgentEvent::Error {
-                            message: crate::provider::CONNECTION_DROPPED.into(),
+                            message: crate::protocol::StreamFailure::Dropped { detail: None }
+                                .transcript(),
                             recoverable: true,
                         });
                         let _ = self.finish_run();

@@ -134,8 +134,16 @@
   font-size: 12px;
   color: var(--text-primary);
 }
-.ec-settings__founditem:hover {
+.ec-settings__founditem:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+.ec-settings__founditem:disabled {
+  color: var(--text-tertiary);
+  cursor: default;
+}
+.ec-settings__founditem-added {
+  margin-left: 2px;
+  color: var(--text-tertiary);
 }
 
 .ec-settings__models {
@@ -197,6 +205,18 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.ec-model__details {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.ec-model__details summary {
+  cursor: pointer;
+}
+.ec-model__details pre {
+  margin: var(--s1) 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 /* A reason, read in full rather than cut at the row's edge. */
 .ec-model__sub--wrap {
   white-space: normal;
@@ -226,6 +246,9 @@
   display: flex;
   justify-content: flex-end;
   gap: var(--s2);
+}
+.ec-editor__after-save {
+  text-align: right;
 }
 .ec-editor input[type="range"] {
   width: 100%;

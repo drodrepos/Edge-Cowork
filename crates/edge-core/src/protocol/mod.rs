@@ -120,6 +120,19 @@ pub enum StopReason {
     Length,
 }
 
+/// Why a reply's stream failed. Each screen words it for itself.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StreamFailure {
+    /// The connection ended before the reply did, with the transport's
+    /// words when there are any.
+    Dropped { detail: Option<String> },
+    /// The provider sent an error inside the reply, with its own words
+    /// when it gave any.
+    Stopped { said: Option<String> },
+    /// The model sent a tool call that could not be read.
+    UnreadableCall { detail: String },
+}
+
 /// Events yielded by a provider stream, already normalized/tolerant.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProviderEvent {
@@ -133,7 +146,6 @@ pub enum ProviderEvent {
     ToolCallReady(ToolCall),
     Usage(Usage),
     Done(StopReason),
-    /// Terminal: the stream failed (transport error, malformed payload the
-    /// accumulator could not recover from, or provider-reported error).
-    Error(String),
+    /// Terminal: the stream failed.
+    Error(StreamFailure),
 }

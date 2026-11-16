@@ -34,6 +34,7 @@ vi.mock("@/ipc/commands", () => ({
   setActiveProfile: vi.fn(),
   deleteProfile: vi.fn(),
   adoptOrphanedTasks: vi.fn(),
+  checkToolUse: vi.fn(),
 }));
 
 import * as api from "@/ipc/commands";
@@ -747,5 +748,57 @@ describe("setPermissionMode", () => {
     expect(useAppStore.getState().settings?.last_permission_mode).toBe(
       "ask_every_time",
     );
+  });
+});
+
+describe("tool-use checks", () => {
+  const settings = (tool_use: "works" | "not_checked") =>
+    ({
+      model_configs: [{ id: "m1", tool_use }],
+    }) as unknown as import("@/ipc/types").AppSettings;
+
+  beforeEach(() => {
+    useAppStore.setState({ checkingModels: [], checkProblems: {} });
+  });
+
+  it("a check that could not tell, overtaken by one that could, leaves no reason behind", async () => {
+    let failFirst!: (reason: unknown) => void;
+    let answerSecond!: (value: unknown) => void;
+    (api.checkToolUse as Mock)
+      .mockReturnValueOnce(new Promise((_, reject) => (failFirst = reject)))
+      .mockReturnValueOnce(new Promise((resolve) => (answerSecond = resolve)));
+
+    const first = useAppStore.getState().checkToolUse("m1");
+    const second = useAppStore.getState().checkToolUse("m1");
+    expect(useAppStore.getState().checkingModels).toEqual(["m1", "m1"]);
+
+    failFirst("The model server didn't answer.\ndetail");
+    await first;
+    expect(useAppStore.getState().checkingModels).toEqual(["m1"]);
+    // The whole reason, so the row can show the server's words under
+    // Details.
+    expect(useAppStore.getState().checkProblems).toEqual({
+      m1: "The model server didn't answer.\ndetail",
+    });
+
+    answerSecond(settings("works"));
+    await second;
+    expect(useAppStore.getState().checkingModels).toEqual([]);
+    expect(useAppStore.getState().checkProblems).toEqual({});
+    expect(useAppStore.getState().settings?.model_configs[0].tool_use).toBe(
+      "works",
+    );
+  });
+
+  it("a new check clears the last one's reason while it runs", async () => {
+    useAppStore.setState({ checkProblems: { m1: "old reason" } });
+    let answer!: (value: unknown) => void;
+    (api.checkToolUse as Mock).mockReturnValueOnce(
+      new Promise((resolve) => (answer = resolve)),
+    );
+    const running = useAppStore.getState().checkToolUse("m1");
+    expect(useAppStore.getState().checkProblems).toEqual({});
+    answer(settings("not_checked"));
+    await running;
   });
 });

@@ -347,9 +347,9 @@ async fn the_effort_word_is_sent_only_when_set() {
 }
 
 /// The error a stream ends with, if it ends with one.
-fn final_error(events: &[ProviderEvent]) -> Option<&str> {
+fn final_error(events: &[ProviderEvent]) -> Option<String> {
     match events.last() {
-        Some(ProviderEvent::Error(e)) => Some(e.as_str()),
+        Some(ProviderEvent::Error(e)) => Some(e.transcript()),
         _ => None,
     }
 }
@@ -435,7 +435,7 @@ async fn an_error_the_provider_sends_inside_the_stream_is_shown_in_its_words() {
     .await;
     let events = collect(&server).await;
     assert_eq!(
-        final_error(&events),
+        final_error(&events).as_deref(),
         Some(
             "The provider stopped the reply: Provider returned error (code 400): messages: an assistant message must not be empty"
         )
@@ -467,13 +467,13 @@ async fn an_error_given_as_plain_text_or_beside_a_finish_is_shown_too() {
     .await;
     let first = collect(&server).await;
     assert_eq!(
-        final_error(&first),
+        final_error(&first).as_deref(),
         Some("The provider stopped the reply: Rate limit exceeded")
     );
     let second = collect(&server).await;
     assert_eq!(joined_text(&second), "partial");
     assert_eq!(
-        final_error(&second),
+        final_error(&second).as_deref(),
         Some("The provider stopped the reply: Upstream timed out (code timeout)")
     );
 }
@@ -486,7 +486,64 @@ async fn a_finish_marked_error_with_no_reason_still_ends_as_an_error() {
     .await;
     let events = collect(&server).await;
     assert_eq!(
-        final_error(&events),
+        final_error(&events).as_deref(),
         Some("The provider stopped the reply and gave no reason.")
     );
+}
+
+async fn check(server: &MockServer) -> edge_core::storage::settings::ToolUse {
+    use edge_core::provider::tool_check::{CHECK_LIMIT, check_tool_use};
+    let provider = OpenAiCompat::new(server.base_url.clone(), None);
+    check_tool_use(
+        &provider,
+        "mock-model",
+        0.7,
+        edge_core::storage::settings::Thinking::Default,
+        CHECK_LIMIT,
+    )
+    .await
+    .expect("the check gets an answer")
+}
+
+#[tokio::test]
+async fn the_tool_use_check_reads_a_streamed_call_and_a_streamed_text_reply() {
+    use edge_core::storage::settings::ToolUse;
+    let calls = MockServer::start(vec![MockTurn::tool_call(
+        "c1",
+        "say_ready",
+        &json!({"word": "ready"}),
+    )])
+    .await;
+    assert_eq!(check(&calls).await, ToolUse::Works);
+
+    let writes = MockServer::start(vec![MockTurn::text(
+        r#"{"name": "say_ready", "arguments": {"word": "ready"}}"#,
+    )])
+    .await;
+    assert_eq!(check(&writes).await, ToolUse::AnswersInText);
+}
+
+/// Adding the standalone mock as a model runs the check against it; its
+/// script must still open with the approval card the checklists expect.
+#[tokio::test]
+async fn the_standalone_mock_answers_the_check_without_spending_a_turn() {
+    use edge_core::storage::settings::ToolUse;
+    let script = vec![MockTurn::tool_call(
+        "call_write_1",
+        "write_file",
+        &json!({"path": "/tmp/x.md", "content": "hello"}),
+    )];
+    let answering = MockServer::start_on_looping(0, script.clone(), true).await;
+    assert_eq!(check(&answering).await, ToolUse::Works);
+    let events = collect(&answering).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, ProviderEvent::ToolCallReady(c) if c.name == "write_file")),
+        "{events:?}"
+    );
+
+    let text_only =
+        MockServer::start_on_looping(0, vec![MockTurn::text("no tools here")], false).await;
+    assert_eq!(check(&text_only).await, ToolUse::AnswersInText);
 }
