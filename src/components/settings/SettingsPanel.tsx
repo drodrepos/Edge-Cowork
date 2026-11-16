@@ -60,9 +60,7 @@ export type Pane =
 
 /**
  * Claim Escape while an editor is open, so it closes just that editor and
- * the panel (with the draft inside it) survives. Registering rather than
- * handling the key on an element matters: nothing here autofocuses, so
- * focus is usually on a sibling button or on the body.
+ * the panel (with the draft inside it) survives.
  */
 function useEscapeLayer(open: boolean, close: () => void) {
   const latest = useRef(close);
@@ -193,7 +191,6 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
       base_url: endpoint.base_url,
       model: modelId,
       has_api_key: false,
-      context_window: 32768,
       temperature: 0.7,
       searches_web: false,
       thinking: "default",
@@ -212,6 +209,19 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
 
   const configs = settings?.model_configs ?? [];
 
+  const startNew = (kind: ModelConfig["kind"]) =>
+    setEditing({
+      id: crypto.randomUUID(),
+      label: "",
+      kind,
+      base_url: "",
+      model: "",
+      has_api_key: false,
+      temperature: 0.7,
+      searches_web: false,
+      thinking: "default",
+    });
+
   return (
     <>
       <h2 className="ec-settings__h2">On this Mac</h2>
@@ -219,19 +229,29 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
         Edge Cowork looks for model servers running on your computer. Start one,
         then scan to pick up the models it offers.
       </p>
-      <Button
-        variant="outline"
-        icon={RefreshCw}
-        onClick={scan}
-        disabled={scanning}
-      >
-        {scanning ? "Scanning…" : "Scan for local models"}
-      </Button>
+      <div className="ec-settings__buttons">
+        <Button
+          variant="outline"
+          icon={RefreshCw}
+          onClick={scan}
+          disabled={scanning}
+        >
+          {scanning ? "Scanning…" : "Scan for local models"}
+        </Button>
+        <Button
+          variant="outline"
+          icon={Plus}
+          disabled={editing !== null}
+          onClick={() => startNew("local")}
+        >
+          Add a local model by address
+        </Button>
+      </div>
 
       {found?.length === 0 ? (
         <p className="ec-settings__note">
-          No local model servers responded. You can still add a cloud model
-          below.
+          No model servers on this Mac answered on the usual ports. If yours
+          uses another port, add it as a local model by address.
         </p>
       ) : null}
 
@@ -326,20 +346,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
         variant="outline"
         icon={Plus}
         disabled={editing !== null}
-        onClick={() =>
-          setEditing({
-            id: crypto.randomUUID(),
-            label: "",
-            kind: "cloud",
-            base_url: "",
-            model: "",
-            has_api_key: false,
-            context_window: 32768,
-            temperature: 0.7,
-            searches_web: false,
-            thinking: "default",
-          })
-        }
+        onClick={() => startNew("cloud")}
       >
         Add a cloud model
       </Button>
@@ -377,16 +384,8 @@ function ModelEditor({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  // context_window crosses to Rust as a u32: a fractional or negative value
-  // fails deserialization rather than saving, so block it here where the
-  // user can see why.
-  const contextValid =
-    Number.isInteger(draft.context_window) && draft.context_window >= 1024;
-  const valid =
-    draft.label.trim() &&
-    draft.base_url.trim() &&
-    draft.model.trim() &&
-    contextValid;
+  const local = draft.kind === "local";
+  const valid = draft.label.trim() && draft.base_url.trim() && draft.model.trim();
 
   // A typed API key or any changed field is unsaved work; pane switches
   // consult this so they can confirm before unmounting it.
@@ -396,14 +395,26 @@ function ModelEditor({
   // this draft) survives the keypress.
   useEscapeLayer(true, onCancel);
 
+  const editorRef = useRef<HTMLDivElement>(null);
+  const nameRef = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    editorRef.current?.scrollIntoView({ block: "start" });
+    nameRef.current?.focus({ preventScroll: true });
+  }, []);
+
   return (
-    <div className="ec-editor">
+    <div className="ec-editor" ref={editorRef}>
       <h3 className="ec-editor__title">
-        {config.label ? `Edit ${config.label}` : "Add a model"}
+        {config.label
+          ? `Edit ${config.label}`
+          : local
+            ? "Add a local model on this Mac"
+            : "Add a model"}
       </h3>
 
       <Field label="Name">
         <input
+          ref={nameRef}
           className="ec-input"
           value={draft.label}
           placeholder="What you'll see in the picker"
@@ -413,12 +424,16 @@ function ModelEditor({
 
       <Field
         label="Base URL"
-        hint="The address your provider gives for its API, up to and including the version, such as https://api.example.com/v1. Leave off /chat/completions; the app adds it."
+        hint={
+          local
+            ? "The address your model server shows, up to and including the version, such as http://127.0.0.1:8080/v1. It must be on this Mac. Leave off /chat/completions; the app adds it."
+            : "The address your provider gives for its API, up to and including the version, such as https://api.example.com/v1. Leave off /chat/completions; the app adds it."
+        }
       >
         <input
           className="ec-input mono"
           value={draft.base_url}
-          placeholder="https://…/v1"
+          placeholder={local ? "http://127.0.0.1:…/v1" : "https://…/v1"}
           onChange={(e) => setDraft({ ...draft, base_url: e.target.value })}
         />
       </Field>
@@ -439,7 +454,7 @@ function ModelEditor({
         hint={
           draft.has_api_key && !touched
             ? "A key is saved in your Mac's keychain. Type here to replace it."
-            : draft.kind === "local"
+            : local
               ? "Most local servers don't need one — leave this empty unless your server was started with an API key. Stored in your Mac's keychain, never in Edge Cowork's files."
               : "Stored in your Mac's keychain, never in Edge Cowork's files."
         }
@@ -456,28 +471,14 @@ function ModelEditor({
         />
       </Field>
 
-      <Field
-        label="Context window"
-        hint={
-          contextValid
-            ? "How much conversation and file content the model can consider at once. Larger remembers more but uses more memory. Match what your model actually supports."
-            : "Enter a whole number of at least 1024."
-        }
-      >
-        <input
-          className="ec-input"
-          type="number"
-          min={1024}
-          step={1024}
-          value={draft.context_window}
-          onChange={(e) =>
-            setDraft({
-              ...draft,
-              context_window: Math.floor(Number(e.target.value)) || 0,
-            })
-          }
-        />
-      </Field>
+      {local ? (
+        <div className="ec-field">
+          <span className="ec-field__label">Context window</span>
+          <span className="ec-field__hint">
+            The context window is set in your local model server, not here.
+          </span>
+        </div>
+      ) : null}
 
       <Field
         label={`Temperature — ${draft.temperature.toFixed(1)}`}
@@ -514,25 +515,27 @@ function ModelEditor({
         </select>
       </Field>
 
-      <label className="ec-check">
-        <input
-          type="checkbox"
-          checked={draft.searches_web}
-          onChange={(e) =>
-            setDraft({ ...draft, searches_web: e.target.checked })
-          }
-        />
-        <span className="ec-check__text">
-          <span>This model searches the web on its own</span>
-          <span className="ec-field__hint">
-            Only for services that search the web on every request by
-            themselves. If yours searches only when asked, leave this off and
-            add a search provider in Settings › Web Search. While this is on,
-            the composer's search chip reads “included with model” and Edge
-            Cowork's own web search is not offered.
+      {local ? null : (
+        <label className="ec-check">
+          <input
+            type="checkbox"
+            checked={draft.searches_web}
+            onChange={(e) =>
+              setDraft({ ...draft, searches_web: e.target.checked })
+            }
+          />
+          <span className="ec-check__text">
+            <span>This model searches the web on its own</span>
+            <span className="ec-field__hint">
+              Only for services that search the web on every request by
+              themselves. If yours searches only when asked, leave this off and
+              add a search provider in Settings › Web Search. While this is on,
+              the composer's search chip reads “included with model” and Edge
+              Cowork's own web search is not offered.
+            </span>
           </span>
-        </span>
-      </label>
+        </label>
+      )}
 
       {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 

@@ -1473,6 +1473,10 @@ pub fn save_model_config(
     mut config: ModelConfig,
 ) -> AppResult<AppSettings> {
     config.base_url = edge_core::provider::openai_compat::base_url(&config.base_url);
+    config.tidy();
+    if let Some(problem) = config.problem() {
+        return Err(AppError::Message(problem.into()));
+    }
     state.update_settings(|s| {
         s.upsert_model(config);
         s.clone()
@@ -1653,36 +1657,9 @@ pub fn set_search_provider(
 // ---------------------------------------------------------------- models
 
 #[tauri::command]
-pub async fn detect_local_servers(
-    state: State<'_, AppState>,
-) -> AppResult<Vec<DiscoveredEndpoint>> {
-    let mut bases: Vec<String> = KNOWN_LOCAL_BASES.iter().map(|s| s.to_string()).collect();
-    bases.extend(state.settings()?.custom_endpoints);
-    bases.sort();
-    bases.dedup();
+pub async fn detect_local_servers() -> AppResult<Vec<DiscoveredEndpoint>> {
+    let bases: Vec<String> = KNOWN_LOCAL_BASES.iter().map(|s| s.to_string()).collect();
     Ok(discovery::probe(&bases).await)
-}
-
-#[tauri::command]
-pub async fn add_custom_endpoint(
-    state: State<'_, AppState>,
-    base_url: String,
-) -> AppResult<Vec<String>> {
-    let base = edge_core::provider::openai_compat::base_url(&base_url);
-    if base.is_empty() {
-        return Err(AppError::Message("Enter a base URL.".into()));
-    }
-    // Probe before saving so a typo surfaces immediately instead of showing
-    // up later as an empty model list.
-    discovery::list_models(&base)
-        .await
-        .map_err(|e| AppError::Message(e.to_string()))?;
-    state.update_settings(|s| {
-        if !s.custom_endpoints.contains(&base) {
-            s.custom_endpoints.push(base.clone());
-        }
-        s.custom_endpoints.clone()
-    })
 }
 
 #[cfg(test)]

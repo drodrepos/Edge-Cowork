@@ -75,6 +75,12 @@
   margin-top: 0;
 }
 
+.ec-settings__buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s3);
+}
+
 .ec-settings__lede {
   margin: 0 0 var(--s3);
   font-size: 12.5px;

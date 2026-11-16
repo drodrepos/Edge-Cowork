@@ -21,10 +21,6 @@ model: string,
  */
 has_api_key: boolean, 
 /**
- * How much conversation and file content the model can consider at once.
- */
-context_window: number, 
-/**
  * 0.0 = most predictable, 2.0 = most varied.
  */
 temperature: number, 

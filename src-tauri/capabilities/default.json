@@ -61,7 +61,6 @@
     "allow-set-search-api-key",
     "allow-delete-search-provider",
     "allow-set-search-provider",
-    "allow-detect-local-servers",
-    "allow-add-custom-endpoint"
+    "allow-detect-local-servers"
   ]
 }

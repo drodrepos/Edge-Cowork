@@ -102,7 +102,6 @@ pub fn run() {
             commands::delete_search_provider,
             commands::set_search_provider,
             commands::detect_local_servers,
-            commands::add_custom_endpoint,
             docengine::docengine_ready,
             docengine::docengine_reply,
             docengine::docengine_fail,

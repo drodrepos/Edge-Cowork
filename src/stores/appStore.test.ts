@@ -731,7 +731,6 @@ describe("setPermissionMode", () => {
         model_configs: [],
         active_model_id: null,
         active_profile_id: null,
-        custom_endpoints: [],
         search_providers: [],
         last_search_provider_id: null,
         notifications: true,

@@ -294,6 +294,3 @@ export const setSearchProvider = (
 
 export const detectLocalServers = () =>
   invoke<DiscoveredEndpoint[]>("detect_local_servers");
-
-export const addCustomEndpoint = (baseUrl: string) =>
-  invoke<string[]>("add_custom_endpoint", { baseUrl });

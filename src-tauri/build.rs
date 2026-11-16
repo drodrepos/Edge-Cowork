@@ -54,7 +54,6 @@ const COMMANDS: &[&str] = &[
     "delete_search_provider",
     "set_search_provider",
     "detect_local_servers",
-    "add_custom_endpoint",
     "docengine_ready",
     "docengine_reply",
     "docengine_fail",

@@ -1,5 +1,5 @@
-//! Local model discovery: probe well-known localhost runtimes (and custom
-//! endpoints) via `GET {base}/models`, OpenAI list format.
+//! Local model discovery: probe well-known ports on this Mac via
+//! `GET {base}/models`, OpenAI list format.
 
 use std::time::Duration;
 
@@ -7,10 +7,15 @@ use serde::Deserialize;
 
 use crate::provider::ProviderError;
 
-/// Well-known local runtime ports probed by default: Ollama and the common
-/// desktop runtime at :1234. Custom endpoints (llama.cpp, vLLM, anything)
-/// are added by the user in Settings.
-pub const KNOWN_LOCAL_BASES: [&str; 2] = ["http://127.0.0.1:11434/v1", "http://127.0.0.1:1234/v1"];
+/// The ports local model servers listen on by default. A server on any
+/// other port is added by hand in Settings.
+pub const KNOWN_LOCAL_BASES: [&str; 5] = [
+    "http://127.0.0.1:11434/v1",
+    "http://127.0.0.1:1234/v1",
+    "http://127.0.0.1:8000/v1",
+    "http://127.0.0.1:8080/v1",
+    "http://127.0.0.1:1337/v1",
+];
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(2);

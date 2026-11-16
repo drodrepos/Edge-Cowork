@@ -12,12 +12,7 @@ last_permission_mode: PermissionMode, model_configs: Array<ModelConfig>,
 /**
  * Which model new tasks use.
  */
-active_model_id: string | null, active_profile_id: string | null, 
-/**
- * Extra OpenAI-compatible endpoints to probe alongside the well-known
- * local ports.
- */
-custom_endpoints: Array<string>, search_providers: Array<SearchProviderConfig>, 
+active_model_id: string | null, active_profile_id: string | null, search_providers: Array<SearchProviderConfig>, 
 /**
  * The provider new tasks start on; None is "Search off".
  */

@@ -9,7 +9,6 @@ const model = (thinking: ModelConfig["thinking"]): ModelConfig => ({
   base_url: "http://127.0.0.1:11434/v1",
   model: "muse-glimmer",
   has_api_key: false,
-  context_window: 32768,
   temperature: 0.7,
   searches_web: false,
   thinking,

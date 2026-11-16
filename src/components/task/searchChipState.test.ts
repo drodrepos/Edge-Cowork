@@ -10,11 +10,10 @@ import {
 const model = (searches_web: boolean): ModelConfig => ({
   id: "m1",
   label: "M",
-  kind: "local",
-  base_url: "http://127.0.0.1:11434/v1",
+  kind: "cloud",
+  base_url: "https://api.example.com/v1",
   model: "m",
   has_api_key: false,
-  context_window: 32768,
   temperature: 0.7,
   thinking: "default",
   searches_web,

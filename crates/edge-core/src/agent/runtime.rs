@@ -947,7 +947,6 @@ impl SessionRuntime {
             messages,
             tools: self.registry.offered(entries, skills),
             temperature: self.config.temperature,
-            context_window: None,
             reasoning_effort: self.config.thinking.effort().map(String::from),
             text_only: note.is_some(),
         };

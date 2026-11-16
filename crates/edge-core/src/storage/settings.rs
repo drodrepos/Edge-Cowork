@@ -80,9 +80,6 @@ pub struct ModelConfig {
     /// key itself never appears in this file.
     #[serde(default)]
     pub has_api_key: bool,
-    /// How much conversation and file content the model can consider at once.
-    #[serde(default = "default_context_window")]
-    pub context_window: u32,
     /// 0.0 = most predictable, 2.0 = most varied.
     #[serde(default = "default_temperature")]
     pub temperature: f64,
@@ -94,15 +91,49 @@ pub struct ModelConfig {
     pub thinking: Thinking,
 }
 
-fn default_context_window() -> u32 {
-    32_768
-}
-
 fn default_temperature() -> f64 {
     0.7
 }
 
+/// Refused when a model marked "On this Mac" is given another address.
+pub const NOT_THIS_MAC: &str = "A model on this Mac needs this Mac's own address, such as http://127.0.0.1:8080/v1. For a server on another computer, use Add a cloud model.";
+
+/// True when `base_url` names this Mac itself: `localhost`, a loopback
+/// address, or the unspecified address some servers print (0.0.0.0, `::`).
+pub fn is_this_mac(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.is_loopback() || ip.is_unspecified(),
+        Err(_) => host.eq_ignore_ascii_case("localhost"),
+    }
+}
+
 impl ModelConfig {
+    /// A model on this Mac never searches the web on its own, and its
+    /// address may be written without `http://`, as servers print it.
+    pub fn tidy(&mut self) {
+        if self.kind == ModelKind::Local {
+            self.searches_web = false;
+            if !self.base_url.contains("://") {
+                self.base_url = format!("http://{}", self.base_url);
+            }
+        }
+    }
+
+    /// Why this config cannot be saved, if it cannot.
+    pub fn problem(&self) -> Option<&'static str> {
+        (self.kind == ModelKind::Local && !is_this_mac(&self.base_url)).then_some(NOT_THIS_MAC)
+    }
+
     pub fn new_local(label: &str, base_url: &str, model: &str) -> Self {
         Self {
             id: new_id(),
@@ -111,7 +142,6 @@ impl ModelConfig {
             base_url: base_url.to_string(),
             model: model.to_string(),
             has_api_key: false,
-            context_window: default_context_window(),
             temperature: default_temperature(),
             searches_web: false,
             thinking: Thinking::Default,
@@ -143,10 +173,6 @@ pub struct AppSettings {
     pub active_model_id: Option<String>,
     #[serde(default)]
     pub active_profile_id: Option<String>,
-    /// Extra OpenAI-compatible endpoints to probe alongside the well-known
-    /// local ports.
-    #[serde(default)]
-    pub custom_endpoints: Vec<String>,
     #[serde(default)]
     pub search_providers: Vec<SearchProviderConfig>,
     /// The provider new tasks start on; None is "Search off".
@@ -179,7 +205,6 @@ impl Default for AppSettings {
             model_configs: Vec::new(),
             active_model_id: None,
             active_profile_id: None,
-            custom_endpoints: Vec::new(),
             search_providers: Vec::new(),
             last_search_provider_id: None,
             notifications: true,
@@ -200,7 +225,8 @@ impl AppSettings {
     }
 
     /// Add or replace a config, keeping the list order stable on update.
-    pub fn upsert_model(&mut self, config: ModelConfig) {
+    pub fn upsert_model(&mut self, mut config: ModelConfig) {
+        config.tidy();
         match self.model_configs.iter_mut().find(|m| m.id == config.id) {
             Some(existing) => *existing = config,
             None => {
@@ -242,7 +268,14 @@ impl AppSettings {
 pub fn load(root: &DataRoot) -> Result<AppSettings, StorageError> {
     let path = root.root().join("settings.json");
     match fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Ok(bytes) => {
+            let mut settings: AppSettings = serde_json::from_slice(&bytes)?;
+            settings
+                .model_configs
+                .iter_mut()
+                .for_each(ModelConfig::tidy);
+            Ok(settings)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
         Err(e) => Err(StorageError::Io(e)),
     }
@@ -381,7 +414,8 @@ mod tests {
             kind: SearchKind::Exa,
         });
         s.last_search_provider_id = Some("sp-1".into());
-        let mut model = ModelConfig::new_local("M", "http://m/v1", "m");
+        let mut model = ModelConfig::new_local("M", "https://m.example.com/v1", "m");
+        model.kind = ModelKind::Cloud;
         model.searches_web = true;
         s.upsert_model(model);
         save(&root, &s).unwrap();
@@ -416,6 +450,77 @@ mod tests {
         s.remove_search_provider("a");
         assert_eq!(s.last_search_provider_id, None);
         assert!(s.search_providers.is_empty());
+    }
+
+    #[test]
+    fn a_model_on_this_mac_takes_only_this_macs_own_address() {
+        let saved = |url: &str| {
+            let mut config = ModelConfig::new_local("L", url, "m");
+            config.tidy();
+            (config.problem(), config.base_url)
+        };
+        for url in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:1337/v1",
+            "http://LOCALHOST:8000/v1",
+            "http://[::1]:11434/v1",
+            "http://127.0.0.2:1234/v1",
+            "https://localhost/v1",
+            "http://0.0.0.0:8000/v1",
+            "http://[::]:8000/v1",
+        ] {
+            assert_eq!(saved(url), (None, url.to_string()), "{url}");
+        }
+        for (typed, kept) in [
+            ("127.0.0.1:8081/v1", "http://127.0.0.1:8081/v1"),
+            ("localhost:8081/v1", "http://localhost:8081/v1"),
+            ("0.0.0.0:8000/v1", "http://0.0.0.0:8000/v1"),
+        ] {
+            assert_eq!(saved(typed), (None, kept.to_string()), "{typed}");
+        }
+        for url in [
+            "http://192.168.1.20:8080/v1",
+            "http://mac-studio.local:1234/v1",
+            "http://mac-studio:1234/v1",
+            "http://100.101.102.103:8000/v1",
+            "http://localhost.example.com/v1",
+            "https://api.example.com/v1",
+            "192.168.1.20:8080/v1",
+            "",
+        ] {
+            assert_eq!(saved(url).0, Some(NOT_THIS_MAC), "{url}");
+        }
+        let mut cloud = ModelConfig::new_local("C", "api.example.com/v1", "m");
+        cloud.kind = ModelKind::Cloud;
+        cloud.tidy();
+        assert_eq!(
+            cloud.base_url, "api.example.com/v1",
+            "a cloud address is left as typed"
+        );
+        cloud.base_url = "http://192.168.1.20:8080/v1".into();
+        assert_eq!(cloud.problem(), None);
+    }
+
+    #[test]
+    fn a_model_on_this_mac_never_searches_the_web_on_its_own() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::at(tmp.path().into());
+        let mut local = ModelConfig::new_local("L", "http://127.0.0.1:8080/v1", "m");
+        local.searches_web = true;
+        let mut cloud = ModelConfig::new_local("C", "https://api.example.com/v1", "m");
+        cloud.kind = ModelKind::Cloud;
+        cloud.searches_web = true;
+        let written = serde_json::json!({ "model_configs": [local, cloud] });
+        std::fs::write(tmp.path().join("settings.json"), written.to_string()).unwrap();
+
+        let mut s = load(&root).unwrap();
+        assert!(!s.model_configs[0].searches_web, "loaded");
+        assert!(s.model_configs[1].searches_web);
+
+        let mut again = s.model_configs[0].clone();
+        again.searches_web = true;
+        s.upsert_model(again);
+        assert!(!s.model_configs[0].searches_web, "saved");
     }
 
     #[test]

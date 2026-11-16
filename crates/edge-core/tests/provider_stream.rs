@@ -21,7 +21,6 @@ fn request() -> ChatRequest {
             parameters: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
         }],
         temperature: Some(0.7),
-        context_window: None,
         reasoning_effort: None,
         text_only: false,
     }

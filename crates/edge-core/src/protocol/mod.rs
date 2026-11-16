@@ -91,8 +91,6 @@ pub struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDef>,
     pub temperature: Option<f64>,
-    /// Advisory client-side context budget in tokens (not sent on the wire).
-    pub context_window: Option<u32>,
     /// Sent as `reasoning_effort` when set.
     pub reasoning_effort: Option<String>,
     /// Ask for text only (`tool_choice: none`). The tools stay listed: the
