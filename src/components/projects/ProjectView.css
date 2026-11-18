@@ -19,29 +19,36 @@
   margin-bottom: var(--s4);
 }
 .ec-project-view__name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   margin: 0;
-  font-size: 18px;
+  font-size: var(--type-xl);
   font-weight: 600;
+  letter-spacing: -0.01em;
   overflow-wrap: anywhere;
+}
+.ec-project-view__mark {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--text-secondary);
 }
 .ec-project-view__actions {
   display: flex;
   gap: var(--s2);
   flex-shrink: 0;
 }
+.ec-project-view__delete {
+  color: var(--text-secondary);
+}
 
 .ec-project-view__caption {
-  margin: var(--s4) 0 var(--s2);
-  font-size: 11px;
-  font-weight: 500;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  color: var(--text-tertiary);
+  margin: var(--section-gap) 0 var(--s1);
 }
 
 .ec-project-view__instructions {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--type-md);
   line-height: 1.6;
   white-space: pre-wrap;
   color: var(--text-secondary);
@@ -49,7 +56,7 @@
 
 .ec-project-view__none {
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--type-md);
   color: var(--text-tertiary);
 }
 
@@ -61,9 +68,14 @@
 .ec-project-view__folders li {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 2px 0;
-  font-size: 13px;
+  gap: var(--s2);
+  padding: 4px 0;
+  font-size: var(--type-md);
+  line-height: 18px;
+  color: var(--text-primary);
+}
+.ec-project-view__folders li > svg {
+  flex-shrink: 0;
   color: var(--text-secondary);
 }
 /* Name over path, so two same-named folders read apart and an error
@@ -77,38 +89,30 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
+  font-size: var(--type-xs);
   color: var(--text-tertiary);
 }
 
 .ec-project-view__new {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
-  margin: 0 0 var(--s2);
-  padding: 6px 8px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--r-chip);
-  font-size: 13px;
-  color: var(--text-secondary);
-}
-.ec-project-view__new:hover {
-  background: var(--bg-hover);
-  color: var(--text-primary);
+  height: var(--row);
+  margin: var(--s1) 0 var(--s2);
+  padding: 0 var(--s3) 0 10px;
+  white-space: nowrap;
 }
 
 .ec-project-view__tasks {
-  margin: 0;
+  margin: 0 calc(-1 * var(--inset));
   padding: 0;
   list-style: none;
 }
 .ec-project-view__task {
   display: block;
   width: 100%;
-  padding: 6px 8px;
+  height: var(--row);
+  padding: 0 var(--inset);
   border-radius: var(--r-chip);
   text-align: left;
-  font-size: 13px;
+  font-size: var(--type-md);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

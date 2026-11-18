@@ -1,4 +1,5 @@
 import { X } from "lucide-react";
+import { Icon } from "@/components/ui/primitives";
 
 /**
  * Why a run stopped: a sentence for the user, then, from the first line
@@ -10,7 +11,7 @@ export function RunError({ message }: { message: string }) {
   const detail = lineEnd < 0 ? "" : message.slice(lineEnd + 1).trim();
   return (
     <div className="ec-task__error">
-      <X size={14} strokeWidth={1.75} />
+      <Icon as={X} size={14} />
       <div className="ec-task__error-body">
         <p className="selectable">{sentence}</p>
         {detail ? (

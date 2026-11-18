@@ -2,6 +2,7 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check, Globe, Lock } from "lucide-react";
 import { activeModel, useAppStore } from "@/stores/appStore";
 import { searchChipState } from "./searchChipState";
+import { Icon } from "@/components/ui/primitives";
 
 export function SearchChip({
   sessionId,
@@ -32,11 +33,22 @@ export function SearchChip({
   return (
     <Menu.Root>
       <Menu.Trigger asChild>
-        <button className="ec-composer__chip" title="Web search for this task">
+        <button
+          className={`ec-composer__chip ec-composer__chip--web${
+            state.mode === "menu" && state.selectedId === null ? " is-off" : ""
+          }`}
+          title={`Web search: ${
+            state.mode === "locked"
+              ? "Included with model"
+              : state.selectedId === null
+                ? "Off"
+                : state.label
+          }`}
+        >
           {state.mode === "locked" ? (
-            <Lock size={14} strokeWidth={1.75} />
+            <Icon as={Lock} size={14} />
           ) : (
-            <Globe size={14} strokeWidth={1.75} />
+            <Icon as={Globe} size={14} />
           )}
           <span className="ec-composer__chip-label">{state.label}</span>
         </button>
@@ -53,7 +65,7 @@ export function SearchChip({
               >
                 <span className="ec-menu__grow">Off</span>
                 {state.selectedId === null ? (
-                  <Check size={13} strokeWidth={2} />
+                  <Icon as={Check} size={13} />
                 ) : null}
               </Menu.Item>
               {state.providers.map((provider) => (
@@ -64,7 +76,7 @@ export function SearchChip({
                 >
                   <span className="ec-menu__grow">{provider.name}</span>
                   {state.selectedId === provider.id ? (
-                    <Check size={13} strokeWidth={2} />
+                    <Icon as={Check} size={13} />
                   ) : null}
                 </Menu.Item>
               ))}

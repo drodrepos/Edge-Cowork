@@ -7,7 +7,7 @@
  */
 
 import { useState } from "react";
-import { Folder, MessageSquarePlus } from "lucide-react";
+import { Folder, Layers, SquarePen } from "lucide-react";
 import type { Project } from "@/ipc/types";
 import { filterSessions, useAppStore } from "@/stores/appStore";
 import { folderName } from "@/lib/folderName";
@@ -96,18 +96,27 @@ export function ProjectView({
       <div className="ec-task__scroll">
         <div className="ec-task__column">
           <header className="ec-project-view__head">
-            <h1 className="ec-project-view__name selectable">{project.name}</h1>
+            <h1 className="ec-project-view__name selectable">
+              <span className="ec-project-view__mark">
+                <Icon as={Layers} size={20} />
+              </span>
+              {project.name}
+            </h1>
             <div className="ec-project-view__actions">
               <Button variant="outline" onClick={() => setEditing(true)}>
                 Edit
               </Button>
-              <Button variant="ghost" onClick={() => setConfirmDelete(true)}>
+              <Button
+                variant="outline"
+                className="ec-btn--danger-hover ec-project-view__delete"
+                onClick={() => setConfirmDelete(true)}
+              >
                 Delete…
               </Button>
             </div>
           </header>
 
-          <h2 className="ec-project-view__caption">Instructions</h2>
+          <h2 className="ec-heading ec-project-view__caption">Instructions</h2>
           {project.instructions.trim() ? (
             <p className="ec-project-view__instructions selectable">
               {project.instructions}
@@ -118,12 +127,12 @@ export function ProjectView({
             </p>
           )}
 
-          <h2 className="ec-project-view__caption">Folders</h2>
+          <h2 className="ec-heading ec-project-view__caption">Folders</h2>
           {project.grants.length > 0 ? (
             <ul className="ec-project-view__folders">
               {project.grants.map((path) => (
                 <li key={path}>
-                  <Icon as={Folder} size={13} />
+                  <Icon as={Folder} size={16} />
                   <span className="ec-project-view__folderid">
                     <span>{folderName(path)}</span>
                     <span className="ec-project-view__path mono">{path}</span>
@@ -137,11 +146,15 @@ export function ProjectView({
             </p>
           )}
 
-          <h2 className="ec-project-view__caption">Tasks</h2>
-          <button className="ec-project-view__new" onClick={onNewTaskInProject}>
-            <Icon as={MessageSquarePlus} size={15} />
+          <h2 className="ec-heading ec-project-view__caption">Tasks</h2>
+          <Button
+            variant="outline"
+            icon={SquarePen}
+            className="ec-project-view__new"
+            onClick={onNewTaskInProject}
+          >
             New task in this project
-          </button>
+          </Button>
           {tasks.length > 0 ? (
             <ul className="ec-project-view__tasks">
               {tasks.map((task) => (

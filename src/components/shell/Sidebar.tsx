@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import {
   Check,
   GitBranch,
-  MessageSquarePlus,
   MoreHorizontal,
   Search,
   Settings,
+  SquarePen,
   User,
 } from "lucide-react";
 import type { SessionMeta } from "@/ipc/types";
@@ -20,6 +20,7 @@ import { ProjectsSection } from "@/components/projects/ProjectsSection";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { profilePill } from "@/lib/profilePill";
 import { ROW_MARK_LABELS, rowMark } from "./rowMark";
+import { type RowPlace, shouldReveal } from "./recentsScroll";
 import "./Sidebar.css";
 
 export function Sidebar({
@@ -119,6 +120,22 @@ export function Sidebar({
     registerClearSearch?.(() => setQuery(""));
   }, [registerClearSearch]);
 
+  const listRef = useRef<HTMLElement>(null);
+  const activeIndex = visible.findIndex((s) => s.id === activeSessionId);
+  const lastPlace = useRef<RowPlace>({ id: null, index: -1 });
+  useLayoutEffect(() => {
+    // A project window clears the highlight without closing the task.
+    if (activeSessionId === null) return;
+    const next = { id: activeSessionId, index: activeIndex };
+    const reveal = shouldReveal(lastPlace.current, next);
+    lastPlace.current = next;
+    const list = listRef.current;
+    if (!reveal || !list) return;
+    list
+      .querySelector<HTMLElement>(`[data-session-id="${CSS.escape(activeSessionId)}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [activeSessionId, activeIndex]);
+
   const commitRename = async (id: string) => {
     // Blur fires on cancel too; only a real change is worth an IPC write.
     const title = draftTitle.trim();
@@ -148,19 +165,20 @@ export function Sidebar({
           the weight contrast is what will tie Edge apps together. */}
       <h1 className="ec-sidebar__brand">
         <button className="ec-sidebar__home" title="Home" onClick={onHome}>
-          <strong>Edge</strong> Cowork
+          <strong>Edge</strong>{" "}
+          <span className="ec-sidebar__product">Cowork</span>
         </button>
       </h1>
 
       <button className="ec-sidebar__new" onClick={onNewTask}>
-        <MessageSquarePlus size={15} strokeWidth={1.75} />
+        <Icon as={SquarePen} size={16} />
         New task
       </button>
 
       {/* Search only earns its space once there is history to lose. */}
       {sessions.length > 0 ? (
         <div className="ec-sidebar__search">
-          <Search size={13} strokeWidth={1.75} />
+          <Icon as={Search} size={16} />
           <input
             value={query}
             placeholder="Search tasks and projects"
@@ -183,7 +201,7 @@ export function Sidebar({
       <ProjectsSection onOpenProject={onOpenProject} query={query} />
 
       <div className="ec-sidebar__section">
-        <span className="ec-sidebar__caption">Recents</span>
+        <h2 className="ec-heading">Recents</h2>
         <select
           className="ec-sidebar__filter"
           value={profileFilter ?? "all"}
@@ -201,7 +219,7 @@ export function Sidebar({
         </select>
       </div>
 
-      <nav className="ec-sidebar__list">
+      <nav className="ec-sidebar__list" ref={listRef}>
         {visible.length === 0 ? (
           <p className="ec-sidebar__empty">
             {sessions.length === 0 ? "No tasks yet." : "No tasks match."}
@@ -217,7 +235,8 @@ export function Sidebar({
             return (
               <div
                 key={session.id}
-                className={`ec-session${session.id === activeSessionId ? " is-active" : ""}`}
+                data-session-id={session.id}
+                className={`ec-session${parentId != null ? " ec-session--branch" : ""}${session.id === activeSessionId ? " is-active" : ""}`}
               >
                 {renamingId === session.id ? (
                   <input
@@ -246,7 +265,7 @@ export function Sidebar({
                     className="ec-session__open"
                     // The row ellipsizes long titles (branches append
                     // "— branch" freely); hover shows the whole thing.
-                    title={session.title}
+                    title={pill ? `${session.title} (${pill})` : session.title}
                     onClick={() => onOpenSession(session.id)}
                   >
                     {mark ? (
@@ -261,7 +280,7 @@ export function Sidebar({
                       a profile other than the active one wears its
                       profile's name, and only when the list mixes them. */}
                     {pill ? (
-                      <span className="ec-session__pill" title={pill}>
+                      <span className="ec-session__pill">
                         {pill}
                       </span>
                     ) : null}
@@ -276,7 +295,7 @@ export function Sidebar({
                   parentExists ? (
                     <IconButton
                       icon={GitBranch}
-                      iconSize={12}
+                      iconSize={14}
                       label="Open the task this was branched from"
                       className="ec-session__branch"
                       onClick={() => onRevealSession(parentId)}
@@ -286,7 +305,7 @@ export function Sidebar({
                       className="ec-session__branch ec-session__branch--gone"
                       title="Branched from a task that was deleted"
                     >
-                      <Icon as={GitBranch} size={12} />
+                      <Icon as={GitBranch} size={14} />
                     </span>
                   )
                 ) : null}
@@ -349,7 +368,7 @@ export function Sidebar({
         <Menu.Root>
           <Menu.Trigger asChild>
             <button className="ec-sidebar__profile" title="Switch profile">
-              <User size={14} strokeWidth={1.75} />
+              <Icon as={User} size={16} />
               {activeProfile?.name ?? "No profile"}
             </button>
           </Menu.Trigger>
@@ -372,7 +391,7 @@ export function Sidebar({
                 >
                   <span className="ec-menu__grow">{profile.name}</span>
                   {profile.id === activeProfileId ? (
-                    <Check size={13} strokeWidth={2} />
+                    <Icon as={Check} size={13} />
                   ) : null}
                 </Menu.Item>
               ))}

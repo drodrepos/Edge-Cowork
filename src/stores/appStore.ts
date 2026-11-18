@@ -52,6 +52,7 @@ interface AppStore {
   /** The project whose window fills the main area, or null when a task
       (or nothing) is open there instead. */
   openProjectId: string | null;
+  creatingProject: boolean;
   error: string | null;
   /** A quiet, transient message — the error line's calm sibling. Keyed
       so the same text twice still reads as a new notice. */
@@ -70,6 +71,7 @@ interface AppStore {
   saveProject: (project: Project) => Promise<void>;
   deleteProject: (projectId: string) => Promise<void>;
   setOpenProject: (projectId: string | null) => void;
+  setCreatingProject: (open: boolean) => void;
   /** Cut a new task from a session's history at one of its entries. */
   branchSession: (
     sessionId: string,
@@ -131,6 +133,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   activeProfileId: "",
   profileFilter: null,
   openProjectId: null,
+  creatingProject: false,
   error: null,
   notice: null,
 
@@ -225,6 +228,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setOpenProject: (projectId) => set({ openProjectId: projectId }),
+
+  setCreatingProject: (open) => set({ creatingProject: open }),
 
   branchSession: async (sessionId, entryId, title) => {
     const session = await api.branchSession(sessionId, entryId, title);

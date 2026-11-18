@@ -59,7 +59,7 @@
   background: var(--bg-surface);
   box-shadow: var(--shadow-popover);
   color: var(--danger);
-  font-size: 12.5px;
+  font-size: var(--type-md);
   pointer-events: auto;
 }
 

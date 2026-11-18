@@ -11,10 +11,10 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Check, Folder } from "lucide-react";
 import { useAppStore } from "@/stores/appStore";
-import { Button } from "@/components/ui/primitives";
+import { Button, Icon } from "@/components/ui/primitives";
 import { folderName } from "@/lib/folderName";
 
-/** Longer lists belong to Settings › Folder Access, not a composer menu. */
+/** Longer lists belong to Settings › Folder access, not a composer menu. */
 const QUICK_PICK_LIMIT = 5;
 
 export function FolderChip({ sessionId }: { sessionId: string }) {
@@ -82,8 +82,15 @@ export function FolderChip({ sessionId }: { sessionId: string }) {
     <>
       <Menu.Root>
         <Menu.Trigger asChild>
-          <button className="ec-composer__chip" title="Working folders">
-            <Folder size={14} strokeWidth={1.75} />
+          <button
+            className="ec-composer__chip ec-composer__chip--folder"
+            title={
+              attached.length === 0
+                ? "Working folders"
+                : `Working folders: ${attached.map((path) => folderName(path)).join(", ")}`
+            }
+          >
+            <Icon as={Folder} size={14} />
             <span className="ec-composer__chip-label">{label}</span>
           </button>
         </Menu.Trigger>
@@ -97,7 +104,7 @@ export function FolderChip({ sessionId }: { sessionId: string }) {
                 onSelect={() => void detach(path)}
               >
                 <span className="ec-menu__grow">{folderName(path)}</span>
-                <Check size={13} strokeWidth={2} />
+                <Icon as={Check} size={13} />
               </Menu.Item>
             ))}
             {attached.length > 0 && quickPick.length > 0 ? (

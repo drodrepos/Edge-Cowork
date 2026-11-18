@@ -18,26 +18,30 @@
   flex-shrink: 0;
 }
 
-/* The app's name anchors the desk; buttons stay quiet beneath it.
-   Weight contrast splits the family mark ("Edge") from the product word. */
 .ec-sidebar__brand {
-  margin: 0 0 var(--s3);
+  margin: 0 0 var(--s2);
   font-size: 16px;
   font-weight: 400;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
+  word-spacing: -0.04em;
   color: var(--text-primary);
 }
 .ec-sidebar__brand strong {
-  font-weight: 700;
+  font-weight: 650;
+}
+.ec-sidebar__product {
+  color: var(--text-secondary);
 }
 /* The mark is the way home: a button that reads as the mark until hovered,
-   when it lights up like the rows beneath it. */
+   when it lights up like the rows beneath it. Inline-block, not flex — a
+   flex button drops the space between the two words. */
 .ec-sidebar__home {
-  display: inline-flex;
-  align-items: center;
+  display: inline-block;
   height: 28px;
-  padding: 0 6px;
+  padding: 0 var(--inset);
   border-radius: var(--r-chip);
+  line-height: 28px;
+  white-space: nowrap;
   color: inherit;
   letter-spacing: inherit;
 }
@@ -45,35 +49,38 @@
   background: var(--bg-hover);
 }
 
-/* An affordance, not a monument: reads as a row, lights up on hover. */
 .ec-sidebar__new {
   display: flex;
   align-items: center;
   gap: var(--s2);
   width: 100%;
-  height: 30px;
-  padding: 0 6px;
-  margin-bottom: var(--s2);
+  height: var(--row);
+  padding: 0 var(--inset);
+  margin-bottom: var(--s1);
   border-radius: var(--r-chip);
-  font-size: 13px;
-  color: var(--text-secondary);
+  font-size: var(--type-md);
+  font-weight: 500;
+  color: var(--text-primary);
 }
 .ec-sidebar__new:hover {
   background: var(--bg-hover);
-  color: var(--text-primary);
+}
+.ec-sidebar__new svg {
+  flex-shrink: 0;
 }
 
-/* Inset search on the desk. */
 .ec-sidebar__search {
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 8px;
-  margin-bottom: var(--s3);
+  gap: var(--s2);
+  height: var(--row);
+  padding: 0 var(--inset);
   border-radius: var(--r-chip);
   background: var(--bg-active);
   color: var(--text-secondary);
+}
+.ec-sidebar__search svg {
+  flex-shrink: 0;
 }
 .ec-sidebar__search input {
   flex: 1;
@@ -81,7 +88,7 @@
   border: none;
   background: transparent;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: var(--type-md);
   user-select: text;
 }
 .ec-sidebar__search input::placeholder {
@@ -96,27 +103,47 @@
   align-items: center;
   justify-content: space-between;
   gap: var(--s2);
-  padding: 0 6px var(--s1);
+  height: var(--row-heading);
+  margin-top: var(--section-gap);
+  padding: 0 var(--inset);
 }
 
 /* The Projects block sits above Recents; its rows reuse the session row
-   styles, and the block keeps a gap before the next caption. Empty is
-   fine — the + button is the affordance. It scrolls past a screenful and
-   never grows past 40% of the sidebar: as an unshrinkable flex item, a
-   long list crushed Recents to zero height and spilled unclickable rows
-   past the window edge (unit review). */
+   styles. It scrolls past a screenful and never grows past 40% of the
+   sidebar: as an unshrinkable flex item, a long list crushed Recents to
+   zero height and spilled unclickable rows past the window edge (unit
+   review). */
 .ec-projects {
-  margin-bottom: var(--s3);
   flex: 0 1 auto;
   min-height: 0;
   max-height: 40%;
+  padding-top: var(--s1);
   overflow-y: auto;
 }
-.ec-projects__new {
+.ec-session--project .ec-session__open {
+  gap: var(--s2);
+}
+.ec-session--project .ec-session__open > svg {
   flex-shrink: 0;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
+}
+.ec-session--project .ec-session__title {
+  font-weight: 500;
+}
+.ec-projects__new {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  height: var(--row);
+  padding: 0 var(--inset);
+  border-radius: var(--r-chip);
+  font-size: var(--type-md);
+  color: var(--text-secondary);
 }
 .ec-projects__new:hover {
+  background: var(--bg-hover);
   color: var(--text-primary);
 }
 
@@ -134,25 +161,21 @@
 .ec-projects__remove:hover {
   color: var(--danger);
 }
-/* These sit on the desk permanently — secondary, not tertiary. */
-.ec-sidebar__caption {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-secondary);
-}
 .ec-sidebar__filter {
   max-width: 120px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: var(--type-xs);
   text-align: right;
 }
 
 .ec-sidebar__list {
   flex: 1;
   min-height: 0;
+  padding-top: var(--s1);
   overflow-y: auto;
+  scroll-padding-block: 16px 24px;
   /* Soft fade instead of a hard cut at the bottom. */
   mask-image: linear-gradient(
     to bottom,
@@ -161,10 +184,41 @@
   );
 }
 
+@property --fade-top {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@keyframes ec-fade-top {
+  to {
+    --fade-top: 16px;
+  }
+}
+@supports (animation-timeline: scroll()) {
+  .ec-projects {
+    mask-image: linear-gradient(to bottom, transparent 0, #000 var(--fade-top));
+    animation: ec-fade-top linear both;
+    animation-timeline: scroll(self);
+    animation-range: 0 16px;
+  }
+  .ec-sidebar__list {
+    mask-image: linear-gradient(
+      to bottom,
+      transparent 0,
+      #000 var(--fade-top),
+      #000 calc(100% - 24px),
+      transparent 100%
+    );
+    animation: ec-fade-top linear both;
+    animation-timeline: scroll(self);
+    animation-range: 0 16px;
+  }
+}
+
 .ec-sidebar__empty {
-  padding: var(--s3) 6px;
+  padding: var(--s2) var(--inset);
   margin: 0;
-  font-size: 12px;
+  font-size: var(--type-md);
   color: var(--text-secondary);
 }
 
@@ -186,9 +240,10 @@
   flex: 1;
   min-width: 0;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: var(--s2);
-  padding: 7px 6px;
+  height: var(--row);
+  padding: 0 var(--inset);
   text-align: left;
 }
 .ec-session__title {
@@ -197,21 +252,18 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 13px;
+  font-size: var(--type-md);
+  line-height: 18px;
 }
-/* The profile pill: small, dimmed, before the title, ellipsized so a
-   long profile name cannot push the title off the row. */
 .ec-session__pill {
+  order: 1;
   flex-shrink: 0;
-  max-width: 76px;
+  max-width: 72px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  padding: 1px 6px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--r-pill);
-  font-size: 10px;
-  line-height: 14px;
+  font-size: var(--type-xs);
+  line-height: 18px;
   color: var(--text-tertiary);
 }
 
@@ -239,13 +291,13 @@
 .ec-session__rename {
   flex: 1;
   min-width: 0;
-  margin: 4px 6px;
-  padding: 3px 6px;
+  margin: 3px 2px;
+  padding: 2px 5px;
   border: 1px solid var(--accent);
   border-radius: 4px;
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 13px;
+  font-size: var(--type-md);
   user-select: text;
 }
 
@@ -268,8 +320,10 @@ button.ec-session__branch:hover {
 }
 
 .ec-session__menu {
+  position: absolute;
+  top: 1px;
+  right: 0;
   opacity: 0;
-  flex-shrink: 0;
 }
 .ec-session:hover .ec-session__menu,
 .ec-session__menu:focus-visible,
@@ -277,6 +331,20 @@ button.ec-session__branch:hover {
    fade out from under an open menu. */
 .ec-session__menu[data-state="open"] {
   opacity: 1;
+}
+/* A branch row keeps the space at rest, so its branch icon never moves. */
+.ec-sidebar__list .ec-session:hover,
+.ec-sidebar__list .ec-session--branch,
+.ec-session:has(> .ec-session__menu:focus-visible),
+.ec-session:has(> .ec-session__menu[data-state="open"]) {
+  padding-right: 28px;
+}
+.ec-sidebar__list .ec-session:not(.ec-session--branch):hover .ec-session__pill,
+.ec-session:not(.ec-session--branch):has(> .ec-session__menu:focus-visible)
+  .ec-session__pill,
+.ec-session:not(.ec-session--branch):has(> .ec-session__menu[data-state="open"])
+  .ec-session__pill {
+  display: none;
 }
 
 .ec-sidebar__footer {
@@ -289,10 +357,11 @@ button.ec-session__branch:hover {
 .ec-sidebar__profile {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
+  gap: var(--s2);
+  height: 28px;
+  padding: 0 var(--inset);
   border-radius: var(--r-chip);
-  font-size: 12px;
+  font-size: var(--type-md);
   color: var(--text-secondary);
 }
 .ec-sidebar__profile:hover,

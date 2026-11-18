@@ -1,18 +1,18 @@
 /**
- * The sidebar's Projects block: the list and the new-project button. A
+ * The sidebar's Projects block: the list and the new-project row. A
  * row opens the project's window in the main area — management (edit,
- * delete) lives there, not in a row menu — and + creates a project and
- * opens its window. A project whose file cannot be read is listed too,
- * as "Unreadable project" with a Remove control: skipped silently, it
- * took its instructions out of every task's runs with nothing on screen
- * to act on (live run, 2026-08-23).
+ * delete) lives there, not in a row menu — and New project creates a
+ * project and opens its window. A project whose file cannot be read is
+ * listed too, as "Unreadable project" with a Remove control: skipped
+ * silently, it took its instructions out of every task's runs with
+ * nothing on screen to act on (live run, 2026-08-23).
  */
 
 import { useState } from "react";
-import { Plus, X } from "lucide-react";
+import { Layers, Plus, X } from "lucide-react";
 import type { DamagedProject, Project } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
-import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
+import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
 import { ProjectEditor } from "./ProjectEditor";
 
 export function ProjectsSection({
@@ -30,7 +30,8 @@ export function ProjectsSection({
   const saveProject = useAppStore((s) => s.saveProject);
   const deleteProject = useAppStore((s) => s.deleteProject);
   const setError = useAppStore((s) => s.setError);
-  const [creating, setCreating] = useState(false);
+  const creating = useAppStore((s) => s.creatingProject);
+  const setCreating = useAppStore((s) => s.setCreatingProject);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [removing, setRemoving] = useState<DamagedProject | null>(null);
@@ -70,27 +71,21 @@ export function ProjectsSection({
   return (
     <>
       <div className="ec-sidebar__section">
-        <span className="ec-sidebar__caption">Projects</span>
-        <IconButton
-          icon={Plus}
-          iconSize={13}
-          label="New project"
-          className="ec-projects__new"
-          onClick={() => setCreating(true)}
-        />
+        <h2 className="ec-heading">Projects</h2>
       </div>
 
       <nav className="ec-projects">
         {shown.map((project) => (
           <div
             key={project.id}
-            className={`ec-session${openProjectId === project.id ? " is-active" : ""}`}
+            className={`ec-session ec-session--project${openProjectId === project.id ? " is-active" : ""}`}
           >
             <button
               className="ec-session__open"
               title={project.name}
               onClick={() => onOpenProject(project.id)}
             >
+              <Icon as={Layers} size={16} />
               <span className="ec-session__title">{project.name}</span>
             </button>
           </div>
@@ -101,15 +96,16 @@ export function ProjectsSection({
           ? damaged.map((d) => (
               <div
                 key={d.id}
-                className="ec-session ec-projects__damaged"
+                className="ec-session ec-session--project ec-projects__damaged"
                 title={`${d.id}\n${d.error}`}
               >
                 <span className="ec-session__open">
+                  <Icon as={Layers} size={16} />
                   <span className="ec-session__title">Unreadable project</span>
                 </span>
                 <IconButton
                   icon={X}
-                  iconSize={12}
+                  iconSize={14}
                   label="Remove this unreadable project"
                   className="ec-projects__remove"
                   onClick={() => setRemoving(d)}
@@ -118,6 +114,10 @@ export function ProjectsSection({
             ))
           : null}
       </nav>
+      <button className="ec-projects__new" onClick={() => setCreating(true)}>
+        <Icon as={Plus} size={16} />
+        New project
+      </button>
 
       {creating ? (
         <ProjectEditor

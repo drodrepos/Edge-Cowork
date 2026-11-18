@@ -61,7 +61,19 @@
     sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
-  --icon-stroke: 1.75;
+  /* The composer input and the user's message stay at 14px. */
+  --type-xs: 11px;
+  --type-sm: 12px;
+  --type-md: 13px;
+  --type-lg: 15px;
+  --type-xl: 18px;
+
+  --row: 30px;
+  --row-sm: 26px;
+  --row-heading: 24px;
+  --inset: 8px;
+  --section-gap: 20px;
+
   color-scheme: light;
 }
 

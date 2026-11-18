@@ -772,7 +772,7 @@ fn build_runtime(
             .map_err(|e| {
                 AppError::Message(format!(
                     "The API key for {} could not be read from your keychain ({e}). \
-                     Replace it in Settings › Web Search, or set this task's search to Off.",
+                     Replace it in Settings › Web search, or set this task's search to Off.",
                     provider.kind.display_name()
                 ))
             })?;
@@ -1697,7 +1697,7 @@ pub fn set_search_provider(
         && state.settings()?.search_provider(id).is_none()
     {
         return Err(AppError::Message(
-            "That search provider is no longer set up. Pick another, or add one in Settings › Web Search."
+            "That search provider is no longer set up. Pick another, or add one in Settings › Web search."
                 .into(),
         ));
     }

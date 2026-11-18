@@ -26,7 +26,7 @@
   justify-content: space-between;
   gap: var(--s2);
   padding: 2px 0 2px 2px;
-  font-size: 12.5px;
+  font-size: var(--type-md);
 }
 /* Name over path: the path is what an error names and what tells two
    same-named folders apart. */
@@ -42,14 +42,14 @@
   white-space: nowrap;
 }
 .ec-projed__folderpath {
-  font-size: 10.5px;
+  font-size: var(--type-xs);
   color: var(--text-tertiary);
 }
 
 .ec-projed__add {
   align-self: flex-start;
   padding: 3px 0;
-  font-size: 12.5px;
+  font-size: var(--type-md);
   color: var(--text-secondary);
 }
 .ec-projed__add:hover {
@@ -59,7 +59,7 @@
 /* The one standing warning for the folder list, and the trim note. */
 .ec-projed__hint {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--type-sm);
   line-height: 1.5;
   color: var(--text-tertiary);
 }
@@ -67,7 +67,7 @@
 /* A save or picker failure, inline — the draft stays on screen with it. */
 .ec-projed__error {
   margin: 0;
-  font-size: 11.5px;
+  font-size: var(--type-sm);
   line-height: 1.5;
   color: var(--danger);
 }

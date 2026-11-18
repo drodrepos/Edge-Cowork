@@ -5,6 +5,8 @@ import type { LucideIcon } from "lucide-react";
 import type { ButtonHTMLAttributes, ReactNode } from "react";
 import "./primitives.css";
 
+const ICON_STROKE = 1.5;
+
 export function Icon({
   as: Component,
   size = 16,
@@ -12,7 +14,9 @@ export function Icon({
   as: LucideIcon;
   size?: number;
 }) {
-  return <Component size={size} strokeWidth={1.75} absoluteStrokeWidth />;
+  return (
+    <Component size={size} strokeWidth={ICON_STROKE} absoluteStrokeWidth />
+  );
 }
 
 type ButtonVariant = "filled" | "outline" | "ghost" | "danger";

@@ -12,7 +12,7 @@ import * as api from "@/ipc/commands";
 import type { PlanStep } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
-import { IconButton } from "@/components/ui/primitives";
+import { Icon, IconButton } from "@/components/ui/primitives";
 import { changedLabel } from "@/lib/railState";
 import { folderName } from "@/lib/folderName";
 import "./RightRail.css";
@@ -60,7 +60,7 @@ export function RightRail({
     >
       {plan ? (
         <section className="ec-rail__section">
-          <h3 className="ec-rail__caption">Progress</h3>
+          <h3 className="ec-heading ec-rail__caption">Progress</h3>
           <ol className="ec-rail__steps">
             {plan.steps.map((step, i) => (
               <PlanRow key={i} step={step} />
@@ -71,7 +71,7 @@ export function RightRail({
       ) : null}
 
       <section className="ec-rail__section">
-        <h3 className="ec-rail__caption">Working folders</h3>
+        <h3 className="ec-heading ec-rail__caption">Working folders</h3>
         {folders && folders.length > 0 ? (
           <ul className="ec-rail__list">
             {folders.map((path) => (
@@ -92,7 +92,7 @@ export function RightRail({
         )}
         {changed.length > 0 ? (
           <>
-            <h4 className="ec-rail__subcaption">Changed by this task</h4>
+            <h4 className="ec-heading ec-rail__subcaption">Changed by this task</h4>
             <ul className="ec-rail__list">
               {changed.length > CHANGED_ROWS ? (
                 <li className="ec-rail__empty">
@@ -159,15 +159,15 @@ function PathRow({
     <li className="ec-rail__row">
       <span className="ec-rail__leaf" title={path}>
         {icon === "folder" ? (
-          <Folder size={13} strokeWidth={1.75} />
+          <Icon as={Folder} size={14} />
         ) : (
-          <File size={13} strokeWidth={1.75} />
+          <Icon as={File} size={14} />
         )}
         <span className="ec-rail__name">{name}</span>
       </span>
       <IconButton
         icon={ExternalLink}
-        iconSize={12}
+        iconSize={14}
         label="Reveal in Finder"
         className="ec-rail__reveal"
         onClick={() => void api.revealPath(sessionId, path).catch(onError)}

@@ -82,6 +82,7 @@ beforeEach(() => {
     projects: [],
     damagedProjects: [],
     openProjectId: null,
+    creatingProject: false,
     profiles: [],
     activeProfileId: "",
     profileFilter: null,

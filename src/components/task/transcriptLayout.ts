@@ -16,3 +16,15 @@ export function splitTrailingPending(items: readonly TranscriptItem[]): {
   while (end > 0 && items[end - 1].pending) end -= 1;
   return { settled: items.slice(0, end), waiting: items.slice(end) };
 }
+
+export function turnSpacing(
+  item: TranscriptItem,
+  hasFiles: boolean,
+): "steps" | "opens-with-steps" | "mid-run" | null {
+  if (item.kind !== "assistant") return null;
+  const stopped = Boolean(item.interrupted || item.cutShort);
+  const acted = Boolean(item.actions?.length);
+  if (!item.text.trim() && !stopped && !hasFiles) return "steps";
+  if (!acted && !item.thinking) return null;
+  return acted && !stopped && !hasFiles ? "mid-run" : "opens-with-steps";
+}

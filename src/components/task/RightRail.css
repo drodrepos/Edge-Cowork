@@ -6,28 +6,22 @@
   width: var(--rail-width);
   flex-shrink: 0;
   overflow-y: auto;
-  padding: var(--s3) var(--s4) var(--s5);
+  padding: var(--s2) var(--s3) var(--s5);
   border-left: 1px solid var(--border-hairline);
 }
 
 .ec-rail__section + .ec-rail__section {
-  margin-top: var(--s5);
+  margin-top: var(--section-gap);
 }
 
-/* Same caption as the sidebar's sections, so the app has one idiom. */
 .ec-rail__caption {
-  margin: 0 0 var(--s2);
-  padding: 0 4px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--text-secondary);
+  margin-bottom: 2px;
+  padding: 0 var(--inset);
 }
 .ec-rail__subcaption {
-  margin: var(--s3) 0 var(--s1);
-  padding: 0 4px;
-  font-size: 11px;
+  margin: var(--s2) 0 2px;
+  padding: 0 var(--inset);
   font-weight: 500;
-  color: var(--text-tertiary);
 }
 
 /* ------------------------------------------------------------ progress */
@@ -35,16 +29,16 @@
 .ec-rail__steps {
   display: flex;
   flex-direction: column;
-  gap: 6px;
   margin: 0;
-  padding: 0 4px;
+  padding: 0 var(--inset);
   list-style: none;
 }
 .ec-rail__step {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
-  font-size: 12.5px;
+  gap: var(--s2);
+  padding: 4px 0;
+  font-size: var(--type-md);
   line-height: 18px;
   color: var(--text-primary);
 }
@@ -93,8 +87,8 @@
 }
 .ec-rail__note {
   margin: var(--s2) 0 0;
-  padding: 0 4px;
-  font-size: 12px;
+  padding: 0 var(--inset);
+  font-size: var(--type-sm);
   color: var(--text-secondary);
 }
 
@@ -109,8 +103,8 @@
   display: flex;
   align-items: center;
   min-width: 0;
-  height: 24px;
-  border-radius: 4px;
+  height: var(--row-sm);
+  border-radius: var(--r-chip);
 }
 .ec-rail__row:hover {
   background: var(--bg-hover);
@@ -118,17 +112,18 @@
 .ec-rail__leaf {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: var(--s2);
   flex: 1;
   min-width: 0;
   height: 100%;
-  padding: 0 4px;
-  font-size: 12.5px;
+  padding: 0 0 0 var(--inset);
+  font-size: var(--type-md);
   color: var(--text-primary);
 }
 /* Icons keep their size; only the name beside them gives way. */
 .ec-rail__leaf > svg {
   flex-shrink: 0;
+  color: var(--text-secondary);
 }
 .ec-rail__name {
   min-width: 0;
@@ -141,6 +136,7 @@
   flex-shrink: 0;
   width: 22px;
   height: 22px;
+  margin-right: 2px;
   opacity: 0;
 }
 .ec-rail__row:hover .ec-rail__reveal,
@@ -149,15 +145,15 @@
 }
 .ec-rail__empty {
   margin: 0;
-  padding: 2px 4px;
-  font-size: 12px;
+  padding: 2px var(--inset);
+  font-size: var(--type-sm);
   color: var(--text-tertiary);
   overflow-wrap: anywhere;
 }
 .ec-rail__link {
   margin-top: var(--s2);
-  padding: 0 4px;
-  font-size: 12px;
+  padding: 0 var(--inset);
+  font-size: var(--type-sm);
   color: var(--text-secondary);
   text-decoration: underline;
 }

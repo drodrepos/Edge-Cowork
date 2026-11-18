@@ -23,6 +23,7 @@ import {
   pauseLine,
   reasonLine,
 } from "./approvalCard";
+import { Icon } from "@/components/ui/primitives";
 import "./InteractionCards.css";
 
 export function ApprovalCard({
@@ -69,18 +70,18 @@ export function ApprovalCard({
     >
       <header className="ec-card__head">
         {request.destructive ? (
-          <Trash2 size={15} strokeWidth={1.75} />
+          <Icon as={Trash2} size={15} />
         ) : request.pausedAfter != null ? (
-          <PauseCircle size={15} strokeWidth={1.75} />
+          <Icon as={PauseCircle} size={15} />
         ) : (
-          <ShieldQuestion size={15} strokeWidth={1.75} />
+          <Icon as={ShieldQuestion} size={15} />
         )}
         <span className="ec-card__title">{request.summary}</span>
       </header>
 
       {request.destructive ? (
         <p className="ec-card__warn">
-          <AlertTriangle size={13} strokeWidth={1.75} />
+          <Icon as={AlertTriangle} size={13} />
           Items go to the Trash and can be restored.
         </p>
       ) : null}
@@ -98,7 +99,7 @@ export function ApprovalCard({
       {escalated ? (
         <div>
           <p className="ec-card__warn">
-            <AlertTriangle size={13} strokeWidth={1.75} />
+            <Icon as={AlertTriangle} size={13} />
             Its usual confinement can’t be applied here.
           </p>
           <p className="ec-card__pause">
@@ -110,7 +111,7 @@ export function ApprovalCard({
 
       {request.backupError != null ? (
         <p className="ec-card__warn">
-          <AlertTriangle size={13} strokeWidth={1.75} />
+          <Icon as={AlertTriangle} size={13} />
           {request.tier === "shell" ? (
             // A tree clone failed (or was cleared while this card sat
             // parked); nothing is retaken on approval.

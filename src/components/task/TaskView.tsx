@@ -7,10 +7,12 @@ import {
   Cloud,
   Copy,
   GitBranch,
+  Layers,
   Monitor,
   MoreHorizontal,
   PanelRight,
   Square,
+  SquarePen,
   X,
 } from "lucide-react";
 import { activeModel, useAppStore } from "@/stores/appStore";
@@ -22,6 +24,7 @@ import {
 } from "@/stores/taskStore";
 import type { TranscriptItem } from "@/stores/taskStore";
 import {
+  Button,
   ConfirmDialog,
   EmptyState,
   Icon,
@@ -36,7 +39,7 @@ import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
 import { composerState } from "./composerState";
 import { modelChipLabel } from "./modelChipLabel";
-import { splitTrailingPending } from "./transcriptLayout";
+import { splitTrailingPending, turnSpacing } from "./transcriptLayout";
 import { workingLabel } from "./workingLabel";
 import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
@@ -47,12 +50,14 @@ import "./TaskView.css";
 const NO_FOLDERS: readonly string[] = [];
 
 export function TaskView({
+  onNewTask,
   onOpenSettings,
   onManageSearch,
   onRevealTask,
   onOpenProject,
   inert = false,
 }: {
+  onNewTask: () => void;
   onOpenSettings: () => void;
   onManageSearch: () => void;
   /** Opens a task wherever it is, clearing any filter that would hide it
@@ -99,6 +104,7 @@ export function TaskView({
   const sessions = useAppStore((s) => s.sessions);
   const setAppError = useAppStore((s) => s.setError);
   const setRailOpen = useAppStore((s) => s.setRailOpen);
+  const setCreatingProject = useAppStore((s) => s.setCreatingProject);
   const railOpen = settings?.rail_open ?? true;
   const narrow = useNarrowWindow();
   const [peek, setPeek] = useState(false);
@@ -321,7 +327,21 @@ export function TaskView({
   if (!sessionId) {
     return (
       <section className="ec-task" inert={inert}>
-        <EmptyState title="Select a task, or start a new one." />
+        <EmptyState title="No task open">
+          Pick a task or project from the sidebar, or start something new.
+          <div className="ec-empty__actions">
+            <Button variant="outline" icon={SquarePen} onClick={onNewTask}>
+              New task
+            </Button>
+            <Button
+              variant="outline"
+              icon={Layers}
+              onClick={() => setCreatingProject(true)}
+            >
+              New project
+            </Button>
+          </div>
+        </EmptyState>
       </section>
     );
   }
@@ -341,6 +361,7 @@ export function TaskView({
                 title={`Open the ${taskProject.name} project`}
                 onClick={() => onOpenProject(taskProject.id)}
               >
+                <Icon as={Layers} size={14} />
                 {taskProject.name} ›
               </button>
             ) : null}
@@ -371,7 +392,7 @@ export function TaskView({
               <Menu.Trigger asChild>
                 <IconButton
                   icon={MoreHorizontal}
-                  iconSize={14}
+                  iconSize={16}
                   label={`Actions for ${session.title}`}
                   className="ec-task__headmenu"
                 />
@@ -411,7 +432,7 @@ export function TaskView({
             </Menu.Root>
             <IconButton
               icon={PanelRight}
-              iconSize={14}
+              iconSize={16}
               label={railShown ? "Hide details" : "Show details"}
               aria-pressed={railShown}
               className={`ec-task__railtoggle${railShown ? " is-on" : ""}`}
@@ -478,7 +499,12 @@ export function TaskView({
                     // Same group/tools structure as user messages on purpose: the
                     // copy control's reveal CSS then has one branch, not two that
                     // must be kept in sync.
-                    <div key={item.key} className="ec-msg-group">
+                    <div
+                      key={item.key}
+                      className={groupClass(
+                        turnSpacing(item, Boolean(files[item.key]?.length)),
+                      )}
+                    >
                       <div className="ec-msg ec-msg--assistant">
                         {item.thinking ? (
                           <ThinkingDisclosure
@@ -489,7 +515,7 @@ export function TaskView({
                         {item.actions?.length ? (
                           <ActionList actions={item.actions} />
                         ) : null}
-                        {item.text ? (
+                        {item.text.trim() ? (
                           <div className="ec-prose selectable">
                             <ReplyMarkdown text={item.text} />
                           </div>
@@ -518,7 +544,7 @@ export function TaskView({
                     — same shape as the user-message cuts ruled out in the
                     same live run (2026-08-23). Action rows are the app's
                     own receipts: no copy, no branch, no tools row. */}
-                      {item.text ? (
+                      {item.text.trim() ? (
                         <div className="ec-msg__tools">
                           <CopyButton text={item.text} label="Copy the reply" />
                           {isBranchPoint(item) ? (
@@ -649,14 +675,14 @@ export function TaskView({
                 <FolderChip sessionId={sessionId} />
                 <PermissionModeChip sessionId={sessionId} />
                 <button
-                  className="ec-composer__chip"
+                  className="ec-composer__chip ec-composer__chip--model"
                   title={modelChipLabel(model)}
                   onClick={onOpenSettings}
                 >
                   {model?.kind === "cloud" ? (
-                    <Cloud size={14} strokeWidth={1.75} />
+                    <Icon as={Cloud} size={14} />
                   ) : (
-                    <Monitor size={14} strokeWidth={1.75} />
+                    <Icon as={Monitor} size={14} />
                   )}
                   <span className="ec-composer__chip-label ec-composer__chip-label--model">
                     {modelChipLabel(model)}
@@ -928,4 +954,8 @@ function formatDuration(ms: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}m ${seconds}s`;
+}
+
+function groupClass(spacing: ReturnType<typeof turnSpacing>): string {
+  return spacing ? `ec-msg-group ec-msg-group--${spacing}` : "ec-msg-group";
 }

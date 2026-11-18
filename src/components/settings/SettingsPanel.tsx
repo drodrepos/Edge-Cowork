@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Trash2,
+  User,
   X,
 } from "lucide-react";
 import { SkillGuide } from "./SkillGuide";
@@ -35,6 +36,7 @@ import {
   Button,
   ConfirmDialog,
   Field,
+  Icon,
   IconButton,
   SegmentedControl,
 } from "@/components/ui/primitives";
@@ -119,8 +121,8 @@ export function SettingsPanel({
           {(
             [
               ["models", "Models"],
-              ["search", "Web Search"],
-              ["folders", "Folder Access"],
+              ["search", "Web search"],
+              ["folders", "Folder access"],
               ["profiles", "Profiles"],
               ["skills", "Skills"],
               ["notifications", "Notifications"],
@@ -145,7 +147,7 @@ export function SettingsPanel({
           {pane === "models" ? <ModelsPane onChosen={onClose} /> : null}
           {pane === "search" ? <WebSearchPane /> : null}
           {pane === "folders" ? <FoldersPane /> : null}
-          {pane === "profiles" ? <ProfilesPane /> : null}
+          {pane === "profiles" ? <ProfilesPane onChosen={onClose} /> : null}
           {pane === "skills" ? <SkillsPane /> : null}
           {pane === "notifications" ? <NotificationsPane /> : null}
           {pane === "appearance" ? <AppearancePane /> : null}
@@ -232,7 +234,8 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
 
   return (
     <>
-      <h2 className="ec-settings__h2">On this Mac</h2>
+      <h2 className="ec-settings__pane-title">Models</h2>
+      <h2 className="ec-heading ec-settings__h2">On this Mac</h2>
       <p className="ec-settings__lede">
         Edge Cowork looks for model servers running on your computer. Start one,
         then scan to pick up the models it offers.
@@ -281,9 +284,9 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
                 onClick={() => void addLocal(endpoint, id)}
               >
                 {added ? (
-                  <Check size={13} strokeWidth={1.75} />
+                  <Icon as={Check} size={13} />
                 ) : (
-                  <Plus size={13} strokeWidth={1.75} />
+                  <Icon as={Plus} size={13} />
                 )}
                 {id}
                 {added ? (
@@ -295,7 +298,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
         </div>
       ))}
 
-      <h2 className="ec-settings__h2">Your models</h2>
+      <h2 className="ec-heading ec-settings__h2">Your models</h2>
       {configs.length === 0 ? (
         <p className="ec-settings__note">Nothing configured yet.</p>
       ) : (
@@ -305,9 +308,9 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
               <div className="ec-model__static">
                 <span className="ec-model__icon">
                   {config.kind === "cloud" ? (
-                    <Cloud size={14} strokeWidth={1.75} />
+                    <Icon as={Cloud} size={14} />
                   ) : (
-                    <Monitor size={14} strokeWidth={1.75} />
+                    <Icon as={Monitor} size={14} />
                   )}
                 </span>
                 <div className="ec-model__text">
@@ -326,6 +329,8 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
               {config.tool_use === "works" &&
               !(config.id in checkProblems) ? null : (
                 <Button
+                  variant="outline"
+                  className="ec-btn--row"
                   aria-label={`Check whether ${config.label} can use the app's tools`}
                   disabled={
                     editing !== null || checkingModels.includes(config.id)
@@ -339,6 +344,8 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
                 <span className="ec-model__active">In use</span>
               ) : config.tool_use === "unsupported" ? null : (
                 <Button
+                  variant="outline"
+                  className="ec-btn--row"
                   aria-label={`Select ${config.label}`}
                   disabled={editing !== null}
                   onClick={() => void choose(config.id)}
@@ -347,6 +354,8 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
                 </Button>
               )}
               <Button
+                variant="outline"
+                className="ec-btn--row"
                 aria-label={`Edit ${config.label}`}
                 disabled={editing !== null}
                 onClick={() => setEditing(config)}
@@ -355,6 +364,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
               </Button>
               <IconButton
                 icon={Trash2}
+                className="ec-btn--danger-hover"
                 label={`Remove ${config.label}`}
                 disabled={editing !== null}
                 onClick={() => setConfirmDelete(config)}
@@ -634,7 +644,7 @@ function ModelEditor({
             <span className="ec-field__hint">
               Only for services that search the web on every request by
               themselves. If yours searches only when asked, leave this off and
-              add a search provider in Settings › Web Search. While this is on,
+              add a search provider in Settings › Web search. While this is on,
               the composer's search chip reads “included with model” and Edge
               Cowork's own web search is not offered.
             </span>
@@ -645,7 +655,9 @@ function ModelEditor({
       {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 
       <div className="ec-editor__actions">
-        <Button onClick={onCancel}>Cancel</Button>
+        <Button variant="outline" onClick={onCancel}>
+          Cancel
+        </Button>
         <Button
           variant="filled"
           disabled={!valid || saving}
@@ -694,6 +706,7 @@ function FoldersPane() {
   // number, so this copy can never promise a window the GC doesn't keep.
   const [backupStats, setBackupStats] = useState<BackupStats | null>(null);
   const [clearing, setClearing] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -712,7 +725,7 @@ function FoldersPane() {
 
   return (
     <>
-      <h2 className="ec-settings__h2">Folder Access</h2>
+      <h2 className="ec-settings__pane-title">Folder access</h2>
       <p className="ec-settings__lede">
         Folders you marked “Always allow” — any task can attach them without
         asking you again. Revoking one only removes that shortcut: tasks it was
@@ -729,7 +742,7 @@ function FoldersPane() {
           {grants.map((grant) => (
             <li key={grant.path} className="ec-model">
               <span className="ec-model__icon">
-                <Folder size={15} strokeWidth={1.75} />
+                <Icon as={Folder} size={15} />
               </span>
               <span className="ec-model__text" title={grant.path}>
                 <span className="ec-model__label">
@@ -740,6 +753,8 @@ function FoldersPane() {
                 </span>
               </span>
               <Button
+                variant="outline"
+                className="ec-btn--row"
                 onClick={async () => {
                   setError(null);
                   try {
@@ -757,7 +772,7 @@ function FoldersPane() {
       )}
       {error ? <p className="ec-settings__error">{error}</p> : null}
 
-      <h2 className="ec-settings__h2">Backups</h2>
+      <h2 className="ec-heading ec-settings__h2">Backups</h2>
       <p className="ec-settings__lede">
         Before the agent first changes a file, a copy is kept for{" "}
         {backupStats?.retentionDays ?? 30} days
@@ -767,8 +782,20 @@ function FoldersPane() {
       </p>
       <Button
         variant="outline"
+        className="ec-btn--danger-hover"
         disabled={clearing || backupStats?.totalBytes === 0}
-        onClick={async () => {
+        onClick={() => setConfirmClear(true)}
+      >
+        {clearing ? "Clearing…" : "Clear now"}
+      </Button>
+      <ConfirmDialog
+        open={confirmClear}
+        title="Delete all file backups?"
+        body="Every copy kept from before the agent changed a file will be deleted, for every task. This can't be undone."
+        confirmLabel="Delete"
+        onCancel={() => setConfirmClear(false)}
+        onConfirm={async () => {
+          setConfirmClear(false);
           setClearing(true);
           setError(null);
           try {
@@ -779,9 +806,7 @@ function FoldersPane() {
             setClearing(false);
           }
         }}
-      >
-        {clearing ? "Clearing…" : "Clear now"}
-      </Button>
+      />
     </>
   );
 }
@@ -840,7 +865,7 @@ function SkillsPane() {
 
   return (
     <>
-      <h2 className="ec-settings__h2">Skills</h2>
+      <h2 className="ec-settings__pane-title">Skills</h2>
       <p className="ec-settings__lede">
         Skills are written guides for particular kinds of work. When a request
         matches one, the task loads it and follows it. To ask for one by name,
@@ -848,7 +873,7 @@ function SkillsPane() {
         to your skills apply from your next message.
       </p>
 
-      <h2 className="ec-settings__h2">Your skills</h2>
+      <h2 className="ec-heading ec-settings__h2">Your skills</h2>
       {listing && mine.length === 0 ? (
         <p className="ec-settings__lede">
           None yet. Ask for one in any task, such as “make a skill from what we
@@ -871,7 +896,7 @@ function SkillsPane() {
         Open skills folder
       </Button>
 
-      <h2 className="ec-settings__h2">Built in</h2>
+      <h2 className="ec-heading ec-settings__h2">Built in</h2>
       <p className="ec-settings__lede">
         These come with the app and can’t be edited. To change one, duplicate
         it to your skills and edit the copy; your copy is used instead.
@@ -885,6 +910,8 @@ function SkillsPane() {
             action={
               skill.replaced ? null : (
                 <Button
+                  variant="outline"
+                  className="ec-btn--row"
                   disabled={copying !== null}
                   onClick={async () => {
                     setCopying(skill.name);
@@ -898,7 +925,7 @@ function SkillsPane() {
                     }
                   }}
                 >
-                  {copying === skill.name ? "Copying…" : "Duplicate to My Skills"}
+                  {copying === skill.name ? "Copying…" : "Duplicate to your skills"}
                 </Button>
               )
             }
@@ -963,7 +990,7 @@ function SkillRow({
     <>
       <li className="ec-model">
         <span className="ec-model__icon">
-          <BookOpen size={15} strokeWidth={1.75} />
+          <Icon as={BookOpen} size={15} />
         </span>
         <span className="ec-model__text" title={skill.description || undefined}>
           <span className="ec-model__label">{skill.name}</span>
@@ -974,7 +1001,7 @@ function SkillRow({
           </span>
         </span>
         <button
-          className="ec-btn ec-btn--ghost"
+          className="ec-btn ec-btn--outline ec-btn--row"
           aria-expanded={open}
           onClick={toggle}
         >
@@ -1017,7 +1044,8 @@ function SkillRow({
 
 // --------------------------------------------------------------- profiles
 
-function ProfilesPane() {
+function ProfilesPane({ onChosen }: { onChosen: () => void }) {
+  const [choiceError, setChoiceError] = useState<string | null>(null);
   const profiles = useAppStore((s) => s.profiles);
   const sessions = useAppStore((s) => s.sessions);
   const activeProfileId = useAppStore((s) => s.activeProfileId);
@@ -1072,9 +1100,19 @@ function ProfilesPane() {
     draft !== null &&
     utf8Length(draft.instructions) > PROFILE_INSTRUCTION_BYTES;
 
+  const choose = async (profileId: string) => {
+    setChoiceError(null);
+    try {
+      await setActiveProfile(profileId);
+      onChosen();
+    } catch (e) {
+      setChoiceError(`Could not switch profiles: ${e}`);
+    }
+  };
+
   return (
     <>
-      <h2 className="ec-settings__h2">Profiles</h2>
+      <h2 className="ec-settings__pane-title">Profiles</h2>
       <p className="ec-settings__lede">
         Each profile carries its own instructions — what you want the assistant
         to know, and how you want it to respond.
@@ -1083,11 +1121,10 @@ function ProfilesPane() {
       <ul className="ec-settings__models">
         {profiles.map((profile) => (
           <li key={profile.id} className="ec-model">
-            <button
-              className="ec-model__pick"
-              onClick={() => void setActiveProfile(profile.id)}
-              aria-pressed={activeProfileId === profile.id}
-            >
+            <div className="ec-model__static">
+              <span className="ec-model__icon">
+                <Icon as={User} size={14} />
+              </span>
               <span className="ec-model__text">
                 <span className="ec-model__label">{profile.name}</span>
                 <span className="ec-model__sub">
@@ -1096,11 +1133,23 @@ function ProfilesPane() {
                     : "No instructions yet"}
                 </span>
               </span>
-              {activeProfileId === profile.id ? (
-                <span className="ec-model__active">Active</span>
-              ) : null}
-            </button>
+            </div>
+            {activeProfileId === profile.id ? (
+              <span className="ec-model__active">In use</span>
+            ) : (
+              <Button
+                variant="outline"
+                className="ec-btn--row"
+                aria-label={`Select ${profile.name}`}
+                disabled={draft !== null}
+                onClick={() => void choose(profile.id)}
+              >
+                Select
+              </Button>
+            )}
             <Button
+              variant="outline"
+              className="ec-btn--row"
               disabled={draft !== null}
               onClick={() => {
                 setDraft(profile);
@@ -1112,6 +1161,7 @@ function ProfilesPane() {
             {/* The app always keeps one profile so tasks have an owner. */}
             <IconButton
               icon={Trash2}
+              className="ec-btn--danger-hover"
               label={
                 profiles.length > 1
                   ? `Remove ${profile.name}`
@@ -1125,12 +1175,17 @@ function ProfilesPane() {
         {orphaned > 0 ? (
           <li className="ec-model">
             <span className="ec-model__static">
+              <span className="ec-model__icon">
+                <Icon as={User} size={14} />
+              </span>
               <span className="ec-model__text">
                 <span className="ec-model__label">{UNKNOWN_PROFILE}</span>
                 <span className="ec-model__sub">{orphanRowText(orphaned)}</span>
               </span>
             </span>
             <Button
+              variant="outline"
+              className="ec-btn--row"
               disabled={draft !== null}
               onClick={() => setMove({ remove: null })}
             >
@@ -1139,6 +1194,7 @@ function ProfilesPane() {
           </li>
         ) : null}
       </ul>
+      {choiceError ? <p className="ec-settings__error">{choiceError}</p> : null}
 
       <Button
         variant="outline"
@@ -1196,7 +1252,9 @@ function ProfilesPane() {
           {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 
           <div className="ec-editor__actions">
-            <Button onClick={() => setDraft(null)}>Cancel</Button>
+            <Button variant="outline" onClick={() => setDraft(null)}>
+              Cancel
+            </Button>
             <Button
               variant="filled"
               disabled={!draft.name.trim() || saving}
@@ -1357,7 +1415,7 @@ function WebSearchPane() {
 
   return (
     <>
-      <h2 className="ec-settings__h2">Web Search</h2>
+      <h2 className="ec-settings__pane-title">Web search</h2>
       <p className="ec-settings__lede">
         Add a search provider to let tasks search the web with your own key.
         Each task picks a provider, or turns search off, from the search chip in
@@ -1372,7 +1430,7 @@ function WebSearchPane() {
             <li key={provider.id} className="ec-model">
               <div className="ec-model__static">
                 <span className="ec-model__icon">
-                  <Globe size={14} strokeWidth={1.75} />
+                  <Icon as={Globe} size={14} />
                 </span>
                 <span className="ec-model__text">
                   <span className="ec-model__label">
@@ -1384,6 +1442,8 @@ function WebSearchPane() {
                 </span>
               </div>
               <Button
+                variant="outline"
+                className="ec-btn--row"
                 disabled={editor !== null}
                 onClick={() => setEditor({ mode: "replace", provider })}
               >
@@ -1391,6 +1451,7 @@ function WebSearchPane() {
               </Button>
               <IconButton
                 icon={Trash2}
+                className="ec-btn--danger-hover"
                 label={`Remove ${searchKindName(provider.kind)}`}
                 disabled={editor !== null}
                 onClick={() => setConfirmDelete(provider)}
@@ -1515,7 +1576,9 @@ function SearchProviderEditor({
       {saveError ? <p className="ec-settings__error">{saveError}</p> : null}
 
       <div className="ec-editor__actions">
-        <Button onClick={onCancel}>Cancel</Button>
+        <Button variant="outline" onClick={onCancel}>
+          Cancel
+        </Button>
         <Button
           variant="filled"
           disabled={!apiKey.trim() || saving}
@@ -1579,7 +1642,7 @@ function NotificationsPane() {
 
   return (
     <>
-      <h2 className="ec-settings__h2">Notifications</h2>
+      <h2 className="ec-settings__pane-title">Notifications</h2>
       <label className="ec-check">
         <input
           type="checkbox"
@@ -1626,7 +1689,7 @@ function AppearancePane() {
 
   return (
     <>
-      <h2 className="ec-settings__h2">Appearance</h2>
+      <h2 className="ec-settings__pane-title">Appearance</h2>
       <p className="ec-settings__lede">
         The window and the app icon both follow this setting.
       </p>

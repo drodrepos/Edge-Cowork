@@ -84,7 +84,7 @@ pub enum SearchError {
         detail: String,
     },
     #[error(
-        "{provider} rejected the saved API key, so web search is unavailable until the user replaces it in Settings › Web Search. Do not retry the search; tell the user."
+        "{provider} rejected the saved API key, so web search is unavailable until the user replaces it in Settings › Web search. Do not retry the search; tell the user."
     )]
     Unauthorized { provider: &'static str },
     #[error("{provider} returned {status}: {body}")]
@@ -291,7 +291,7 @@ mod tests {
         let e = SearchError::Unauthorized { provider: "Exa" };
         assert_eq!(
             e.to_string(),
-            "Exa rejected the saved API key, so web search is unavailable until the user replaces it in Settings › Web Search. Do not retry the search; tell the user."
+            "Exa rejected the saved API key, so web search is unavailable until the user replaces it in Settings › Web search. Do not retry the search; tell the user."
         );
         assert_eq!(
             SearchError::Unsupported { provider: "Brave" }.to_string(),

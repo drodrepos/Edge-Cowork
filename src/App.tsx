@@ -4,7 +4,7 @@ import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
 import { ProjectView } from "@/components/projects/ProjectView";
 import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
-import { ConfirmDialog } from "@/components/ui/primitives";
+import { ConfirmDialog, Icon } from "@/components/ui/primitives";
 import * as api from "@/ipc/commands";
 import { refreshSessionsSoon, useAppStore } from "@/stores/appStore";
 import { useTaskStore } from "@/stores/taskStore";
@@ -261,6 +261,7 @@ export default function App() {
             Stop and cards out of the tree (unit review). */}
         <TaskView
           inert={showSettings || openProjectId != null}
+          onNewTask={() => void newTask()}
           // The chip and the empty-state nudge are both about models.
           onOpenSettings={() => openSettingsAt("models")}
           onManageSearch={() => openSettingsAt("search")}
@@ -312,7 +313,7 @@ export default function App() {
                   aria-label="Dismiss"
                   onClick={() => setError(null)}
                 >
-                  <X size={13} strokeWidth={2} />
+                  <Icon as={X} size={13} />
                 </button>
               </p>
             ) : null}
@@ -324,7 +325,7 @@ export default function App() {
                   aria-label="Dismiss"
                   onClick={() => setNotice(null)}
                 >
-                  <X size={13} strokeWidth={2} />
+                  <Icon as={X} size={13} />
                 </button>
               </p>
             ) : null}

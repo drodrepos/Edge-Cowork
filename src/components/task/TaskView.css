@@ -36,8 +36,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
+  font-size: var(--type-md);
   color: var(--text-tertiary);
+}
+.ec-task__crumb > svg {
+  margin-right: 5px;
+  vertical-align: -2px;
 }
 .ec-task__crumb:hover {
   color: var(--text-primary);
@@ -47,8 +51,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12.5px;
-  color: var(--text-secondary);
+  font-size: var(--type-md);
+  font-weight: 500;
+  color: var(--text-primary);
 }
 .ec-task__renamefield {
   min-width: 180px;
@@ -57,7 +62,7 @@
   border-radius: 4px;
   background: var(--bg-surface);
   color: var(--text-primary);
-  font-size: 12.5px;
+  font-size: var(--type-md);
   user-select: text;
 }
 .ec-task__headmenu {
@@ -137,7 +142,24 @@
 
 /* Same for the no-session state, which has no scroll column at all. */
 .ec-task > .ec-empty {
+  gap: var(--s1);
   margin: auto;
+}
+.ec-task > .ec-empty .ec-empty__title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+.ec-task > .ec-empty .ec-empty__body {
+  max-width: 60ch;
+  font-size: var(--type-md);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+.ec-empty__actions {
+  display: flex;
+  justify-content: center;
+  gap: var(--s2);
+  margin-top: var(--s4);
 }
 
 .ec-msg {
@@ -156,14 +178,14 @@
 
 /* Assistant prose is the content, not a bubble. */
 .ec-msg--assistant {
-  font-size: 15px;
+  font-size: var(--type-lg);
   line-height: 1.62;
 }
 
 .ec-msg__note {
   display: inline-block;
   margin-top: var(--s2);
-  font-size: 11px;
+  font-size: var(--type-xs);
   color: var(--text-tertiary);
 }
 /* A queued message's note sits under its bubble, on the bubble's side. */
@@ -181,6 +203,26 @@
 }
 .ec-msg-group > .ec-msg {
   margin-bottom: 4px;
+}
+.ec-msg-group--user {
+  margin-bottom: var(--s2);
+}
+.ec-msg-group--steps,
+.ec-msg-group--steps > .ec-msg,
+.ec-msg-group--steps .ec-actions {
+  margin-bottom: 0;
+}
+.ec-msg-group--steps
+  + :not(
+    .ec-msg-group--steps,
+    .ec-msg-group--opens-with-steps,
+    .ec-msg-group--mid-run,
+    .ec-actions
+  ) {
+  margin-top: var(--s3);
+}
+.ec-msg-group--mid-run {
+  margin-bottom: var(--s3);
 }
 .ec-msg__tools {
   display: flex;
@@ -255,7 +297,7 @@
   align-items: center;
   gap: 6px;
   margin: 0 0 var(--s4);
-  font-size: 12px;
+  font-size: var(--type-sm);
   color: var(--text-tertiary);
 }
 button.ec-task__branched:hover {
@@ -276,7 +318,7 @@ button.ec-task__branched:hover {
 .ec-prose h2,
 .ec-prose h3 {
   margin: var(--s5) 0 var(--s2);
-  font-size: 15px;
+  font-size: var(--type-lg);
   font-weight: 600;
 }
 .ec-prose ul,
@@ -292,7 +334,7 @@ button.ec-task__branched:hover {
   border-radius: 4px;
   background: var(--bg-raised);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: var(--type-md);
 }
 .ec-prose pre {
   margin: 0 0 var(--s3);
@@ -313,7 +355,7 @@ button.ec-task__branched:hover {
   max-width: 100%;
   margin-bottom: var(--s3);
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: var(--type-md);
 }
 .ec-prose th,
 .ec-prose td {
@@ -334,8 +376,8 @@ button.ec-task__branched:hover {
   display: flex;
   align-items: center;
   gap: var(--s2);
-  padding: 3px 0;
-  font-size: 12.5px;
+  min-height: var(--row-sm);
+  font-size: var(--type-md);
   color: var(--text-secondary);
 }
 .ec-actions__dot {
@@ -367,7 +409,7 @@ button.ec-task__branched:hover {
 }
 .ec-actions__note {
   flex-shrink: 0;
-  font-size: 11px;
+  font-size: var(--type-xs);
   color: var(--danger);
 }
 .ec-actions__note--denied {
@@ -382,13 +424,17 @@ button.ec-task__branched:hover {
 
 /* The step's reasoning, folded behind one receipt-style line. */
 .ec-thinking {
-  margin: 0 0 var(--s3);
+  margin: 0;
+}
+.ec-thinking + .ec-prose {
+  margin-top: var(--s3);
 }
 .ec-thinking__toggle {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 12px;
+  gap: var(--s2);
+  min-height: var(--row-sm);
+  font-size: var(--type-md);
   color: var(--text-tertiary);
 }
 .ec-thinking__toggle:hover {
@@ -396,17 +442,19 @@ button.ec-task__branched:hover {
 }
 .ec-thinking__chevron {
   display: inline-flex;
+  justify-content: center;
+  width: 15px;
   transition: transform 120ms ease;
 }
 .ec-thinking__chevron.is-open {
   transform: rotate(90deg);
 }
 .ec-thinking__body {
-  margin: var(--s2) 0 0;
-  padding: 0 0 0 10px;
+  margin: var(--s1) 0 var(--s2) 7px;
+  padding: 0 0 0 15px;
   border-left: 1px solid var(--border-hairline);
   font: inherit;
-  font-size: 13px;
+  font-size: var(--type-md);
   line-height: 1.5;
   color: var(--text-secondary);
   white-space: pre-wrap;
@@ -416,7 +464,7 @@ button.ec-task__branched:hover {
 .ec-task__working,
 .ec-task__receipt {
   margin: 0 0 var(--s4);
-  font-size: 12px;
+  font-size: var(--type-sm);
   color: var(--text-tertiary);
 }
 
@@ -429,7 +477,7 @@ button.ec-task__branched:hover {
   border-radius: var(--r-chip);
   background: var(--danger-bg);
   color: var(--danger);
-  font-size: 12.5px;
+  font-size: var(--type-md);
 }
 .ec-task__error svg {
   flex: none;
@@ -443,19 +491,19 @@ button.ec-task__branched:hover {
 }
 .ec-task__error-body summary {
   margin-top: var(--s1);
-  font-size: 11px;
+  font-size: var(--type-xs);
   cursor: default;
 }
 .ec-task__error-body pre {
   margin: var(--s1) 0 0;
-  font-size: 11px;
+  font-size: var(--type-xs);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
 .ec-task__setup {
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-sm);
   text-decoration: underline;
 }
 
@@ -463,9 +511,26 @@ button.ec-task__branched:hover {
 
 .ec-composer {
   flex-shrink: 0;
-  padding: 0 var(--s5) var(--s5);
+  padding: var(--s1) var(--s5) var(--s5);
+}
+/* Only the task view: the project window reuses the scroll area. */
+.ec-task__main > .ec-task__scrollwrap::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 10px;
+  bottom: 0;
+  z-index: 1;
+  height: var(--s5);
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--bg-surface) 0%, transparent),
+    var(--bg-surface)
+  );
+  pointer-events: none;
 }
 .ec-composer__column {
+  container: composer / inline-size;
   max-width: 720px;
   margin: 0 auto;
 }
@@ -511,12 +576,16 @@ button.ec-task__branched:hover {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  height: 26px;
+  flex-shrink: 0;
+  height: var(--row-sm);
   padding: 0 8px;
   border-radius: var(--r-chip);
   background: var(--bg-raised);
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: var(--type-sm);
+}
+.ec-composer__chip > svg {
+  flex-shrink: 0;
 }
 .ec-composer__chip:hover {
   color: var(--text-primary);
@@ -531,6 +600,49 @@ button.ec-task__branched:hover {
 }
 .ec-composer__chip-label--model {
   max-width: 220px;
+}
+.ec-composer__chip--folder,
+.ec-composer__chip--model {
+  flex-shrink: 1;
+}
+@container composer (max-width: 640px) {
+  .ec-composer__chip--web {
+    flex: none;
+    justify-content: center;
+    width: var(--row-sm);
+    min-width: 0;
+    padding: 0;
+  }
+  .ec-composer__chip--web .ec-composer__chip-label {
+    display: none;
+  }
+  .ec-composer__chip--web.is-off > svg {
+    opacity: 0.5;
+  }
+}
+@container composer (max-width: 540px) {
+  .ec-composer__chip--folder {
+    flex: none;
+    justify-content: center;
+    width: var(--row-sm);
+    min-width: 0;
+    padding: 0;
+  }
+  .ec-composer__chip--folder .ec-composer__chip-label {
+    display: none;
+  }
+}
+@container composer (max-width: 430px) {
+  .ec-composer__chip--mode {
+    flex: none;
+    justify-content: center;
+    width: var(--row-sm);
+    min-width: 0;
+    padding: 0;
+  }
+  .ec-composer__chip--mode .ec-composer__chip-label {
+    display: none;
+  }
 }
 
 .ec-composer__send {

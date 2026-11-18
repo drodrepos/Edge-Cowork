@@ -8,6 +8,7 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check, ShieldCheck } from "lucide-react";
 import type { PermissionMode } from "@/ipc/types";
 import { useAppStore } from "@/stores/appStore";
+import { Icon } from "@/components/ui/primitives";
 
 const MODES: { value: PermissionMode; label: string; sub: string }[] = [
   {
@@ -40,10 +41,10 @@ export function PermissionModeChip({ sessionId }: { sessionId: string }) {
     <Menu.Root>
       <Menu.Trigger asChild>
         <button
-          className="ec-composer__chip"
-          title="When the agent asks for approval"
+          className="ec-composer__chip ec-composer__chip--mode"
+          title={`Approvals: ${label}`}
         >
-          <ShieldCheck size={14} strokeWidth={1.75} />
+          <Icon as={ShieldCheck} size={14} />
           <span className="ec-composer__chip-label">{label}</span>
         </button>
       </Menu.Trigger>
@@ -65,7 +66,7 @@ export function PermissionModeChip({ sessionId }: { sessionId: string }) {
                 <span className="ec-menu__sub">{mode.sub}</span>
               </span>
               {mode.value === current ? (
-                <Check size={13} strokeWidth={2} />
+                <Icon as={Check} size={13} />
               ) : null}
             </Menu.Item>
           ))}
