@@ -289,6 +289,17 @@
 .ec-msg__copy.is-copied {
   color: var(--text-primary);
 }
+/* Which model wrote the reply: quiet text that reveals with the row. */
+.ec-msg__tool.ec-msg__model {
+  width: auto;
+  max-width: 260px;
+  padding: 0 var(--s1);
+  overflow: hidden;
+  font-size: var(--type-xs);
+  line-height: 21px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 
 /* Where this task came from: the line above a branch's first message,
    linking back to its parent. Receipt voice — context, not content. */
@@ -502,8 +513,11 @@ button.ec-task__branched:hover {
 }
 
 .ec-task__setup {
+  margin: 0;
   color: var(--text-secondary);
   font-size: var(--type-sm);
+}
+button.ec-task__setup {
   text-decoration: underline;
 }
 

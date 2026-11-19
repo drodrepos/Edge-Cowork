@@ -27,6 +27,7 @@ vi.mock("@/ipc/commands", () => ({
   listGrants: vi.fn(),
   revokeGrant: vi.fn(),
   setPermissionMode: vi.fn(),
+  chooseModel: vi.fn(),
   setSearchProvider: vi.fn(),
   addSearchProvider: vi.fn(),
   setSearchApiKey: vi.fn(),
@@ -43,6 +44,7 @@ import {
   holdSessionList,
   resetFollowChainForTests,
   resetSessionListScheduler,
+  taskModel,
   useAppStore,
 } from "./appStore";
 import { useTaskStore } from "./taskStore";
@@ -59,7 +61,7 @@ const meta = (id: string, title: string): SessionMeta => ({
   auto_titled: true,
   status: "idle",
   permission_mode: "ask_to_make_changes",
-  model_label: "m",
+  model_id: null,
   session_grants: [],
   search_provider_id: null,
   created_at: 1,
@@ -749,6 +751,64 @@ describe("setPermissionMode", () => {
     expect(useAppStore.getState().settings?.last_permission_mode).toBe(
       "ask_every_time",
     );
+  });
+});
+
+describe("chooseModel", () => {
+  const base = () => ({
+    appearance: "system" as const,
+    last_permission_mode: "ask_to_make_changes" as const,
+    model_configs: [],
+    active_model_id: "old",
+    active_profile_id: null,
+    search_providers: [],
+    last_search_provider_id: null,
+    notifications: true,
+    rail_open: true,
+    onboarded: true,
+  });
+
+  it("switches the model in the open task and makes it Active", async () => {
+    const updated: SessionMeta = { ...meta("A", "t"), model_id: "m2" };
+    (api.chooseModel as Mock).mockResolvedValue(updated);
+    useAppStore.setState({
+      sessions: [meta("A", "t"), meta("B", "u")],
+      settings: base(),
+    });
+
+    await useAppStore.getState().chooseModel("m2", "A");
+
+    expect(api.chooseModel).toHaveBeenCalledWith("m2", "A");
+    const [a, b] = useAppStore.getState().sessions;
+    expect(a.model_id).toBe("m2");
+    expect(b.model_id).toBeNull();
+    expect(useAppStore.getState().settings?.active_model_id).toBe("m2");
+  });
+
+  it("with no task open only sets Active", async () => {
+    (api.chooseModel as Mock).mockResolvedValue(null);
+    useAppStore.setState({ sessions: [meta("A", "t")], settings: base() });
+
+    await useAppStore.getState().chooseModel("m2", null);
+
+    expect(useAppStore.getState().sessions[0].model_id).toBeNull();
+    expect(useAppStore.getState().settings?.active_model_id).toBe("m2");
+  });
+});
+
+describe("taskModel", () => {
+  const settings = {
+    model_configs: [{ id: "m1", label: "One" }],
+    active_model_id: "m1",
+  } as unknown as import("@/ipc/types").AppSettings;
+
+  it("reads the task's own model, never the Active one", () => {
+    expect(taskModel(settings, { ...meta("A", "t"), model_id: "m1" })?.label).toBe("One");
+    expect(taskModel(settings, meta("A", "t"))).toBeNull();
+  });
+
+  it("reads a removed model as none", () => {
+    expect(taskModel(settings, { ...meta("A", "t"), model_id: "gone" })).toBeNull();
   });
 });
 

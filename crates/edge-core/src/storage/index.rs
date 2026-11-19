@@ -153,7 +153,7 @@ mod tests {
                 "alpha",
                 "personal",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -163,7 +163,7 @@ mod tests {
                 "beta",
                 "work",
                 PermissionMode::AskToMakeChanges,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )

@@ -69,7 +69,7 @@ impl Harness {
                 "test task",
                 "profile-1",
                 mode,
-                "mock-model",
+                Some("mock-model"),
                 None,
                 Vec::new(),
             )
@@ -3142,7 +3142,7 @@ async fn unreachable_provider_reports_and_returns_to_idle() {
             "offline",
             "p",
             PermissionMode::AskToMakeChanges,
-            "mock-model",
+            Some("mock-model"),
             None,
             Vec::new(),
         )
@@ -7807,7 +7807,7 @@ async fn broken_confinement_routes_to_escalation_and_approval_runs_unconfined() 
             "t",
             "p",
             PermissionMode::AskToMakeChanges,
-            "m",
+            Some("m"),
             None,
             Vec::new(),
         )

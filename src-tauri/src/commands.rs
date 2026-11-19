@@ -205,10 +205,7 @@ pub fn create_session(
     project_id: Option<String>,
 ) -> AppResult<NewTask> {
     let settings = state.settings()?;
-    let model_label = settings
-        .active_model()
-        .map(|m| m.label.clone())
-        .unwrap_or_else(|| "(no model configured)".to_string());
+    let model_id = settings.active_model().map(|m| m.id.clone());
     // A task born in a project starts with the project's folders. A
     // folder that has vanished since it was added fails HERE, blaming the
     // project and naming where to fix it — the first-run failure blamed
@@ -246,7 +243,7 @@ pub fn create_session(
         &profile_id,
         title,
         settings.last_permission_mode,
-        &model_label,
+        model_id.as_deref(),
         project_id,
         seed_grants,
     )?;
@@ -410,6 +407,13 @@ pub async fn send_message(
     session_id: String,
     content: String,
 ) -> AppResult<SentMessage> {
+    // Refused before the message is saved: a saved message with no run
+    // behind it offers no Continue, so it would have to be sent again.
+    let meta = state.sessions.load_meta(&session_id)?;
+    state
+        .settings()?
+        .sendable_model(meta.model_id.as_deref())
+        .map_err(|reason| AppError::Message(reason.into()))?;
     let appender = state.appender();
     let sessions = state.sessions.clone();
     tokio::task::spawn_blocking(move || {
@@ -694,8 +698,8 @@ fn build_runtime(
     let meta = state.sessions.load_meta(session_id)?;
 
     let model = settings
-        .active_model()
-        .ok_or_else(|| AppError::Message(settings.no_model_reason().into()))?;
+        .task_model(meta.model_id.as_deref())
+        .map_err(|reason| AppError::Message(reason.into()))?;
 
     // A key that cannot be read stops the run at its first model call, not
     // here: approvals and answers build this runtime too, and a card must
@@ -1522,10 +1526,12 @@ pub async fn delete_model_config(
 }
 
 #[tauri::command]
-pub fn set_active_model(state: State<'_, AppState>, config_id: String) -> AppResult<()> {
-    state
-        .update_settings(|s| s.select_model(&config_id))?
-        .map_err(|refused| AppError::Message(refused.into()))
+pub fn choose_model(
+    state: State<'_, AppState>,
+    session_id: Option<String>,
+    config_id: String,
+) -> AppResult<Option<SessionMeta>> {
+    state.choose_model(session_id.as_deref(), &config_id)
 }
 
 /// Store (or clear) a model's API key. The key goes straight to the

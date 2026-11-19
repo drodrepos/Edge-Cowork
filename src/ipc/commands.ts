@@ -264,8 +264,9 @@ export const saveModelConfig = (config: ModelConfig) =>
 export const deleteModelConfig = (configId: string) =>
   invoke<AppSettings>("delete_model_config", { configId });
 
-export const setActiveModel = (configId: string) =>
-  invoke<void>("set_active_model", { configId });
+/** The model becomes the task's, when a task is open, and Active. */
+export const chooseModel = (configId: string, sessionId: string | null) =>
+  invoke<SessionMeta | null>("choose_model", { configId, sessionId });
 
 /** Pass null to clear the stored key. */
 export const setModelApiKey = (configId: string, apiKey: string | null) =>

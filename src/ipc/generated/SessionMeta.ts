@@ -22,9 +22,10 @@ branch_entry_id?: string | null,
  */
 auto_titled: boolean, status: SessionStatus, permission_mode: PermissionMode, 
 /**
- * Display label of the model config used (not a secret).
+ * The model this task uses; None until one is chosen. A removed
+ * model reads as none.
  */
-model_label: string, 
+model_id?: string | null, 
 /**
  * Canonical paths of the folders attached to this task — the sandbox
  * scope. Only explicit user action (the grant dialog or the quick-pick)

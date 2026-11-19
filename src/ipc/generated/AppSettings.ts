@@ -10,7 +10,7 @@ export type AppSettings = { appearance: Appearance,
  */
 last_permission_mode: PermissionMode, model_configs: Array<ModelConfig>, 
 /**
- * Which model new tasks use.
+ * The Active model: the one new tasks start with.
  */
 active_model_id: string | null, active_profile_id: string | null, search_providers: Array<SearchProviderConfig>, 
 /**

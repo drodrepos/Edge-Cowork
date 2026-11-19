@@ -4,18 +4,16 @@ import {
   ArrowUp,
   Check,
   ChevronRight,
-  Cloud,
   Copy,
   GitBranch,
   Layers,
-  Monitor,
   MoreHorizontal,
   PanelRight,
   Square,
   SquarePen,
   X,
 } from "lucide-react";
-import { activeModel, useAppStore } from "@/stores/appStore";
+import { taskModel, useAppStore } from "@/stores/appStore";
 import {
   isParkedStatus,
   mergeLiveActions,
@@ -38,7 +36,8 @@ import { ApprovalCard, QuestionCard } from "./InteractionCards";
 import { BranchDialog } from "./BranchDialog";
 import { defaultBranchTitle, isBranchPoint } from "./branching";
 import { composerState } from "./composerState";
-import { modelChipLabel } from "./modelChipLabel";
+import { ModelChip } from "./ModelChip";
+import { canChoose } from "./modelChipLabel";
 import { splitTrailingPending, turnSpacing } from "./transcriptLayout";
 import { workingLabel } from "./workingLabel";
 import { FolderChip } from "./FolderChip";
@@ -92,11 +91,11 @@ export function TaskView({
   const reloadCard = useTaskStore((s) => s.reloadCard);
   const continueRun = useTaskStore((s) => s.continueRun);
   const settings = useAppStore((s) => s.settings);
-  const model = activeModel(settings);
   // The approval card's confinement line names this task's folders.
   const session = useAppStore((s) =>
     s.sessions.find((meta) => meta.id === sessionId),
   );
+  const model = taskModel(settings, session);
   const folders = session?.session_grants ?? NO_FOLDERS;
   const branchSession = useAppStore((s) => s.branchSession);
   const renameSession = useAppStore((s) => s.renameSession);
@@ -225,11 +224,10 @@ export function TaskView({
 
   const submit = async () => {
     const content = draft.trim();
-    // The same guards the Send and Queue buttons enforce — the Enter path
-    // used to skip the model check and send into a void. Working or
-    // parked is no bar: the backend's reply says whether the message
-    // queued, and the store drives only when it did not.
-    if (!content || !sessionId || !model) return;
+    // No model is no bar either: the backend refuses before saving and
+    // says why. Working or parked is no bar: the backend's reply says
+    // whether the message queued, and the store drives only when it did not.
+    if (!content || !sessionId) return;
     // Sending means the user wants to see the reply land.
     followRef.current = true;
 
@@ -481,12 +479,16 @@ export function TaskView({
 
                 {shownItems.length === 0 && !streaming ? (
                   <EmptyState title="What should we work on?">
-                    {model ? null : (
+                    {model ? null : settings?.model_configs.some(canChoose) ? (
+                      <p className="ec-task__setup">
+                        Choose a model below to get started
+                      </p>
+                    ) : (
                       <button
                         className="ec-task__setup"
                         onClick={onOpenSettings}
                       >
-                        Choose or add a model in Settings to get started
+                        Add a model in Settings to get started
                       </button>
                     )}
                   </EmptyState>
@@ -551,6 +553,11 @@ export function TaskView({
                             <BranchButton
                               onClick={() => openBranchDialog(item.key)}
                             />
+                          ) : null}
+                          {item.model ? (
+                            <span className="ec-msg__tool ec-msg__model">
+                              {item.model}
+                            </span>
                           ) : null}
                         </div>
                       ) : null}
@@ -674,20 +681,10 @@ export function TaskView({
               <div className="ec-composer__footer">
                 <FolderChip sessionId={sessionId} />
                 <PermissionModeChip sessionId={sessionId} />
-                <button
-                  className="ec-composer__chip ec-composer__chip--model"
-                  title={modelChipLabel(model)}
-                  onClick={onOpenSettings}
-                >
-                  {model?.kind === "cloud" ? (
-                    <Icon as={Cloud} size={14} />
-                  ) : (
-                    <Icon as={Monitor} size={14} />
-                  )}
-                  <span className="ec-composer__chip-label ec-composer__chip-label--model">
-                    {modelChipLabel(model)}
-                  </span>
-                </button>
+                <ModelChip
+                  sessionId={sessionId}
+                  onManageModels={onOpenSettings}
+                />
                 <SearchChip
                   sessionId={sessionId}
                   onManageSearch={onManageSearch}
@@ -701,7 +698,7 @@ export function TaskView({
                     <button
                       className="ec-composer__send is-queue"
                       onClick={() => void submit()}
-                      disabled={!draft.trim() || !model}
+                      disabled={!draft.trim()}
                       aria-label="Queue"
                       title={composer.title}
                     >
@@ -712,7 +709,7 @@ export function TaskView({
                   <button
                     className="ec-composer__send"
                     onClick={() => void submit()}
-                    disabled={!draft.trim() || !model}
+                    disabled={!draft.trim()}
                     aria-label="Send"
                     title={composer.title}
                   >

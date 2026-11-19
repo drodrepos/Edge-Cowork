@@ -302,6 +302,33 @@ impl AppState {
         Self::read_store(&self.settings, "settings")
     }
 
+    /// A model chosen from a task's chip or from Settings: it becomes the
+    /// task's model, when a task is open, and the Active model new tasks
+    /// start with. A refused choice changes neither.
+    pub fn choose_model(
+        &self,
+        session_id: Option<&str>,
+        config_id: &str,
+    ) -> AppResult<Option<SessionMeta>> {
+        self.settings()?
+            .check_choice(config_id)
+            .map_err(|refused| AppError::Message(refused.into()))?;
+        let meta = match session_id {
+            Some(id) => Some(self.sessions.update_meta(id, |m| {
+                if m.model_id.as_deref() == Some(config_id) {
+                    false
+                } else {
+                    m.model_id = Some(config_id.to_string());
+                    true
+                }
+            })?),
+            None => None,
+        };
+        self.update_settings(|s| s.select_model(config_id))?
+            .map_err(|refused| AppError::Message(refused.into()))?;
+        Ok(meta)
+    }
+
     pub fn appearance(&self) -> AppResult<Appearance> {
         Ok(self.settings()?.appearance)
     }
@@ -590,6 +617,7 @@ mod tests {
     use super::*;
     use edge_core::keychain::InMemoryStore;
     use edge_core::storage::grants;
+    use edge_core::storage::settings::{ModelConfig, ToolUse};
     use tempfile::TempDir;
 
     fn state_at(tmp: &TempDir) -> AppState {
@@ -615,6 +643,82 @@ mod tests {
             pdf: std::sync::OnceLock::new(),
             root,
         }
+    }
+
+    fn with_models(state: &AppState) -> (String, String) {
+        let a = ModelConfig::new_local("A", "http://127.0.0.1:1/v1", "a");
+        let b = ModelConfig::new_local("B", "http://127.0.0.1:2/v1", "b");
+        let ids = (a.id.clone(), b.id.clone());
+        state
+            .update_settings(|s| {
+                s.upsert_model(a);
+                s.upsert_model(b);
+            })
+            .unwrap();
+        ids
+    }
+
+    #[test]
+    fn choosing_a_model_switches_the_open_task_and_makes_it_active() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let (a, b) = with_models(&state);
+        let open = task(&state);
+        let other = task(&state);
+
+        let meta = state.choose_model(Some(&open), &b).unwrap().unwrap();
+        assert_eq!(meta.model_id.as_deref(), Some(b.as_str()));
+        assert_eq!(
+            state.settings().unwrap().active_model_id.as_deref(),
+            Some(b.as_str())
+        );
+        assert_eq!(
+            state
+                .sessions
+                .load_meta(&other)
+                .unwrap()
+                .model_id
+                .as_deref(),
+            Some("m"),
+            "another task keeps its model"
+        );
+
+        assert!(state.choose_model(None, &a).unwrap().is_none());
+        assert_eq!(
+            state.settings().unwrap().active_model_id.as_deref(),
+            Some(a.as_str())
+        );
+        assert_eq!(
+            state.sessions.load_meta(&open).unwrap().model_id.as_deref(),
+            Some(b.as_str()),
+            "with no task open only Active moves"
+        );
+    }
+
+    #[test]
+    fn a_refused_model_changes_neither_the_task_nor_active() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let (a, b) = with_models(&state);
+        let open = task(&state);
+        state.choose_model(Some(&open), &a).unwrap();
+        state
+            .update_settings(|s| {
+                let m = s.model(&b).unwrap().clone();
+                s.record_tool_use(&b, &m.base_url, &m.model, ToolUse::Unsupported)
+            })
+            .unwrap();
+
+        assert!(state.choose_model(Some(&open), &b).is_err());
+        assert!(state.choose_model(Some(&open), "removed").is_err());
+        assert_eq!(
+            state.sessions.load_meta(&open).unwrap().model_id.as_deref(),
+            Some(a.as_str())
+        );
+        assert_eq!(
+            state.settings().unwrap().active_model_id.as_deref(),
+            Some(a.as_str())
+        );
     }
 
     /// Fix-round review (profiles unit): removing the profile that was
@@ -740,7 +844,7 @@ mod tests {
                 "t",
                 "p",
                 edge_core::permission::PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )

@@ -279,6 +279,7 @@ export default function App() {
         {showSettings ? (
           <SettingsPanel
             pane={settingsPane}
+            openTaskId={openProjectId ? null : sessionId}
             onSelectPane={openSettingsAt}
             onClose={closeSettings}
           />

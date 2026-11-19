@@ -148,8 +148,10 @@ pub struct SessionMeta {
     pub auto_titled: bool,
     pub status: SessionStatus,
     pub permission_mode: PermissionMode,
-    /// Display label of the model config used (not a secret).
-    pub model_label: String,
+    /// The model this task uses; None until one is chosen. A removed
+    /// model reads as none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
     /// Canonical paths of the folders attached to this task — the sandbox
     /// scope. Only explicit user action (the grant dialog or the quick-pick)
     /// adds to it; sessions from before folder grants load as empty.
@@ -455,7 +457,7 @@ impl SessionStore {
         title: &str,
         profile_id: &str,
         permission_mode: PermissionMode,
-        model_label: &str,
+        model_id: Option<&str>,
         project_id: Option<String>,
         // A task born in a project starts with the project's folders — a
         // snapshot taken here, so later edits to the project never move a
@@ -473,7 +475,7 @@ impl SessionStore {
             auto_titled: true,
             status: SessionStatus::Idle,
             permission_mode,
-            model_label: model_label.to_string(),
+            model_id: model_id.map(str::to_string),
             session_grants,
             search_provider_id: None,
             created_at: now_ms(),
@@ -1002,7 +1004,7 @@ impl SessionStore {
         profile_id: &str,
         title: &str,
         permission_mode: PermissionMode,
-        model_label: &str,
+        model_id: Option<&str>,
         project_id: Option<String>,
         session_grants: Vec<String>,
     ) -> Result<(SessionMeta, Vec<String>), StorageError> {
@@ -1013,7 +1015,7 @@ impl SessionStore {
                 title,
                 profile_id,
                 permission_mode,
-                model_label,
+                model_id,
                 project_id.clone(),
                 session_grants.clone(),
             ) {
@@ -1035,7 +1037,7 @@ impl SessionStore {
                         title,
                         profile_id,
                         permission_mode,
-                        model_label,
+                        model_id,
                         project_id,
                         session_grants,
                     )?
@@ -1045,7 +1047,7 @@ impl SessionStore {
                 title,
                 profile_id,
                 permission_mode,
-                model_label,
+                model_id,
                 project_id,
                 session_grants,
             )?,
@@ -1084,7 +1086,7 @@ impl SessionStore {
         title: &str,
         profile_id: &str,
         permission_mode: PermissionMode,
-        model_label: &str,
+        model_id: Option<&str>,
         project_id: Option<String>,
         session_grants: Vec<String>,
     ) -> Result<SessionMeta, StorageError> {
@@ -1109,7 +1111,7 @@ impl SessionStore {
             m.auto_titled = true;
             m.status = SessionStatus::Idle;
             m.permission_mode = permission_mode;
-            m.model_label = model_label.to_string();
+            m.model_id = model_id.map(str::to_string);
             m.session_grants = session_grants.clone();
             m.search_provider_id = None;
             m.created_at = now_ms();
@@ -1270,7 +1272,7 @@ impl SessionStore {
             auto_titled: false,
             status: SessionStatus::Idle,
             permission_mode: parent_meta.permission_mode,
-            model_label: parent_meta.model_label.clone(),
+            model_id: parent_meta.model_id.clone(),
             // The copied transcript was produced with the parent's folder
             // access; a branch that couldn't see those folders would replay
             // work it can no longer continue.
@@ -1445,7 +1447,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1479,6 +1481,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(old.format_version, 0, "pre-versioned dev metas read as 0");
+        assert_eq!(
+            old.model_id, None,
+            "a task file from before model ids has no model"
+        );
     }
 
     /// Ninth round: interim dev builds stamped 1 before the constant went
@@ -1495,7 +1501,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1526,7 +1532,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1562,7 +1568,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1609,7 +1615,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1644,7 +1650,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1688,7 +1694,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1729,7 +1735,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -1925,7 +1931,7 @@ mod tests {
                 "t",
                 "profile-1",
                 PermissionMode::AskEveryTime,
-                "mock-model",
+                Some("mock-model"),
                 None,
                 Vec::new(),
             )
@@ -1982,7 +1988,7 @@ mod tests {
                 "t",
                 "profile-1",
                 PermissionMode::AskEveryTime,
-                "mock-model",
+                Some("mock-model"),
                 None,
                 Vec::new(),
             )
@@ -2023,7 +2029,7 @@ mod tests {
                 "t",
                 "profile-1",
                 PermissionMode::AskEveryTime,
-                "mock-model",
+                Some("mock-model"),
                 None,
                 Vec::new(),
             )
@@ -2106,7 +2112,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2143,7 +2149,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2191,7 +2197,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2224,7 +2230,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 Some("proj-1".into()),
                 vec!["/g/reports".into(), "/g/data".into()],
             )
@@ -2240,7 +2246,7 @@ mod tests {
             DEFAULT_TITLE,
             profile,
             PermissionMode::AskEveryTime,
-            "m",
+            Some("m"),
             None,
             vec![],
         )
@@ -2281,7 +2287,7 @@ mod tests {
             .update_meta(&m.id, |m| {
                 m.session_grants.push("/g/reports".into());
                 m.permission_mode = PermissionMode::AskToMakeChanges;
-                m.model_label = "other".into();
+                m.model_id = Some("other".into());
                 true
             })
             .unwrap();
@@ -2327,7 +2333,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p",
                 PermissionMode::AskEveryTime,
-                "old-model",
+                Some("old-model"),
                 Some("proj-a".into()),
                 vec!["/g/a".into()],
             )
@@ -2354,7 +2360,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p",
                 PermissionMode::AskToMakeChanges,
-                "new-model",
+                Some("new-model"),
                 Some("proj-b".into()),
                 vec!["/g/b".into()],
             )
@@ -2362,7 +2368,7 @@ mod tests {
         assert_eq!(fresh.id, m.id);
         assert_eq!(fresh.session_grants, ["/g/b"]);
         assert_eq!(fresh.project_id.as_deref(), Some("proj-b"));
-        assert_eq!(fresh.model_label, "new-model");
+        assert_eq!(fresh.model_id.as_deref(), Some("new-model"));
         assert_eq!(fresh.permission_mode, PermissionMode::AskToMakeChanges);
         assert!(fresh.auto_titled);
         assert!(fresh.created_at > m.created_at);
@@ -2387,7 +2393,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p",
                 PermissionMode::AskToMakeChanges,
-                "m",
+                Some("m"),
                 None,
                 vec![],
             )
@@ -2397,14 +2403,14 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_keeps_the_parents_search_selection() {
+    fn a_branch_keeps_the_parents_search_selection_and_model() {
         let (_g, s) = store();
         let parent = s
             .create(
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("model-7"),
                 None,
                 Vec::new(),
             )
@@ -2419,6 +2425,7 @@ mod tests {
         }
         let branch = s.branch(&parent.id, "a2", "parent — branch").unwrap();
         assert_eq!(branch.search_provider_id.as_deref(), Some("sp-9"));
+        assert_eq!(branch.model_id.as_deref(), Some("model-7"));
         assert_eq!(
             s.load_meta(&branch.id)
                 .unwrap()
@@ -2436,7 +2443,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2458,7 +2465,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 vec![],
             )
@@ -2503,7 +2510,7 @@ mod tests {
                 "q",
                 DEFAULT_TITLE,
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 vec![],
             )
@@ -2575,7 +2582,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 Some("client-a".into()),
                 vec!["/g/client-a".into()],
             )
@@ -2591,7 +2598,7 @@ mod tests {
             DEFAULT_TITLE,
             "p",
             PermissionMode::AskEveryTime,
-            "m",
+            Some("m"),
             Some("client-b".into()),
             vec!["/g/client-b".into()],
         );
@@ -2624,7 +2631,7 @@ mod tests {
             "p",
             DEFAULT_TITLE,
             PermissionMode::AskEveryTime,
-            "m",
+            Some("m"),
             None,
             vec![],
         );
@@ -2667,7 +2674,7 @@ mod tests {
             "p",
             DEFAULT_TITLE,
             PermissionMode::AskEveryTime,
-            "m",
+            Some("m"),
             None,
             vec![],
         );
@@ -2717,7 +2724,7 @@ mod tests {
                 "p",
                 DEFAULT_TITLE,
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 Some("proj".into()),
                 vec!["/g/x".into()],
             )
@@ -2738,7 +2745,7 @@ mod tests {
                 "p",
                 DEFAULT_TITLE,
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 vec![],
             )
@@ -2813,7 +2820,7 @@ mod tests {
                 "stuck task",
                 "work",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 vec![],
             )
@@ -2873,7 +2880,7 @@ mod tests {
                 "first",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2883,7 +2890,7 @@ mod tests {
                 "second",
                 "p",
                 PermissionMode::AskToMakeChanges,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2911,7 +2918,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -2954,7 +2961,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3000,7 +3007,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3058,7 +3065,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3113,7 +3120,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3162,7 +3169,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3223,7 +3230,7 @@ mod tests {
                 "parent2",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3272,7 +3279,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3330,7 +3337,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3384,7 +3391,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3424,7 +3431,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3500,7 +3507,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3537,7 +3544,7 @@ mod tests {
                 "sparse",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3567,7 +3574,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3606,7 +3613,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3641,7 +3648,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3668,7 +3675,7 @@ mod tests {
                 "parent",
                 "p",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3691,7 +3698,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p1",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3727,7 +3734,7 @@ mod tests {
                 DEFAULT_TITLE,
                 "p1",
                 PermissionMode::AskEveryTime,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )
@@ -3819,7 +3826,7 @@ mod cut_off_runs {
                     title,
                     "p",
                     PermissionMode::AskEveryTime,
-                    "m",
+                    Some("m"),
                     None,
                     Vec::new(),
                 )
@@ -3876,7 +3883,7 @@ mod cut_off_runs {
                     title,
                     "p",
                     PermissionMode::AskEveryTime,
-                    "m",
+                    Some("m"),
                     None,
                     Vec::new(),
                 )

@@ -252,6 +252,9 @@ textarea.ec-input {
 .ec-menu__item[data-highlighted] {
   background: var(--bg-hover);
 }
+.ec-menu__item[data-disabled] {
+  color: var(--text-tertiary);
+}
 .ec-menu__separator {
   height: 1px;
   margin: 4px;

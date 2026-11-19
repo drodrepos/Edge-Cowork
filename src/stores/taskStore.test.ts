@@ -222,6 +222,26 @@ describe("toItems", () => {
     expect(turn?.actions?.[0].status).toBe("ok");
   });
 
+  it("names the model each reply's request went to, as logged", () => {
+    const reply = (id: string, model: string): SessionEntry => ({
+      t: "assistant",
+      id,
+      ts: 2,
+      content: `from ${model}`,
+      model,
+      interrupted: false,
+    });
+    const items = toItems([
+      { t: "user", id: "u1", ts: 1, content: "hi", queued: false },
+      reply("a1", "qwen3.5:9b-mlx"),
+      { t: "user", id: "u2", ts: 3, content: "again", queued: false },
+      reply("a2", "openai/gpt-6-luna"),
+    ]);
+    expect(
+      items.filter((i) => i.kind === "assistant").map((i) => i.model),
+    ).toEqual(["qwen3.5:9b-mlx", "openai/gpt-6-luna"]);
+  });
+
   it("carries each action's real outcome, not just that it finished", () => {
     // A failed write once rendered with a completed checkmark, which made
     // the app claim it had changed a file it never touched.
@@ -4454,5 +4474,31 @@ describe("a reply's file cards", () => {
     expect(items.map((i) => [i.key, i.kind, i.text])).toEqual([
       ["r1", "assistant", ""],
     ]);
+  });
+});
+
+describe("a refused send", () => {
+  it("keeps the last run's receipt and drops the bubble", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(transcript([]));
+    await useTaskStore.getState().open("A");
+    useTaskStore.setState({ lastRun: { durationMs: 120000, actionCount: 5 } });
+    let refuse!: (reason: string) => void;
+    (api.sendMessage as Mock).mockImplementation(
+      () => new Promise((_, reject) => (refuse = reject)),
+    );
+
+    const sending = useTaskStore.getState().send("follow-up");
+    // No old receipt under the new bubble while the send is in flight.
+    expect(useTaskStore.getState().lastRun).toBeNull();
+    refuse(
+      "This task has no model. Choose one from the model menu below the message box.",
+    );
+    await expect(sending).rejects.toBeDefined();
+
+    const s = useTaskStore.getState();
+    expect(s.lastRun).toEqual({ durationMs: 120000, actionCount: 5 });
+    expect(s.items.some((i) => i.kind === "user")).toBe(false);
+    expect(s.error).toContain("This task has no model");
+    expect(api.runTurn).not.toHaveBeenCalled();
   });
 });

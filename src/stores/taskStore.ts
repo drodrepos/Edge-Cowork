@@ -143,6 +143,8 @@ export interface TranscriptItem {
       reason to refuse a branch here (a card still waiting ahead of it, a
       crash before the result landed). */
   unsettled?: boolean;
+  /** The model this step's request went to, as the log records it. */
+  model?: string;
   /** The model's reasoning behind this step, kept behind a disclosure. */
   thinking?: string;
   thinkingMs?: number;
@@ -1024,6 +1026,7 @@ export const useTaskStore = create<TaskStore>((set, get) => {
       // message goes, so it does not paint above the stream and jump;
       // the reply below still decides what the message is.
       const localKey = `local-${Date.now()}-${Math.random()}`;
+      const lastRun = get().lastRun;
       const likelyQueued =
         liveRuns.has(sessionId) ||
         isParkedStatus(get().status) ||
@@ -1055,6 +1058,9 @@ export const useTaskStore = create<TaskStore>((set, get) => {
           set({
             items: get().items.filter((i) => i.key !== localKey),
             error: String(e),
+            // A refused send leaves the task as it was, unless a run
+            // ended meanwhile and wrote its own receipt.
+            lastRun: get().lastRun ?? lastRun,
           });
         }
         throw e;
@@ -1702,6 +1708,7 @@ export function toItems(
             actions: actions.length ? actions : undefined,
             ...(unsettled ? { unsettled: true } : {}),
             interrupted: entry.interrupted,
+            ...(entry.model ? { model: entry.model } : {}),
             ...(cutShort ? { cutShort } : {}),
             ...(thinking
               ? {

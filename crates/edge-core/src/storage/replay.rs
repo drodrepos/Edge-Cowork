@@ -2157,7 +2157,7 @@ mod tests {
                 "t",
                 "p",
                 PermissionMode::AskToMakeChanges,
-                "m",
+                Some("m"),
                 None,
                 Vec::new(),
             )

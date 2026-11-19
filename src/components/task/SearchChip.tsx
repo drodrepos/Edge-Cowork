@@ -1,6 +1,6 @@
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { Check, Globe, Lock } from "lucide-react";
-import { activeModel, useAppStore } from "@/stores/appStore";
+import { taskModel, useAppStore } from "@/stores/appStore";
 import { searchChipState } from "./searchChipState";
 import { Icon } from "@/components/ui/primitives";
 
@@ -20,7 +20,7 @@ export function SearchChip({
 
   if (!session || !settings) return null;
   const state = searchChipState({
-    model: activeModel(settings),
+    model: taskModel(settings, session),
     providers: settings.search_providers,
     selectedId: session.search_provider_id ?? null,
   });

@@ -95,7 +95,7 @@ pub fn run() {
             commands::open_file,
             commands::save_model_config,
             commands::delete_model_config,
-            commands::set_active_model,
+            commands::choose_model,
             commands::set_model_api_key,
             commands::check_tool_use,
             commands::add_search_provider,

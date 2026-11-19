@@ -105,7 +105,7 @@ interface AppStore {
   setPermissionMode: (sessionId: string, mode: PermissionMode) => Promise<void>;
   saveModel: (config: ModelConfig) => Promise<void>;
   deleteModel: (configId: string) => Promise<void>;
-  setActiveModel: (configId: string) => Promise<void>;
+  chooseModel: (configId: string, sessionId: string | null) => Promise<void>;
   setModelApiKey: (configId: string, apiKey: string | null) => Promise<void>;
   checkToolUse: (configId: string) => Promise<void>;
   addSearchProvider: (kind: SearchKind, apiKey: string) => Promise<void>;
@@ -348,10 +348,18 @@ export const useAppStore = create<AppStore>((set, get) => ({
   deleteModel: async (configId) =>
     set({ settings: await api.deleteModelConfig(configId) }),
 
-  setActiveModel: async (configId) => {
-    await api.setActiveModel(configId);
+  chooseModel: async (configId, sessionId) => {
+    const updated = await api.chooseModel(configId, sessionId);
+    if (updated) listEpoch += 1;
     const settings = get().settings;
-    if (settings) set({ settings: { ...settings, active_model_id: configId } });
+    set({
+      sessions: updated
+        ? get().sessions.map((s) => (s.id === updated.id ? updated : s))
+        : get().sessions,
+      settings: settings
+        ? { ...settings, active_model_id: configId }
+        : settings,
+    });
   },
 
   setModelApiKey: async (configId, apiKey) =>
@@ -547,11 +555,11 @@ export function filterSessions(
   );
 }
 
-/** The model new tasks will use, if one is configured. */
-export function activeModel(settings: AppSettings | null): ModelConfig | null {
-  if (!settings?.active_model_id) return null;
-  return (
-    settings.model_configs.find((m) => m.id === settings.active_model_id) ??
-    null
-  );
+/** The task's model; null when none was chosen or it was removed. */
+export function taskModel(
+  settings: AppSettings | null,
+  session: SessionMeta | undefined,
+): ModelConfig | null {
+  if (!settings || !session?.model_id) return null;
+  return settings.model_configs.find((m) => m.id === session.model_id) ?? null;
 }

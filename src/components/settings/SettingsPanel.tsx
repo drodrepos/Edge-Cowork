@@ -51,6 +51,7 @@ import {
 import { UNKNOWN_PROFILE } from "@/lib/profilePill";
 import { SEARCH_KINDS, searchKindName } from "@/lib/searchKinds";
 import { moveTasksBody, orphanRowText } from "@/lib/moveTasksBody";
+import { modelRow } from "./modelRow";
 
 export type Pane =
   | "models"
@@ -82,10 +83,13 @@ function useEscapeLayer(open: boolean, close: () => void) {
  */
 export function SettingsPanel({
   pane,
+  openTaskId,
   onSelectPane,
   onClose,
 }: {
   pane: Pane;
+  /** The task on screen behind Settings; null with none or a project window. */
+  openTaskId: string | null;
   onSelectPane: (pane: Pane) => void;
   onClose: () => void;
 }) {
@@ -144,7 +148,7 @@ export function SettingsPanel({
         </nav>
 
         <div className="ec-settings__pane">
-          {pane === "models" ? <ModelsPane onChosen={onClose} /> : null}
+          {pane === "models" ? <ModelsPane openTaskId={openTaskId} onChosen={onClose} /> : null}
           {pane === "search" ? <WebSearchPane /> : null}
           {pane === "folders" ? <FoldersPane /> : null}
           {pane === "profiles" ? <ProfilesPane onChosen={onClose} /> : null}
@@ -159,11 +163,17 @@ export function SettingsPanel({
 
 // ----------------------------------------------------------------- models
 
-function ModelsPane({ onChosen }: { onChosen: () => void }) {
+function ModelsPane({
+  openTaskId,
+  onChosen,
+}: {
+  openTaskId: string | null;
+  onChosen: () => void;
+}) {
   const settings = useAppStore((s) => s.settings);
   const saveModel = useAppStore((s) => s.saveModel);
   const deleteModel = useAppStore((s) => s.deleteModel);
-  const setActiveModel = useAppStore((s) => s.setActiveModel);
+  const chooseModel = useAppStore((s) => s.chooseModel);
   const setModelApiKey = useAppStore((s) => s.setModelApiKey);
   const checkToolUse = useAppStore((s) => s.checkToolUse);
   const checkingModels = useAppStore((s) => s.checkingModels);
@@ -209,7 +219,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
   const choose = async (configId: string) => {
     setError(null);
     try {
-      await setActiveModel(configId);
+      await chooseModel(configId, openTaskId);
       onChosen();
     } catch (e) {
       setError(String(e));
@@ -217,6 +227,15 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
   };
 
   const configs = settings?.model_configs ?? [];
+  const openTask = useAppStore((s) =>
+    s.sessions.find((meta) => meta.id === openTaskId),
+  );
+  const rowOf = (config: ModelConfig) =>
+    modelRow(
+      config,
+      settings?.active_model_id ?? null,
+      openTaskId ? { modelId: openTask?.model_id ?? null } : null,
+    );
 
   const startNew = (kind: ModelConfig["kind"]) =>
     setEditing({
@@ -235,6 +254,11 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
   return (
     <>
       <h2 className="ec-settings__pane-title">Models</h2>
+      {openTaskId ? (
+        <p className="ec-settings__lede">
+          Choosing a model here also switches the model in the open task.
+        </p>
+      ) : null}
       <h2 className="ec-heading ec-settings__h2">On this Mac</h2>
       <p className="ec-settings__lede">
         Edge Cowork looks for model servers running on your computer. Start one,
@@ -340,9 +364,23 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
                   {config.tool_use === "not_checked" ? "Check" : "Check again"}
                 </Button>
               )}
-              {settings?.active_model_id === config.id ? (
-                <span className="ec-model__active">In use</span>
-              ) : config.tool_use === "unsupported" ? null : (
+              {rowOf(config).thisTask ? (
+                <span
+                  className="ec-model__active"
+                  title="The open task uses this model."
+                >
+                  This task
+                </span>
+              ) : null}
+              {rowOf(config).active ? (
+                <span
+                  className="ec-model__active"
+                  title="New tasks start with this model."
+                >
+                  Active
+                </span>
+              ) : null}
+              {rowOf(config).select ? (
                 <Button
                   variant="outline"
                   className="ec-btn--row"
@@ -352,7 +390,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
                 >
                   Select
                 </Button>
-              )}
+              ) : null}
               <Button
                 variant="outline"
                 className="ec-btn--row"
@@ -381,7 +419,7 @@ function ModelsPane({ onChosen }: { onChosen: () => void }) {
           confirmDelete?.has_api_key
             ? " Its API key will also be deleted from your Mac’s keychain."
             : ""
-        }`}
+        } Tasks that were using it will need another model chosen before they can continue.`}
         confirmLabel="Remove"
         onCancel={() => setConfirmDelete(null)}
         onConfirm={() => {
@@ -1135,7 +1173,12 @@ function ProfilesPane({ onChosen }: { onChosen: () => void }) {
               </span>
             </div>
             {activeProfileId === profile.id ? (
-              <span className="ec-model__active">In use</span>
+              <span
+                className="ec-model__active"
+                title="New tasks start with this profile; existing tasks keep theirs."
+              >
+                Active
+              </span>
             ) : (
               <Button
                 variant="outline"

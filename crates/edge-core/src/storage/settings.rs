@@ -112,15 +112,19 @@ fn default_temperature() -> f64 {
     0.7
 }
 
-/// Said when a task starts with no model chosen: none set up, none that
-/// can be chosen, or one to choose.
+/// Said when a task runs with no model: none set up, none that can be
+/// chosen, or one to choose.
 pub const NO_MODEL_SET_UP: &str = "No model is set up yet. Add one in Settings › Models.";
-pub const NO_MODEL_CHOSEN: &str = "No model is selected. Choose one in Settings › Models.";
+pub const NO_MODEL_CHOSEN: &str =
+    "This task has no model. Choose one from the model menu below the message box.";
 pub const NO_MODEL_USABLE: &str =
     "None of your models can use the app's tools. Add one that can in Settings › Models.";
 
 /// Said when a model whose server refused the app's tools is chosen or run.
-pub const NO_TOOLS: &str = "This model does not support tools, so it cannot be used with this app. Choose another in Settings › Models.";
+pub const NO_TOOLS: &str = "This model does not support tools, so it cannot be used with this app. Choose another from the model menu below the message box.";
+
+/// Refused when the model chosen was removed while the menu was open.
+pub const MODEL_GONE: &str = "That model is no longer in your models. Choose another.";
 
 /// Refused when a model marked "On this Mac" is given another address.
 pub const NOT_THIS_MAC: &str = "A model on this Mac needs this Mac's own address, such as http://127.0.0.1:8080/v1. For a server on another computer, use Add a cloud model.";
@@ -196,7 +200,7 @@ pub struct AppSettings {
     pub last_permission_mode: PermissionMode,
     #[serde(default)]
     pub model_configs: Vec<ModelConfig>,
-    /// Which model new tasks use.
+    /// The Active model: the one new tasks start with.
     #[serde(default)]
     pub active_model_id: Option<String>,
     #[serde(default)]
@@ -243,15 +247,18 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    /// Make `id` the model new requests use. A model whose server refused
-    /// the app's tools is refused.
-    pub fn select_model(&mut self, id: &str) -> Result<(), &'static str> {
-        if self
-            .model(id)
-            .is_some_and(|m| m.tool_use == ToolUse::Unsupported)
-        {
-            return Err(NO_TOOLS);
+    /// Why `id` cannot be chosen for a task or as Active, if it cannot.
+    pub fn check_choice(&self, id: &str) -> Result<(), &'static str> {
+        match self.model(id) {
+            None => Err(MODEL_GONE),
+            Some(m) if m.tool_use == ToolUse::Unsupported => Err(NO_TOOLS),
+            Some(_) => Ok(()),
         }
+    }
+
+    /// Make `id` the Active model, the one new tasks start with.
+    pub fn select_model(&mut self, id: &str) -> Result<(), &'static str> {
+        self.check_choice(id)?;
         self.active_model_id = Some(id.to_string());
         Ok(())
     }
@@ -268,6 +275,24 @@ impl AppSettings {
         } else {
             NO_MODEL_CHOSEN
         }
+    }
+
+    /// The model a task's run uses: the task's own, never the Active one.
+    /// None chosen, or a model since removed, gives the no-model reason.
+    pub fn task_model(&self, model_id: Option<&str>) -> Result<&ModelConfig, &'static str> {
+        model_id
+            .and_then(|id| self.model(id))
+            .ok_or_else(|| self.no_model_reason())
+    }
+
+    /// The model a new message goes to: the task's own, and one whose
+    /// server takes the app's tools.
+    pub fn sendable_model(&self, model_id: Option<&str>) -> Result<&ModelConfig, &'static str> {
+        let model = self.task_model(model_id)?;
+        if model.tool_use == ToolUse::Unsupported {
+            return Err(NO_TOOLS);
+        }
+        Ok(model)
     }
 
     pub fn active_model(&self) -> Option<&ModelConfig> {
@@ -315,6 +340,11 @@ impl AppSettings {
         {
             Some(config) => {
                 config.tool_use = result;
+                // Active means new tasks start with it, which a model
+                // that refuses the app's tools cannot.
+                if result == ToolUse::Unsupported && self.active_model_id.as_deref() == Some(id) {
+                    self.active_model_id = None;
+                }
                 true
             }
             None => false,
@@ -444,6 +474,79 @@ mod tests {
     }
 
     #[test]
+    fn a_run_uses_its_tasks_model_and_a_removed_one_reads_as_none() {
+        let mut s = AppSettings::default();
+        let a = ModelConfig::new_local("A", "http://127.0.0.1:1/v1", "a");
+        let b = ModelConfig::new_local("B", "http://127.0.0.1:2/v1", "b");
+        s.upsert_model(a.clone());
+        s.upsert_model(b.clone());
+        s.select_model(&b.id).unwrap();
+
+        assert_eq!(
+            s.task_model(Some(&a.id)).unwrap().id,
+            a.id,
+            "not the Active one"
+        );
+        assert_eq!(s.task_model(None).err(), Some(NO_MODEL_CHOSEN));
+
+        s.remove_model(&a.id);
+        assert_eq!(s.task_model(Some(&a.id)).err(), Some(NO_MODEL_CHOSEN));
+        s.upsert_model(ModelConfig::new_local("A", "http://127.0.0.1:1/v1", "a"));
+        assert_eq!(
+            s.task_model(Some(&a.id)).err(),
+            Some(NO_MODEL_CHOSEN),
+            "a model added again is a new model, not the removed one"
+        );
+
+        s.record_tool_use(&b.id, &b.base_url, &b.model, ToolUse::Unsupported);
+        assert_eq!(
+            s.task_model(Some(&b.id)).unwrap().id,
+            b.id,
+            "a run still loads it"
+        );
+        assert_eq!(s.sendable_model(Some(&b.id)).err(), Some(NO_TOOLS));
+        assert_eq!(s.sendable_model(None).err(), Some(NO_MODEL_CHOSEN));
+        let again = s
+            .model_configs
+            .iter()
+            .find(|m| m.label == "A")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(s.sendable_model(Some(&again)).unwrap().id, again);
+    }
+
+    #[test]
+    fn a_check_that_finds_the_active_model_refuses_tools_clears_active() {
+        let mut s = AppSettings::default();
+        let a = ModelConfig::new_local("A", "http://127.0.0.1:1/v1", "a");
+        let b = ModelConfig::new_local("B", "http://127.0.0.1:2/v1", "b");
+        s.upsert_model(a.clone());
+        s.upsert_model(b.clone());
+        s.select_model(&a.id).unwrap();
+
+        s.record_tool_use(&b.id, &b.base_url, &b.model, ToolUse::Unsupported);
+        assert_eq!(
+            s.active_model_id.as_deref(),
+            Some(a.id.as_str()),
+            "another model's result"
+        );
+        s.record_tool_use(&a.id, &a.base_url, &a.model, ToolUse::AnswersInText);
+        assert_eq!(
+            s.active_model_id.as_deref(),
+            Some(a.id.as_str()),
+            "still choosable"
+        );
+
+        s.record_tool_use(&a.id, &a.base_url, &a.model, ToolUse::Unsupported);
+        assert_eq!(s.active_model_id, None);
+        assert!(
+            s.active_model().is_none(),
+            "so new tasks start with no model"
+        );
+    }
+
+    #[test]
     fn a_run_with_no_model_chosen_says_whether_to_add_or_to_choose_one() {
         let mut s = AppSettings::default();
         assert_eq!(s.no_model_reason(), NO_MODEL_SET_UP);
@@ -530,6 +633,8 @@ mod tests {
             ToolUse::Unsupported,
         );
         assert_eq!(s.select_model(&small.id), Err(NO_TOOLS));
+        assert_eq!(s.active_model_id.as_deref(), Some(first.id.as_str()));
+        assert_eq!(s.select_model("removed"), Err(MODEL_GONE));
         assert_eq!(s.active_model_id.as_deref(), Some(first.id.as_str()));
 
         s.record_tool_use(
