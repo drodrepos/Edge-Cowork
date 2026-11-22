@@ -123,6 +123,13 @@ pub const NO_MODEL_USABLE: &str =
 /// Said when a model whose server refused the app's tools is chosen or run.
 pub const NO_TOOLS: &str = "This model does not support tools, so it cannot be used with this app. Choose another from the model menu below the message box.";
 
+/// Refused when a task is sent or run before the current disclaimer is agreed.
+pub const NOT_AGREED: &str = "Read and agree to the disclaimer before starting a task. Quit and open the app again to see it.";
+
+/// Refused when the disclaimer agreed to is not the one this app shows.
+pub const DISCLAIMER_CHANGED: &str =
+    "The disclaimer changed while it was open. Quit and open the app again to read it.";
+
 /// Refused when the model chosen was removed while the menu was open.
 pub const MODEL_GONE: &str = "That model is no longer in your models. Choose another.";
 
@@ -216,9 +223,20 @@ pub struct AppSettings {
     /// task header remembers its last state here.
     #[serde(default = "default_true")]
     pub rail_open: bool,
-    /// True once first-run setup has been completed.
+    /// True once the first-run tips are finished or skipped.
     #[serde(default)]
     pub onboarded: bool,
+    #[serde(default)]
+    pub agreement: Option<Agreement>,
+}
+
+/// The disclaimer the user agreed to, by version, and when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub struct Agreement {
+    pub version: String,
+    #[ts(type = "number")]
+    pub agreed_at: u64,
 }
 
 fn default_permission_mode() -> PermissionMode {
@@ -242,11 +260,40 @@ impl Default for AppSettings {
             notifications: true,
             rail_open: true,
             onboarded: false,
+            agreement: None,
         }
     }
 }
 
 impl AppSettings {
+    /// Whether the disclaimer this app shows has been agreed to.
+    pub fn agreed(&self) -> bool {
+        self.agreement
+            .as_ref()
+            .is_some_and(|a| a.version == crate::disclaimer::version())
+    }
+
+    /// Refuses a send or a run until the current disclaimer is agreed.
+    pub fn check_agreed(&self) -> Result<(), &'static str> {
+        if self.agreed() {
+            Ok(())
+        } else {
+            Err(NOT_AGREED)
+        }
+    }
+
+    /// Record agreement to the disclaimer the user was shown.
+    pub fn agree(&mut self, version: &str, now_ms: u64) -> Result<(), &'static str> {
+        if version != crate::disclaimer::version() {
+            return Err(DISCLAIMER_CHANGED);
+        }
+        self.agreement = Some(Agreement {
+            version: version.to_string(),
+            agreed_at: now_ms,
+        });
+        Ok(())
+    }
+
     /// Why `id` cannot be chosen for a task or as Active, if it cannot.
     pub fn check_choice(&self, id: &str) -> Result<(), &'static str> {
         match self.model(id) {
@@ -861,6 +908,49 @@ mod tests {
         assert!(s.notifications, "the toggle is on until turned off");
         assert!(s.rail_open, "the details rail is open until closed");
         assert!(s.onboarded);
+        assert_eq!(s.agreement, None);
+        assert!(
+            !s.agreed(),
+            "a file from before the disclaimer has no agreement"
+        );
+    }
+
+    #[test]
+    fn only_the_current_disclaimer_counts_as_agreed() {
+        let mut s = AppSettings::default();
+        assert!(!s.agreed());
+        assert_eq!(s.check_agreed(), Err(NOT_AGREED));
+
+        s.agreement = Some(Agreement {
+            version: "an older wording".into(),
+            agreed_at: 1,
+        });
+        assert!(!s.agreed(), "changed wording asks again");
+        assert_eq!(s.check_agreed(), Err(NOT_AGREED));
+
+        s.agree(crate::disclaimer::version(), 42).unwrap();
+        assert!(s.agreed());
+        assert_eq!(s.check_agreed(), Ok(()));
+        assert_eq!(s.agreement.as_ref().unwrap().agreed_at, 42);
+    }
+
+    #[test]
+    fn agreeing_to_other_wording_is_refused_and_records_nothing() {
+        let mut s = AppSettings::default();
+        assert_eq!(s.agree("not this wording", 5), Err(DISCLAIMER_CHANGED));
+        assert_eq!(s.agreement, None);
+    }
+
+    #[test]
+    fn agreement_survives_a_save_and_load() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::at(tmp.path().into());
+        let mut s = AppSettings::default();
+        s.agree(crate::disclaimer::version(), 7).unwrap();
+        save(&root, &s).unwrap();
+        let loaded = load(&root).unwrap();
+        assert!(loaded.agreed());
+        assert_eq!(loaded.agreement, s.agreement);
     }
 
     #[test]

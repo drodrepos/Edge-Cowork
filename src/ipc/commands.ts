@@ -37,6 +37,21 @@ import type {
 
 export const getBootstrap = () => invoke<Bootstrap>("get_bootstrap");
 
+// -- first run
+
+export const agreeToDisclaimer = (version: string) =>
+  invoke<AppSettings>("agree_to_disclaimer", { version });
+
+export const finishTips = () => invoke<void>("finish_tips");
+
+export const quitApp = () => invoke<void>("quit_app");
+
+export const onMenuSettings = (handler: () => void) =>
+  listen("menu://settings", () => handler());
+
+export const onMenuShowTips = (handler: () => void) =>
+  listen("menu://show-tips", () => handler());
+
 export const setAppearance = (appearance: Appearance) =>
   invoke<void>("set_appearance", { appearance });
 

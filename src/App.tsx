@@ -4,6 +4,8 @@ import { Sidebar } from "@/components/shell/Sidebar";
 import { TaskView } from "@/components/task/TaskView";
 import { ProjectView } from "@/components/projects/ProjectView";
 import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
+import { Disclaimer } from "@/components/onboarding/Disclaimer";
+import { SKIP_NOTICE, Tips, type TipsEnd } from "@/components/onboarding/Tips";
 import { ConfirmDialog, Icon } from "@/components/ui/primitives";
 import * as api from "@/ipc/commands";
 import { refreshSessionsSoon, useAppStore } from "@/stores/appStore";
@@ -13,7 +15,7 @@ import { hasDirtyEditor } from "@/lib/editGuard";
 import "./App.css";
 
 export default function App() {
-  const { ready, settings } = useAppStore();
+  const { ready, settings, disclaimer } = useAppStore();
   const bootstrap = useAppStore((s) => s.bootstrap);
   const createSession = useAppStore((s) => s.createSession);
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
@@ -27,6 +29,7 @@ export default function App() {
   const openProjectId = useAppStore((s) => s.openProjectId);
   const setOpenProject = useAppStore((s) => s.setOpenProject);
   const [showSettings, setShowSettings] = useState(false);
+  const [showTips, setShowTips] = useState(false);
   // Which pane Settings shows. Held here, not in the panel: the profile
   // switcher and the model chip open Settings on the pane they mean, and
   // that has to work when the panel is already open on another one.
@@ -40,13 +43,17 @@ export default function App() {
     clearSearch.current = clear;
   }, []);
 
-  // The host's two window-wide events, listened for before the boot
+  // The host's window-wide events, listened for before the boot
   // call so nothing fired around it is missed.
   const revealRef = useRef<(id: string) => Promise<void>>(async () => {});
+  const menuSettingsRef = useRef<() => void>(() => {});
+  const menuTipsRef = useRef<() => void>(() => {});
   useEffect(() => {
     const subscriptions = [
       api.onTaskChanged(() => refreshSessionsSoon()),
       api.onOpenTask(({ sessionId }) => void revealRef.current(sessionId)),
+      api.onMenuSettings(() => menuSettingsRef.current()),
+      api.onMenuShowTips(() => menuTipsRef.current()),
     ];
     return () => {
       for (const subscription of subscriptions) {
@@ -63,8 +70,6 @@ export default function App() {
       .catch((e) => setBootError(String(e)));
   }, [bootstrap]);
 
-  // ⌘, opens Settings, as on every Mac.
-  //
   // Escape closes exactly one layer, the innermost one. Anything that owns
   // dismissable state — an open editor, a rename field, a Radix menu —
   // handles the key and marks it consumed; only an unclaimed Escape reaches
@@ -72,10 +77,6 @@ export default function App() {
   // tore down the whole panel and discarded the draft.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key === ",") {
-        e.preventDefault();
-        setShowSettings(true);
-      }
       if (e.key === "Escape" && !e.defaultPrevented) {
         // An open editor claims Escape first, wherever focus happens to be.
         if (dismissTopLayer()) return;
@@ -115,12 +116,21 @@ export default function App() {
     return () => clearTimeout(id);
   }, [notice, setNotice]);
 
+  const tipsOffered = useRef(false);
+  useEffect(() => {
+    if (!ready || disclaimer || !settings || settings.onboarded) return;
+    if (tipsOffered.current) return;
+    tipsOffered.current = true;
+    setShowTips(true);
+  }, [ready, disclaimer, settings]);
+
   // Every way of opening a task lands here. A task from another profile
   // switches the active profile to match (plan, 2026-08-23), announced
   // by a quiet notice: the task keeps running under its OWN profile —
   // the switch only re-aims new tasks and the footer. The transcript is
   // what the user asked for, so the switch is not awaited ahead of it.
   const openTask = async (id: string) => {
+    endTips("close");
     closeSettings();
     // Opening a task always hands the main area back to the chat.
     setOpenProject(null);
@@ -216,6 +226,32 @@ export default function App() {
     setSettingsPane("models");
   };
 
+  const firstRun = settings?.onboarded === false;
+
+  function endTips(end: TipsEnd) {
+    if (!showTips) return;
+    setShowTips(false);
+    if (firstRun) {
+      void useAppStore
+        .getState()
+        .finishTips()
+        .catch(() => {});
+      if (end === "skip") setNotice(SKIP_NOTICE);
+    }
+    if (end === "settings") openSettingsAt("models");
+  }
+
+  menuSettingsRef.current = () => {
+    endTips(firstRun ? "skip" : "close");
+    setShowSettings(true);
+  };
+
+  menuTipsRef.current = () => {
+    if (showTips) return;
+    closeSettings();
+    setShowTips(true);
+  };
+
   // The brand mark is the way home (user request, 2026-08-27): back to
   // the launch screen with nothing open. Only the main area changes —
   // search and the profile filter stay as set — and a working task keeps
@@ -225,6 +261,8 @@ export default function App() {
     setOpenProject(null);
     useTaskStore.getState().clear();
   };
+
+  if (disclaimer) return <Disclaimer disclaimer={disclaimer} />;
 
   return (
     // The desk layout: the warm backdrop fills the window and the sidebar
@@ -284,6 +322,7 @@ export default function App() {
             onClose={closeSettings}
           />
         ) : null}
+        {showTips ? <Tips firstRun={firstRun} onEnd={endTips} /> : null}
         <ConfirmDialog
           open={pendingPane !== null}
           title="Discard unsaved changes?"

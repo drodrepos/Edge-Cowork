@@ -74,6 +74,14 @@ export interface Bootstrap {
   /** A task a notification click asked for while the app was still
       launching; opened once the view is up. */
   openTask: string | null;
+  /** The disclaimer still to be agreed to. */
+  disclaimer: Disclaimer | null;
+}
+
+/** The disclaimer's text, from `DISCLAIMER.md`, and the version it is. */
+export interface Disclaimer {
+  text: string;
+  version: string;
 }
 
 /** What a profile move hands back in one reply: the profiles as they

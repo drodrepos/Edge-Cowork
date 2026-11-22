@@ -6,7 +6,7 @@
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Mock } from "vitest";
-import type { SessionMeta } from "@/ipc/types";
+import type { AppSettings, SessionMeta } from "@/ipc/types";
 
 vi.mock("@/ipc/commands", () => ({
   getBootstrap: vi.fn(),
@@ -36,6 +36,8 @@ vi.mock("@/ipc/commands", () => ({
   deleteProfile: vi.fn(),
   adoptOrphanedTasks: vi.fn(),
   checkToolUse: vi.fn(),
+  agreeToDisclaimer: vi.fn(),
+  finishTips: vi.fn(),
 }));
 
 import * as api from "@/ipc/commands";
@@ -90,6 +92,8 @@ beforeEach(() => {
     profileFilter: null,
     notice: null,
     error: null,
+    settings: null,
+    disclaimer: null,
   });
 });
 
@@ -740,6 +744,7 @@ describe("setPermissionMode", () => {
         notifications: true,
         rail_open: true,
         onboarded: true,
+        agreement: null,
       },
     });
 
@@ -766,6 +771,7 @@ describe("chooseModel", () => {
     notifications: true,
     rail_open: true,
     onboarded: true,
+    agreement: null,
   });
 
   it("switches the model in the open task and makes it Active", async () => {
@@ -861,5 +867,39 @@ describe("tool-use checks", () => {
     expect(useAppStore.getState().checkProblems).toEqual({});
     answer(settings("not_checked"));
     await running;
+  });
+});
+
+describe("first run", () => {
+  it("agrees to the version shown and lets the app through", async () => {
+    const settings = { onboarded: false, agreement: { version: "v1", agreed_at: 1 } };
+    (api.agreeToDisclaimer as Mock).mockResolvedValueOnce(settings);
+    useAppStore.setState({ disclaimer: { text: "# T", version: "v1" } });
+
+    await useAppStore.getState().agreeToDisclaimer();
+
+    expect(api.agreeToDisclaimer).toHaveBeenCalledWith("v1");
+    expect(useAppStore.getState().disclaimer).toBeNull();
+    expect(useAppStore.getState().settings).toBe(settings);
+  });
+
+  it("keeps the disclaimer up when the agreement is refused", async () => {
+    (api.agreeToDisclaimer as Mock).mockRejectedValueOnce("changed");
+    useAppStore.setState({ disclaimer: { text: "# T", version: "v1" } });
+
+    await expect(useAppStore.getState().agreeToDisclaimer()).rejects.toBe("changed");
+
+    expect(useAppStore.getState().disclaimer).not.toBeNull();
+  });
+
+  it("marks the tips seen", async () => {
+    (api.finishTips as Mock).mockResolvedValueOnce(undefined);
+    useAppStore.setState({
+      settings: { onboarded: false } as unknown as AppSettings,
+    });
+
+    await useAppStore.getState().finishTips();
+
+    expect(useAppStore.getState().settings?.onboarded).toBe(true);
   });
 });

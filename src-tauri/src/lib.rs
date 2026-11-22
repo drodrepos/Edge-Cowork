@@ -5,6 +5,7 @@
 mod appearance;
 mod commands;
 mod docengine;
+mod menu;
 mod navigation;
 mod notify;
 mod pdf;
@@ -32,6 +33,8 @@ pub fn run() {
                 .build(),
         )
         .plugin(navigation::guard())
+        .menu(menu::build)
+        .on_menu_event(menu::on_event)
         .setup(|app| {
             let state = AppState::bootstrap(app.handle())?;
             let engine = std::sync::Arc::new(docengine::WindowEngine::new(app.handle().clone()));
@@ -39,7 +42,8 @@ pub fn run() {
             state.set_pdf(std::sync::Arc::new(pdf::PdfKit::new(app.handle().clone())));
             app.manage(engine);
             appearance::apply(app.handle(), state.appearance()?);
-            notify::install(app.handle(), state.settings()?.notifications);
+            let settings = state.settings()?;
+            notify::install(app.handle(), settings.notifications && settings.agreed());
             app.manage(state);
             Ok(())
         })
@@ -53,6 +57,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
+            commands::agree_to_disclaimer,
+            commands::finish_tips,
+            commands::quit_app,
             commands::set_appearance,
             commands::set_notifications,
             commands::notification_permission,

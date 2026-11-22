@@ -5,6 +5,7 @@
 
 pub mod agent;
 pub mod digest;
+pub mod disclaimer;
 pub mod docengine;
 pub mod http;
 pub mod keychain;

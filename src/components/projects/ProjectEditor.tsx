@@ -11,10 +11,10 @@
 
 import { useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
-import { X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import type { Project } from "@/ipc/types";
 import { folderName } from "@/lib/folderName";
-import { ConfirmDialog, IconButton } from "@/components/ui/primitives";
+import { Button, ConfirmDialog, IconButton } from "@/components/ui/primitives";
 import {
   INSTRUCTIONS_TRIMMED_HINT,
   PROJECT_INSTRUCTION_BYTES,
@@ -154,9 +154,14 @@ export function ProjectEditor({
               />
             </div>
           ))}
-          <button className="ec-projed__add" onClick={() => void addFolder()}>
+          <Button
+            className="ec-projed__add"
+            variant="outline"
+            icon={Plus}
+            onClick={() => void addFolder()}
+          >
             Add folder…
-          </button>
+          </Button>
         </div>
         <p className="ec-projed__hint">
           New tasks in this project can read and change files in these folders.

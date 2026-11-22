@@ -12,6 +12,7 @@ import type {
   AppSettings,
   Appearance,
   DamagedProject,
+  Disclaimer,
   GrantRecord,
   ModelConfig,
   PermissionMode,
@@ -33,6 +34,8 @@ interface AppStore {
   ready: boolean;
   appVersion: string;
   settings: AppSettings | null;
+  /** The disclaimer still to be agreed to. */
+  disclaimer: Disclaimer | null;
   /** Models whose tool-use check is running or waiting its turn, once per
       check asked for. */
   checkingModels: string[];
@@ -61,6 +64,8 @@ interface AppStore {
   /** Resolves with the task a notification click asked for during
       launch, if any. */
   bootstrap: () => Promise<string | null>;
+  agreeToDisclaimer: () => Promise<void>;
+  finishTips: () => Promise<void>;
   setAppearance: (appearance: Appearance) => Promise<void>;
   setNotifications: (enabled: boolean) => Promise<void>;
   /** The task view's details rail, remembered across launches. */
@@ -123,6 +128,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   ready: false,
   appVersion: "",
   settings: null,
+  disclaimer: null,
   checkingModels: [],
   checkProblems: {},
   profiles: [],
@@ -149,8 +155,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
       sessions: data.sessions,
       grants: data.grants,
       activeProfileId: data.activeProfileId,
+      disclaimer: data.disclaimer,
     });
     return data.openTask;
+  },
+
+  agreeToDisclaimer: async () => {
+    const disclaimer = get().disclaimer;
+    if (!disclaimer) return;
+    const settings = await api.agreeToDisclaimer(disclaimer.version);
+    set({ settings, disclaimer: null });
+  },
+
+  finishTips: async () => {
+    await api.finishTips();
+    const settings = get().settings;
+    if (settings) set({ settings: { ...settings, onboarded: true } });
   },
 
   setAppearance: async (appearance) => {

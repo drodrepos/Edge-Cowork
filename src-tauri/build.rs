@@ -5,6 +5,9 @@
 /// granted only its own three, in `capabilities/docengine.json`.
 const COMMANDS: &[&str] = &[
     "get_bootstrap",
+    "agree_to_disclaimer",
+    "finish_tips",
+    "quit_app",
     "set_appearance",
     "set_notifications",
     "notification_permission",

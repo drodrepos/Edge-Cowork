@@ -115,6 +115,14 @@ pub struct Bootstrap {
     /// The task a notification click asked for while the app was still
     /// launching; opened once the view is up.
     pub open_task: Option<String>,
+    /// The disclaimer still to be agreed to.
+    pub disclaimer: Option<Disclaimer>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Disclaimer {
+    pub text: &'static str,
+    pub version: &'static str,
 }
 
 /// What New task hands back: the fresh task, and the ids of any other
@@ -135,8 +143,13 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
     notify::set_badge(&app, state.seed_waiting(&sessions));
     state.mark_booted();
     let open_task = state.take_open();
+    let settings = state.settings()?;
+    let disclaimer = (!settings.agreed()).then(|| Disclaimer {
+        text: edge_core::disclaimer::TEXT,
+        version: edge_core::disclaimer::version(),
+    });
     Ok(Bootstrap {
-        settings: state.settings()?,
+        settings,
         profiles: state.profiles()?,
         projects: listing.projects,
         damaged_projects: listing.damaged,
@@ -145,7 +158,34 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
         active_profile_id: state.active_profile_id()?,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         open_task,
+        disclaimer,
     })
+}
+
+// ------------------------------------------------------------- first run
+
+#[tauri::command]
+pub fn agree_to_disclaimer(state: State<'_, AppState>, version: String) -> AppResult<AppSettings> {
+    let settings = state
+        .update_settings(|s| {
+            s.agree(&version, edge_core::storage::now_ms())
+                .map(|()| s.clone())
+        })?
+        .map_err(|refused| AppError::Message(refused.into()))?;
+    if settings.notifications {
+        notify::request_permission();
+    }
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn finish_tips(state: State<'_, AppState>) -> AppResult<()> {
+    state.update_settings(|s| s.onboarded = true)
+}
+
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
 }
 
 // ------------------------------------------------------------- appearance
@@ -410,8 +450,11 @@ pub async fn send_message(
     // Refused before the message is saved: a saved message with no run
     // behind it offers no Continue, so it would have to be sent again.
     let meta = state.sessions.load_meta(&session_id)?;
-    state
-        .settings()?
+    let settings = state.settings()?;
+    settings
+        .check_agreed()
+        .map_err(|refused| AppError::Message(refused.into()))?;
+    settings
         .sendable_model(meta.model_id.as_deref())
         .map_err(|reason| AppError::Message(reason.into()))?;
     let appender = state.appender();
@@ -695,6 +738,9 @@ fn build_runtime(
     events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
 ) -> AppResult<SessionRuntime> {
     let settings = state.settings()?;
+    settings
+        .check_agreed()
+        .map_err(|refused| AppError::Message(refused.into()))?;
     let meta = state.sessions.load_meta(session_id)?;
 
     let model = settings

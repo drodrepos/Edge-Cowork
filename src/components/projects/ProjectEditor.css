@@ -48,12 +48,6 @@
 
 .ec-projed__add {
   align-self: flex-start;
-  padding: 3px 0;
-  font-size: var(--type-md);
-  color: var(--text-secondary);
-}
-.ec-projed__add:hover {
-  color: var(--text-primary);
 }
 
 /* The one standing warning for the folder list, and the trim note. */
