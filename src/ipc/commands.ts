@@ -16,6 +16,7 @@ import type {
   DiscoveredEndpoint,
   FilePicture,
   GrantRecord,
+  KeyChange,
   ModelConfig,
   NewTask,
   NotificationPermission,
@@ -273,8 +274,8 @@ export const detachFolder = (sessionId: string, path: string) =>
 
 export const getSettings = () => invoke<AppSettings>("get_settings");
 
-export const saveModelConfig = (config: ModelConfig) =>
-  invoke<AppSettings>("save_model_config", { config });
+export const saveModelConfig = (config: ModelConfig, key: KeyChange) =>
+  invoke<AppSettings>("save_model_config", { config, key });
 
 export const deleteModelConfig = (configId: string) =>
   invoke<AppSettings>("delete_model_config", { configId });
@@ -282,10 +283,6 @@ export const deleteModelConfig = (configId: string) =>
 /** The model becomes the task's, when a task is open, and Active. */
 export const chooseModel = (configId: string, sessionId: string | null) =>
   invoke<SessionMeta | null>("choose_model", { configId, sessionId });
-
-/** Pass null to clear the stored key. */
-export const setModelApiKey = (configId: string, apiKey: string | null) =>
-  invoke<AppSettings>("set_model_api_key", { configId, apiKey });
 
 /** Rejects with the reason when the check could not tell. */
 export const checkToolUse = (configId: string) =>

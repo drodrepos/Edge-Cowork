@@ -21,6 +21,7 @@ export type { AskQuestion } from "./generated/AskQuestion";
 export type { AskUserArgs } from "./generated/AskUserArgs";
 export type { DiscoveredEndpoint } from "./generated/DiscoveredEndpoint";
 export type { GrantRecord } from "./generated/GrantRecord";
+export type { KeyChange } from "./generated/KeyChange";
 export type { ModelConfig } from "./generated/ModelConfig";
 export type { ModelKind } from "./generated/ModelKind";
 export type { PermissionMode } from "./generated/PermissionMode";

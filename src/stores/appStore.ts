@@ -14,6 +14,7 @@ import type {
   DamagedProject,
   Disclaimer,
   GrantRecord,
+  KeyChange,
   ModelConfig,
   PermissionMode,
   Profile,
@@ -108,10 +109,9 @@ interface AppStore {
   detachFolder: (sessionId: string, path: string) => Promise<void>;
   revokeGrant: (path: string) => Promise<void>;
   setPermissionMode: (sessionId: string, mode: PermissionMode) => Promise<void>;
-  saveModel: (config: ModelConfig) => Promise<void>;
+  saveModel: (config: ModelConfig, key: KeyChange) => Promise<void>;
   deleteModel: (configId: string) => Promise<void>;
   chooseModel: (configId: string, sessionId: string | null) => Promise<void>;
-  setModelApiKey: (configId: string, apiKey: string | null) => Promise<void>;
   checkToolUse: (configId: string) => Promise<void>;
   addSearchProvider: (kind: SearchKind, apiKey: string) => Promise<void>;
   replaceSearchKey: (providerId: string, apiKey: string) => Promise<void>;
@@ -362,8 +362,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     });
   },
 
-  saveModel: async (config) =>
-    set({ settings: await api.saveModelConfig(config) }),
+  saveModel: async (config, key) =>
+    set({ settings: await api.saveModelConfig(config, key) }),
 
   deleteModel: async (configId) =>
     set({ settings: await api.deleteModelConfig(configId) }),
@@ -381,9 +381,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
         : settings,
     });
   },
-
-  setModelApiKey: async (configId, apiKey) =>
-    set({ settings: await api.setModelApiKey(configId, apiKey) }),
 
   checkToolUse: async (configId) => {
     set((s) => {

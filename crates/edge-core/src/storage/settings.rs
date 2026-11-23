@@ -136,6 +136,41 @@ pub const MODEL_GONE: &str = "That model is no longer in your models. Choose ano
 /// Refused when a model marked "On this Mac" is given another address.
 pub const NOT_THIS_MAC: &str = "A model on this Mac needs this Mac's own address, such as http://127.0.0.1:8080/v1. For a server on another computer, use Add a cloud model.";
 
+/// Refused when a model's API key would cross the network unencrypted.
+pub const KEY_NEEDS_HTTPS: &str = "An API key is only sent over an encrypted connection. Change the address to start with https://, or leave the API key empty if the server doesn't need one.";
+
+/// True when an API key may be sent to `base_url`: over `https`, or over
+/// `http` to this Mac, where the request never leaves the computer.
+pub fn key_may_travel(base_url: &str) -> bool {
+    match reqwest::Url::parse(base_url.trim()) {
+        Ok(url) if url.scheme() == "https" => true,
+        Ok(url) if url.scheme() == "http" => is_this_mac(base_url),
+        _ => false,
+    }
+}
+
+/// What a model save does with the model's API key. No `Debug`, so a key
+/// cannot be printed by accident.
+#[derive(Deserialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../src/ipc/generated/")]
+pub enum KeyChange {
+    Keep,
+    Clear,
+    Set(String),
+}
+
+impl KeyChange {
+    /// A key of only spaces clears it, as an empty field does.
+    pub fn tidy(self) -> Self {
+        match self {
+            KeyChange::Set(key) if key.trim().is_empty() => KeyChange::Clear,
+            KeyChange::Set(key) => KeyChange::Set(key.trim().to_string()),
+            other => other,
+        }
+    }
+}
+
 /// True when `base_url` names this Mac itself: `localhost`, a loopback
 /// address, or the unspecified address some servers print (0.0.0.0, `::`).
 pub fn is_this_mac(base_url: &str) -> bool {
@@ -169,7 +204,10 @@ impl ModelConfig {
 
     /// Why this config cannot be saved, if it cannot.
     pub fn problem(&self) -> Option<&'static str> {
-        (self.kind == ModelKind::Local && !is_this_mac(&self.base_url)).then_some(NOT_THIS_MAC)
+        if self.kind == ModelKind::Local && !is_this_mac(&self.base_url) {
+            return Some(NOT_THIS_MAC);
+        }
+        (self.has_api_key && !key_may_travel(&self.base_url)).then_some(KEY_NEEDS_HTTPS)
     }
 
     pub fn new_local(label: &str, base_url: &str, model: &str) -> Self {
@@ -395,6 +433,29 @@ impl AppSettings {
                 true
             }
             None => false,
+        }
+    }
+
+    /// `config` as it will be saved with `key`, or why it cannot be. Its key
+    /// flag comes from what is stored and `key`, never from the form.
+    pub fn model_to_save(
+        &self,
+        mut config: ModelConfig,
+        key: &KeyChange,
+    ) -> Result<ModelConfig, &'static str> {
+        config.base_url = crate::provider::openai_compat::base_url(&config.base_url);
+        config.tidy();
+        config.has_api_key = match key {
+            KeyChange::Keep => self
+                .model_configs
+                .iter()
+                .any(|m| m.id == config.id && m.has_api_key),
+            KeyChange::Clear => false,
+            KeyChange::Set(_) => true,
+        };
+        match config.problem() {
+            Some(problem) => Err(problem),
+            None => Ok(config),
         }
     }
 
@@ -811,6 +872,122 @@ mod tests {
         s.remove_search_provider("a");
         assert_eq!(s.last_search_provider_id, None);
         assert!(s.search_providers.is_empty());
+    }
+
+    #[test]
+    fn a_key_goes_only_over_https_or_to_this_mac() {
+        for url in [
+            "https://api.example.com/v1",
+            "HTTPS://api.example.com/v1",
+            "  https://models.example.com/api/v1",
+            "https://192.168.1.20:8443/v1",
+            "http://127.0.0.1:8080/v1",
+            "HTTP://localhost:1234/v1",
+            "http://[::1]:11434/v1",
+            "http://0.0.0.0:8000/v1",
+        ] {
+            assert!(key_may_travel(url), "{url}");
+        }
+        for url in [
+            "http://192.168.1.20:8080/v1",
+            "http://192.0.2.1/v1",
+            "http://mac-studio.local:1234/v1",
+            "http://100.101.102.103:8000/v1",
+            "http://api.example.com/v1",
+            "http://localhost.example.com/v1",
+            "myhost:8080/v1",
+            "api.example.com/v1",
+            "ftp://api.example.com/v1",
+            "",
+        ] {
+            assert!(!key_may_travel(url), "{url}");
+        }
+    }
+
+    fn cloud(base_url: &str) -> ModelConfig {
+        let mut config = ModelConfig::new_local("C", base_url, "m");
+        config.kind = ModelKind::Cloud;
+        config
+    }
+
+    #[test]
+    fn a_save_is_judged_by_the_address_and_the_key_it_will_have() {
+        let mut s = AppSettings::default();
+        let plain = "http://192.0.2.1/v1";
+
+        let new = cloud(plain);
+        assert_eq!(
+            s.model_to_save(new.clone(), &KeyChange::Set("k".into()))
+                .err(),
+            Some(KEY_NEEDS_HTTPS)
+        );
+        let saved = s.model_to_save(new.clone(), &KeyChange::Keep).unwrap();
+        assert!(!saved.has_api_key);
+
+        let mut keyed = cloud("https://api.example.com/v1");
+        keyed.has_api_key = true;
+        s.upsert_model(keyed.clone());
+        let mut moved = keyed.clone();
+        moved.base_url = plain.into();
+        moved.has_api_key = false;
+        assert_eq!(
+            s.model_to_save(moved.clone(), &KeyChange::Keep).err(),
+            Some(KEY_NEEDS_HTTPS),
+            "the stored key counts, not the form's flag"
+        );
+        let cleared = s.model_to_save(moved, &KeyChange::Clear).unwrap();
+        assert!(!cleared.has_api_key);
+        assert_eq!(cleared.base_url, plain);
+
+        let mut renamed = keyed.clone();
+        renamed.has_api_key = false;
+        renamed.label = "Renamed".into();
+        assert!(
+            s.model_to_save(renamed, &KeyChange::Keep)
+                .unwrap()
+                .has_api_key
+        );
+
+        let pasted = cloud(" https://api.example.com/v1/chat/completions/ ");
+        assert_eq!(
+            s.model_to_save(pasted, &KeyChange::Set("k".into()))
+                .unwrap()
+                .base_url,
+            "https://api.example.com/v1"
+        );
+
+        let local = ModelConfig::new_local("L", "127.0.0.1:8080/v1", "m");
+        let saved = s.model_to_save(local, &KeyChange::Set("k".into())).unwrap();
+        assert!(saved.has_api_key);
+        assert_eq!(saved.base_url, "http://127.0.0.1:8080/v1");
+
+        let elsewhere = ModelConfig::new_local("L", "http://192.0.2.1/v1", "m");
+        assert_eq!(
+            s.model_to_save(elsewhere, &KeyChange::Set("k".into()))
+                .err(),
+            Some(NOT_THIS_MAC)
+        );
+    }
+
+    #[test]
+    fn a_key_of_only_spaces_clears_and_a_key_is_trimmed() {
+        assert!(matches!(
+            KeyChange::Set("  ".into()).tidy(),
+            KeyChange::Clear
+        ));
+        assert!(matches!(
+            KeyChange::Set(" sk-1 ".into()).tidy(),
+            KeyChange::Set(k) if k == "sk-1"
+        ));
+        assert!(matches!(KeyChange::Keep.tidy(), KeyChange::Keep));
+    }
+
+    #[test]
+    fn a_key_change_reads_as_the_form_sends_it() {
+        let read = |json: &str| serde_json::from_str::<KeyChange>(json).unwrap();
+        assert!(matches!(read(r#""keep""#), KeyChange::Keep));
+        assert!(matches!(read(r#""clear""#), KeyChange::Clear));
+        assert!(matches!(read(r#"{"set":"k"}"#), KeyChange::Set(k) if k == "k"));
     }
 
     #[test]

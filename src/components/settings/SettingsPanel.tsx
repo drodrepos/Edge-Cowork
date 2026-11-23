@@ -174,7 +174,6 @@ function ModelsPane({
   const saveModel = useAppStore((s) => s.saveModel);
   const deleteModel = useAppStore((s) => s.deleteModel);
   const chooseModel = useAppStore((s) => s.chooseModel);
-  const setModelApiKey = useAppStore((s) => s.setModelApiKey);
   const checkToolUse = useAppStore((s) => s.checkToolUse);
   const checkingModels = useAppStore((s) => s.checkingModels);
   const checkProblems = useAppStore((s) => s.checkProblems);
@@ -201,18 +200,21 @@ function ModelsPane({
 
   const addLocal = async (endpoint: DiscoveredEndpoint, modelId: string) => {
     const id = crypto.randomUUID();
-    await saveModel({
-      id,
-      label: modelId,
-      kind: "local",
-      base_url: endpoint.base_url,
-      model: modelId,
-      has_api_key: false,
-      temperature: 0.7,
-      searches_web: false,
-      thinking: "default",
-      tool_use: "not_checked",
-    });
+    await saveModel(
+      {
+        id,
+        label: modelId,
+        kind: "local",
+        base_url: endpoint.base_url,
+        model: modelId,
+        has_api_key: false,
+        temperature: 0.7,
+        searches_web: false,
+        thinking: "default",
+        tool_use: "not_checked",
+      },
+      "keep",
+    );
     void checkToolUse(id);
   };
 
@@ -447,8 +449,14 @@ function ModelsPane({
           onCancel={() => setEditing(null)}
           onSave={async (config, apiKey) => {
             const before = configs.find((c) => c.id === config.id);
-            await saveModel(config);
-            if (apiKey !== undefined) await setModelApiKey(config.id, apiKey);
+            await saveModel(
+              config,
+              apiKey === undefined
+                ? "keep"
+                : apiKey === null
+                  ? "clear"
+                  : { set: apiKey },
+            );
             setEditing(null);
             const saved = useAppStore
               .getState()

@@ -21,7 +21,8 @@ use edge_core::storage::profiles::Profile;
 use edge_core::storage::projects::{self, DamagedProject, Project, ProjectsListing};
 use edge_core::storage::sessions::{self, SessionEntry, SessionMeta, SessionStatus};
 use edge_core::storage::settings::{
-    self, AppSettings, Appearance, ModelConfig, SearchProviderConfig, ToolUse,
+    self, AppSettings, Appearance, KEY_NEEDS_HTTPS, KeyChange, ModelConfig, SearchProviderConfig,
+    ToolUse, key_may_travel,
 };
 use edge_core::tools::interaction::AskUserArgs;
 use edge_core::tools::{ToolCtx, ToolRegistry};
@@ -718,6 +719,9 @@ fn model_provider(
 ) -> Arc<dyn edge_core::provider::Provider> {
     if !model.has_api_key {
         return Arc::new(OpenAiCompat::new(model.base_url.clone(), None));
+    }
+    if !key_may_travel(&model.base_url) {
+        return Arc::new(edge_core::provider::Unavailable(KEY_NEEDS_HTTPS.into()));
     }
     match secrets.get(&model_account(&model.id)) {
         Ok(key) => Arc::new(OpenAiCompat::new(model.base_url.clone(), Some(key))),
@@ -1534,20 +1538,14 @@ pub async fn open_file(
     .map_err(join_err)?
 }
 
+/// The key goes to the keychain; settings hold only whether one exists.
 #[tauri::command]
-pub fn save_model_config(
+pub async fn save_model_config(
     state: State<'_, AppState>,
-    mut config: ModelConfig,
+    config: ModelConfig,
+    key: KeyChange,
 ) -> AppResult<AppSettings> {
-    config.base_url = edge_core::provider::openai_compat::base_url(&config.base_url);
-    config.tidy();
-    if let Some(problem) = config.problem() {
-        return Err(AppError::Message(problem.into()));
-    }
-    state.update_settings(|s| {
-        s.upsert_model(config);
-        s.clone()
-    })
+    state.save_model(config, key).await
 }
 
 /// Delete a model config, dropping its key with it rather than orphaning it
@@ -1578,41 +1576,6 @@ pub fn choose_model(
     config_id: String,
 ) -> AppResult<Option<SessionMeta>> {
     state.choose_model(session_id.as_deref(), &config_id)
-}
-
-/// Store (or clear) a model's API key. The key goes straight to the
-/// keychain; only the "a key exists" flag is written to settings. The
-/// keychain call runs on a blocking thread: it can raise an OS authorization
-/// prompt and sit there as long as the dialog is up.
-#[tauri::command]
-pub async fn set_model_api_key(
-    state: State<'_, AppState>,
-    config_id: String,
-    api_key: Option<String>,
-) -> AppResult<AppSettings> {
-    let account = model_account(&config_id);
-    let key = api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .map(str::to_string);
-    let secrets = state.secrets.clone();
-    let stored = tokio::task::spawn_blocking(move || match key {
-        Some(key) => secrets
-            .set(&account, &key)
-            .map(|_| true)
-            .map_err(|e| AppError::Message(e.to_string())),
-        None => {
-            let _ = secrets.delete(&account);
-            Ok(false)
-        }
-    })
-    .await
-    .map_err(join_err)??;
-    state.update_settings(|s| {
-        s.key_changed(&config_id, stored);
-        s.clone()
-    })
 }
 
 static ONE_CHECK_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -1777,6 +1740,43 @@ pub async fn detect_local_servers() -> AppResult<Vec<DiscoveredEndpoint>> {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    struct UnreadKeychain;
+
+    impl SecretStore for UnreadKeychain {
+        fn get(&self, _: &str) -> Result<String, edge_core::keychain::SecretError> {
+            panic!("the keychain was read");
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), edge_core::keychain::SecretError> {
+            panic!("the keychain was written");
+        }
+        fn delete(&self, _: &str) -> Result<(), edge_core::keychain::SecretError> {
+            panic!("the keychain was written");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_key_for_a_plain_address_elsewhere_is_never_read_or_sent() {
+        let mut model = ModelConfig::new_local("C", "http://192.0.2.1/v1", "m");
+        model.kind = settings::ModelKind::Cloud;
+        model.has_api_key = true;
+        let provider = model_provider(&UnreadKeychain, &model);
+        let request = edge_core::protocol::ChatRequest {
+            model: "m".into(),
+            messages: vec![edge_core::protocol::ChatMessage::user("hello")],
+            tools: Vec::new(),
+            temperature: None,
+            reasoning_effort: None,
+            text_only: false,
+        };
+        match provider.chat_stream(&request).await {
+            Err(edge_core::provider::ProviderError::Setup(said)) => {
+                assert_eq!(said, KEY_NEEDS_HTTPS)
+            }
+            Err(other) => panic!("{other}"),
+            Ok(_) => panic!("sent"),
+        }
+    }
 
     fn guard_for(roots: &[&std::path::Path]) -> PathGuard {
         PathGuard::new(roots.iter().map(|r| r.to_path_buf())).unwrap()

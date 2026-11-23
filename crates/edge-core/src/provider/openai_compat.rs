@@ -21,6 +21,7 @@ use crate::protocol::{
 use crate::provider::accumulator::{DeltaToolCall, ToolCallAccumulator};
 use crate::provider::think_tags::{Piece, ThinkTags};
 use crate::provider::{EventStream, Provider, ProviderError};
+use crate::storage::settings::{KEY_NEEDS_HTTPS, key_may_travel};
 
 /// A base URL as requests use it: spaces and trailing slashes gone, and a
 /// pasted `/chat/completions` taken off, since the request adds it.
@@ -53,6 +54,7 @@ impl OpenAiCompat {
         let client = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
             .read_timeout(std::time::Duration::from_secs(300))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -356,6 +358,9 @@ impl<S> Decode<S> {
 #[async_trait::async_trait]
 impl Provider for OpenAiCompat {
     async fn chat_stream(&self, req: &ChatRequest) -> Result<EventStream, ProviderError> {
+        if self.api_key.is_some() && !key_may_travel(&self.base_url) {
+            return Err(ProviderError::Setup(KEY_NEEDS_HTTPS.into()));
+        }
         let url = format!("{}/chat/completions", self.base_url);
         let mut request = self.client.post(&url).json(&Self::build_body(req));
         if let Some(key) = &self.api_key {
@@ -458,5 +463,33 @@ mod base_url_tests {
             "https://example.com/completions"
         );
         assert_eq!(base_url("/chat/completions"), "");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello() -> ChatRequest {
+        ChatRequest {
+            model: "m".into(),
+            messages: vec![ChatMessage::user("hello".to_string())],
+            tools: Vec::new(),
+            temperature: None,
+            reasoning_effort: None,
+            text_only: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_is_refused_before_it_could_cross_the_network_unencrypted() {
+        for base in ["http://192.0.2.1/v1", "http://api.example.com/v1"] {
+            let provider = OpenAiCompat::new(base, Some("k".into()));
+            match provider.chat_stream(&hello()).await {
+                Err(ProviderError::Setup(said)) => assert_eq!(said, KEY_NEEDS_HTTPS, "{base}"),
+                Err(other) => panic!("{base}: {other}"),
+                Ok(_) => panic!("{base}: sent"),
+            }
+        }
     }
 }

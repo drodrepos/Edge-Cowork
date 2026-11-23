@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use edge_core::keychain::{KeychainStore, SecretStore};
+use edge_core::keychain::{KeychainStore, SecretStore, model_account};
 use edge_core::skills::SkillDirs;
 use edge_core::storage::grants::{self, GrantRecord};
 use edge_core::storage::paths::DataRoot;
 use edge_core::storage::profiles::{self, Profile};
 use edge_core::storage::sessions::{SessionEntry, SessionMeta, SessionStatus, SessionStore};
-use edge_core::storage::settings::{self, AppSettings, Appearance};
+use edge_core::storage::settings::{self, AppSettings, Appearance, KeyChange, ModelConfig};
 use tauri::{AppHandle, Manager, Runtime};
 use tokio_util::sync::CancellationToken;
 
@@ -327,6 +327,37 @@ impl AppState {
         self.update_settings(|s| s.select_model(config_id))?
             .map_err(|refused| AppError::Message(refused.into()))?;
         Ok(meta)
+    }
+
+    pub async fn save_model(&self, config: ModelConfig, key: KeyChange) -> AppResult<AppSettings> {
+        let key = key.tidy();
+        let config = self
+            .settings()?
+            .model_to_save(config, &key)
+            .map_err(|problem| AppError::Message(problem.into()))?;
+        let key_changed = !matches!(key, KeyChange::Keep);
+        let account = model_account(&config.id);
+        let secrets = self.secrets.clone();
+        tokio::task::spawn_blocking(move || match key {
+            KeyChange::Keep => Ok(()),
+            KeyChange::Set(key) => secrets
+                .set(&account, &key)
+                .map_err(|e| AppError::Message(e.to_string())),
+            KeyChange::Clear => {
+                let _ = secrets.delete(&account);
+                Ok(())
+            }
+        })
+        .await
+        .map_err(|e| AppError::Message(format!("background task failed: {e}")))??;
+        self.update_settings(|s| {
+            let (id, has_api_key) = (config.id.clone(), config.has_api_key);
+            s.upsert_model(config);
+            if key_changed {
+                s.key_changed(&id, has_api_key);
+            }
+            s.clone()
+        })
     }
 
     pub fn appearance(&self) -> AppResult<Appearance> {
@@ -1315,5 +1346,112 @@ mod tests {
             })
             .unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    struct NoKeychain;
+
+    impl SecretStore for NoKeychain {
+        fn get(&self, account: &str) -> Result<String, edge_core::keychain::SecretError> {
+            Err(edge_core::keychain::SecretError::Missing(account.into()))
+        }
+        fn set(&self, _: &str, _: &str) -> Result<(), edge_core::keychain::SecretError> {
+            Err(edge_core::keychain::SecretError::Backend("locked".into()))
+        }
+        fn delete(&self, _: &str) -> Result<(), edge_core::keychain::SecretError> {
+            Ok(())
+        }
+    }
+
+    fn cloud(base_url: &str) -> ModelConfig {
+        let mut config = ModelConfig::new_local("C", base_url, "m");
+        config.kind = edge_core::storage::settings::ModelKind::Cloud;
+        config
+    }
+
+    fn set(key: &str) -> KeyChange {
+        KeyChange::Set(key.into())
+    }
+
+    #[tokio::test]
+    async fn a_refused_save_writes_neither_the_key_nor_the_model() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let new = cloud("http://192.0.2.1/v1");
+        let refused = state
+            .save_model(new.clone(), set("sk-1"))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), settings::KEY_NEEDS_HTTPS);
+        assert!(state.settings().unwrap().model_configs.is_empty());
+        assert!(state.secrets.get(&model_account(&new.id)).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_kept_key_refuses_a_plain_address_and_clearing_it_lets_the_save_through() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let model = cloud("https://api.example.com/v1");
+        let account = model_account(&model.id);
+        let saved = state
+            .save_model(model.clone(), set(" sk-1 "))
+            .await
+            .unwrap();
+        assert!(saved.model_configs[0].has_api_key);
+        assert_eq!(state.secrets.get(&account).unwrap(), "sk-1");
+
+        let mut moved = model.clone();
+        moved.base_url = "http://192.0.2.1/v1".into();
+        let refused = state
+            .save_model(moved.clone(), KeyChange::Keep)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), settings::KEY_NEEDS_HTTPS);
+        let stored = &state.settings().unwrap().model_configs[0];
+        assert_eq!(stored.base_url, "https://api.example.com/v1");
+        assert_eq!(state.secrets.get(&account).unwrap(), "sk-1");
+
+        let saved = state.save_model(moved, KeyChange::Clear).await.unwrap();
+        assert_eq!(saved.model_configs[0].base_url, "http://192.0.2.1/v1");
+        assert!(!saved.model_configs[0].has_api_key);
+        assert!(state.secrets.get(&account).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_new_key_clears_the_last_check_and_a_rename_keeps_it_and_the_key() {
+        let tmp = TempDir::new().unwrap();
+        let state = state_at(&tmp);
+        let model = cloud("https://api.example.com/v1");
+        state.save_model(model.clone(), set("sk-1")).await.unwrap();
+        state
+            .update_settings(|s| s.record_tool_use(&model.id, &model.base_url, "m", ToolUse::Works))
+            .unwrap();
+
+        let mut renamed = model.clone();
+        renamed.label = "Renamed".into();
+        renamed.has_api_key = false;
+        let saved = state.save_model(renamed, KeyChange::Keep).await.unwrap();
+        assert_eq!(saved.model_configs[0].label, "Renamed");
+        assert!(saved.model_configs[0].has_api_key);
+        assert_eq!(saved.model_configs[0].tool_use, ToolUse::Works);
+
+        let saved = state.save_model(model.clone(), set("sk-2")).await.unwrap();
+        assert_eq!(saved.model_configs[0].tool_use, ToolUse::NotChecked);
+        assert_eq!(
+            state.secrets.get(&model_account(&model.id)).unwrap(),
+            "sk-2"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_the_keychain_refuses_leaves_the_model_unsaved() {
+        let tmp = TempDir::new().unwrap();
+        let mut state = state_at(&tmp);
+        state.secrets = Arc::new(NoKeychain);
+        let refused = state
+            .save_model(cloud("https://api.example.com/v1"), set("sk-1"))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("locked"), "{refused}");
+        assert!(state.settings().unwrap().model_configs.is_empty());
     }
 }

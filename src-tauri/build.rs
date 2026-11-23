@@ -51,7 +51,6 @@ const COMMANDS: &[&str] = &[
     "save_model_config",
     "delete_model_config",
     "choose_model",
-    "set_model_api_key",
     "check_tool_use",
     "add_search_provider",
     "set_search_api_key",

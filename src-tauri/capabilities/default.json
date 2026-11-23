@@ -59,7 +59,6 @@
     "allow-save-model-config",
     "allow-delete-model-config",
     "allow-choose-model",
-    "allow-set-model-api-key",
     "allow-check-tool-use",
     "allow-add-search-provider",
     "allow-set-search-api-key",

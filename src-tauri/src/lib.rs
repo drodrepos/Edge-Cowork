@@ -103,7 +103,6 @@ pub fn run() {
             commands::save_model_config,
             commands::delete_model_config,
             commands::choose_model,
-            commands::set_model_api_key,
             commands::check_tool_use,
             commands::add_search_provider,
             commands::set_search_api_key,

@@ -6,6 +6,7 @@ pub fn client(connect: Duration, total: Duration) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(connect)
         .timeout(total)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
