@@ -35,6 +35,7 @@ const COMMANDS: &[&str] = &[
     "backup_stats",
     "clear_backups",
     "reveal_backups",
+    "export_transcript",
     "list_skills",
     "duplicate_skill",
     "reveal_skills_folder",

@@ -38,6 +38,7 @@ vi.mock("@/ipc/commands", () => ({
   checkToolUse: vi.fn(),
   agreeToDisclaimer: vi.fn(),
   finishTips: vi.fn(),
+  exportTranscript: vi.fn(),
 }));
 
 import * as api from "@/ipc/commands";
@@ -901,5 +902,91 @@ describe("first run", () => {
     await useAppStore.getState().finishTips();
 
     expect(useAppStore.getState().settings?.onboarded).toBe(true);
+  });
+});
+
+describe("exportTranscript", () => {
+  const emptyLog = {
+    entries: [],
+    answered: {},
+    labels: {},
+    waiting: false,
+    changed: [],
+    changedVersion: 0,
+    files: {},
+  };
+
+  it("names the task's project and the task it was branched from", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(emptyLog);
+    (api.exportTranscript as Mock).mockResolvedValue(true);
+    useAppStore.setState({
+      sessions: [
+        { ...meta("t1", "Budget draft") },
+        { ...meta("t2", "Budget review"), project_id: "pr1", parent_session_id: "t1" },
+      ],
+      projects: [{ id: "pr1", name: "Finance" } as never],
+    });
+
+    expect(await useAppStore.getState().exportTranscript("t2")).toBe(true);
+
+    const [title, text] = (api.exportTranscript as Mock).mock.calls[0];
+    expect(title).toBe("Budget review");
+    expect(text).toContain("- Project: Finance");
+    expect(text).toContain("- Branched from Budget draft");
+  });
+
+  it("says a branch's source was deleted, and leaves the line out for a task that is not a branch", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(emptyLog);
+    (api.exportTranscript as Mock).mockResolvedValue(false);
+    useAppStore.setState({
+      sessions: [{ ...meta("t2", "Orphan"), parent_session_id: "gone" }, meta("t3", "Plain")],
+    });
+
+    expect(await useAppStore.getState().exportTranscript("t2")).toBe(false);
+    await useAppStore.getState().exportTranscript("t3");
+
+    const texts = (api.exportTranscript as Mock).mock.calls.map((call) => call[1] as string);
+    expect(texts[0]).toContain("- Branched from a task that was deleted");
+    expect(texts[1]).not.toContain("Branched");
+    expect(texts[1]).not.toContain("Project");
+  });
+  it("ends with a line for a run still working, or the error the open task shows without its detail", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(emptyLog);
+    (api.exportTranscript as Mock).mockResolvedValue(true);
+    useAppStore.setState({
+      sessions: [{ ...meta("t1", "Working"), status: "running" }, meta("t2", "Failed")],
+    });
+    useTaskStore.setState({
+      sessionId: "t2",
+      status: "idle",
+      error: "Couldn't reach the model server.\nraw detail from the server",
+    });
+
+    await useAppStore.getState().exportTranscript("t1");
+    await useAppStore.getState().exportTranscript("t2");
+
+    const texts = (api.exportTranscript as Mock).mock.calls.map((call) => call[1] as string);
+    expect(texts[0]).toContain("*The task was still working when this was exported.*");
+    expect(texts[1]).toContain(
+      "*When this was exported, the task showed this error: Couldn't reach the model server.*",
+    );
+    expect(texts[1]).not.toContain("raw detail");
+  });
+  it("ends with a line for a task waiting on a card or a question", async () => {
+    (api.getTranscript as Mock).mockResolvedValue(emptyLog);
+    (api.exportTranscript as Mock).mockResolvedValue(true);
+    useAppStore.setState({
+      sessions: [
+        { ...meta("t1", "Card"), status: "awaiting_approval" },
+        { ...meta("t2", "Question"), status: "awaiting_answer" },
+      ],
+    });
+
+    await useAppStore.getState().exportTranscript("t1");
+    await useAppStore.getState().exportTranscript("t2");
+
+    const texts = (api.exportTranscript as Mock).mock.calls.map((call) => call[1] as string);
+    expect(texts[0]).toContain("*The task was waiting for your approval when this was exported.*");
+    expect(texts[1]).toContain("*The task was waiting for your answer when this was exported.*");
   });
 });

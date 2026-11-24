@@ -212,6 +212,10 @@ export const clearBackups = () => invoke<BackupStats>("clear_backups");
 export const revealBackups = (sessionId: string) =>
   invoke<void>("reveal_backups", { sessionId });
 
+/** Resolves false when the save panel is cancelled. */
+export const exportTranscript = (title: string, text: string) =>
+  invoke<boolean>("export_transcript", { title, text });
+
 // -- skills
 
 export const listSkills = () => invoke<SkillSummary[]>("list_skills");

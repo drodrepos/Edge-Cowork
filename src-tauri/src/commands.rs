@@ -1174,6 +1174,61 @@ pub fn reveal_backups(state: State<'_, AppState>, session_id: String) -> AppResu
     tauri_plugin_opener::open_path(&dir, None::<&str>).map_err(|e| AppError::Message(e.to_string()))
 }
 
+/// The name the save panel suggests for a task's transcript.
+fn transcript_file_name(title: &str) -> String {
+    const MAX_BYTES: usize = 251;
+    let cleaned: String = title
+        .chars()
+        .map(|c| {
+            if c == '/' || c == ':' || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let visible = joined.trim_start_matches(['.', ' ']);
+    let mut end = visible.len().min(MAX_BYTES);
+    while !visible.is_char_boundary(end) {
+        end -= 1;
+    }
+    let stem = visible[..end].trim_end();
+    format!("{}.md", if stem.is_empty() { "Transcript" } else { stem })
+}
+
+/// Ask where to save a task's transcript and write it there. False when
+/// the user cancels.
+#[tauri::command]
+pub async fn export_transcript(
+    window: tauri::Window,
+    title: String,
+    text: String,
+) -> AppResult<bool> {
+    use tauri_plugin_dialog::DialogExt as _;
+    let name = transcript_file_name(&title);
+    tokio::task::spawn_blocking(move || {
+        let Some(chosen) = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .set_title("Export transcript")
+            .set_file_name(name)
+            .add_filter("Markdown", &["md"])
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = chosen
+            .into_path()
+            .map_err(|e| AppError::Message(e.to_string()))?;
+        std::fs::write(&path, text).map_err(|e| AppError::Message(e.to_string()))?;
+        Ok(true)
+    })
+    .await
+    .map_err(join_err)?
+}
+
 // ----------------------------------------------------------------- skills
 
 #[tauri::command]
@@ -1785,6 +1840,24 @@ mod tests {
     /// The sentence a stored folder gives for `raw`, when it has one.
     fn folder_problem(states: &[FolderState], raw: &str) -> Option<String> {
         folder_of(states, raw)?.state.as_ref().err().cloned()
+    }
+
+    #[test]
+    fn a_transcript_is_suggested_under_its_title_with_what_a_file_name_cannot_hold_taken_out() {
+        assert_eq!(transcript_file_name("Budget review"), "Budget review.md");
+        assert_eq!(transcript_file_name("Q1/Q2: totals"), "Q1 Q2 totals.md");
+        assert_eq!(
+            transcript_file_name("  line\none\ttwo  "),
+            "line one two.md"
+        );
+        assert_eq!(transcript_file_name("..hidden"), "hidden.md");
+        assert_eq!(transcript_file_name(". . notes"), "notes.md");
+        assert_eq!(transcript_file_name(" / : "), "Transcript.md");
+        for long in ["é".repeat(200), "表".repeat(100), "😀".repeat(80)] {
+            let name = transcript_file_name(&long);
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(long.starts_with(name.trim_end_matches(".md")));
+        }
     }
 
     /// Reveal follows a link inside the task's folders to its target and

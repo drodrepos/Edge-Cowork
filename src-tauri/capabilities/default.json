@@ -43,6 +43,7 @@
     "allow-backup-stats",
     "allow-clear-backups",
     "allow-reveal-backups",
+    "allow-export-transcript",
     "allow-list-skills",
     "allow-duplicate-skill",
     "allow-reveal-skills-folder",

@@ -55,6 +55,7 @@ export function Sidebar({
   const setActiveProfile = useAppStore((s) => s.setActiveProfile);
   const renameSession = useAppStore((s) => s.renameSession);
   const deleteSession = useAppStore((s) => s.deleteSession);
+  const exportTranscript = useAppStore((s) => s.exportTranscript);
   const setError = useAppStore((s) => s.setError);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [draftTitle, setDraftTitle] = useState("");
@@ -344,6 +345,16 @@ export function Sidebar({
                         }}
                       >
                         Rename
+                      </Menu.Item>
+                      <Menu.Item
+                        className="ec-menu__item"
+                        onSelect={() => {
+                          exportTranscript(session.id).catch((e) =>
+                            setError(`Could not export that task's transcript: ${e}`),
+                          );
+                        }}
+                      >
+                        Export transcript…
                       </Menu.Item>
                       <Menu.Item
                         className="ec-menu__item is-danger"

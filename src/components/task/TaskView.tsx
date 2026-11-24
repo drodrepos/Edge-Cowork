@@ -29,6 +29,7 @@ import {
   IconButton,
 } from "@/components/ui/primitives";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
+import { formatDuration } from "@/lib/formatDuration";
 import { FileCards } from "./FileCards";
 import { ReplyMarkdown } from "./ReplyMarkdown";
 import { RunError } from "./RunError";
@@ -99,6 +100,7 @@ export function TaskView({
   const folders = session?.session_grants ?? NO_FOLDERS;
   const branchSession = useAppStore((s) => s.branchSession);
   const renameSession = useAppStore((s) => s.renameSession);
+  const exportTranscript = useAppStore((s) => s.exportTranscript);
   const deleteSession = useAppStore((s) => s.deleteSession);
   const sessions = useAppStore((s) => s.sessions);
   const setAppError = useAppStore((s) => s.setError);
@@ -415,6 +417,16 @@ export function TaskView({
                     }}
                   >
                     Rename
+                  </Menu.Item>
+                  <Menu.Item
+                    className="ec-menu__item"
+                    onSelect={() => {
+                      exportTranscript(session.id).catch((e) =>
+                        setAppError(`Could not export that task's transcript: ${e}`),
+                      );
+                    }}
+                  >
+                    Export transcript…
                   </Menu.Item>
                   <Menu.Item
                     className="ec-menu__item is-danger"
@@ -943,14 +955,6 @@ function ActionList({
       })}
     </ul>
   );
-}
-
-function formatDuration(ms: number): string {
-  const totalSeconds = Math.max(1, Math.round(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}m ${seconds}s`;
 }
 
 function groupClass(spacing: ReturnType<typeof turnSpacing>): string {

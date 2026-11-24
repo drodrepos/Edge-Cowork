@@ -87,6 +87,7 @@ pub fn run() {
             commands::backup_stats,
             commands::clear_backups,
             commands::reveal_backups,
+            commands::export_transcript,
             commands::list_skills,
             commands::duplicate_skill,
             commands::reveal_skills_folder,

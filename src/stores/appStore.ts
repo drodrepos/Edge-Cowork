@@ -7,7 +7,8 @@
 
 import { create } from "zustand";
 import * as api from "@/ipc/commands";
-import { useTaskStore } from "@/stores/taskStore";
+import { toItems, useTaskStore } from "@/stores/taskStore";
+import { transcriptMarkdown } from "@/lib/transcriptExport";
 import type {
   AppSettings,
   Appearance,
@@ -86,6 +87,8 @@ interface AppStore {
   ) => Promise<SessionMeta>;
   renameSession: (id: string, title: string) => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
+  /** Resolves false when the save panel is cancelled. */
+  exportTranscript: (id: string) => Promise<boolean>;
   setProfileFilter: (profileId: string | null) => void;
   saveProfile: (profile: Profile) => Promise<void>;
   setActiveProfile: (profileId: string) => Promise<void>;
@@ -275,6 +278,46 @@ export const useAppStore = create<AppStore>((set, get) => ({
       useTaskStore.getState().clear();
     }
     useTaskStore.getState().forget(id);
+  },
+
+  exportTranscript: async (id) => {
+    const { sessions, projects } = get();
+    const session = sessions.find((s) => s.id === id);
+    if (!session) return false;
+    const transcript = await api.getTranscript(id);
+    const when = (ms: number) =>
+      new Date(ms).toLocaleString(undefined, { dateStyle: "long", timeStyle: "short" });
+    const parentId = session.parent_session_id;
+    const shown = useTaskStore.getState();
+    const isOpen = shown.sessionId === id;
+    const error = isOpen ? shown.error?.split("\n")[0].trim() : undefined;
+    const status = isOpen ? shown.status : session.status;
+    const closing =
+      status === "running" || session.status === "running"
+        ? "The task was still working when this was exported."
+        : error
+          ? `When this was exported, the task showed this error: ${error}`
+          : status === "awaiting_approval"
+            ? "The task was waiting for your approval when this was exported."
+            : status === "awaiting_answer"
+              ? "The task was waiting for your answer when this was exported."
+              : undefined;
+    const text = transcriptMarkdown(
+      {
+        title: session.title,
+        created: when(session.created_at),
+        exported: when(Date.now()),
+        project: projects.find((p) => p.id === session.project_id)?.name,
+        folders: session.session_grants,
+        ...(parentId
+          ? { branchedFrom: sessions.find((s) => s.id === parentId)?.title ?? null }
+          : {}),
+        ...(closing ? { closing } : {}),
+      },
+      toItems(transcript.entries, transcript.answered, transcript.files, transcript.labels),
+      transcript.files,
+    );
+    return api.exportTranscript(session.title, text);
   },
 
   setProfileFilter: (profileId) => set({ profileFilter: profileId }),

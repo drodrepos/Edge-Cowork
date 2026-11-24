@@ -135,6 +135,10 @@ export interface TranscriptItem {
     status?: string;
     /** Failure wording when we can say something better than "failed". */
     note?: string;
+    /** A question card's questions, each with the answer the user gave. */
+    answers?: { question: string; answer: string }[];
+    /** The user skipped a question card. */
+    skipped?: boolean;
   }[];
   interrupted?: boolean;
   /** The provider stopped this step at the model's length limit. */
@@ -1525,6 +1529,23 @@ export function mergeLiveActions(
   };
 }
 
+function givenAnswers(
+  args: unknown,
+  result: unknown,
+): { answers?: { question: string; answer: string }[]; skipped?: boolean } {
+  const asked = validQuestions(args);
+  if (!asked) return {};
+  const reply = result as { skipped?: unknown; answers?: unknown } | null;
+  if (reply?.skipped === true) return { skipped: true };
+  const given = reply?.answers;
+  if (typeof given !== "object" || given === null) return {};
+  const answers = asked.questions.flatMap((q) => {
+    const answer = (given as Record<string, unknown>)[q.question];
+    return typeof answer === "string" ? [{ question: q.question, answer }] : [];
+  });
+  return answers.length ? { answers } : {};
+}
+
 /** Fold log entries into renderable items, attaching tool runs to turns. */
 export function toItems(
   entries: SessionEntry[],
@@ -1550,7 +1571,7 @@ export function toItems(
    */
   const collectTurn = (
     index: number,
-    calls: { id: string; name: string }[],
+    calls: { id: string; name: string; arguments?: unknown }[],
     stepLabels: string[] = [],
   ) => {
     const requests: { callId: string; tool: string; summary: string }[] = [];
@@ -1559,6 +1580,7 @@ export function toItems(
       name: string;
       status: string;
       note?: string;
+      value: unknown;
     }[] = [];
     for (let i = index + 1; i < entries.length; i += 1) {
       if (turnOf[i] !== turnOf[index]) break;
@@ -1577,6 +1599,7 @@ export function toItems(
           callId: entry.call_id,
           name: entry.name,
           status: entry.status,
+          value: entry.result,
           note:
             entry.status === "error"
               ? (ERROR_LABELS[errType ?? ""] ?? ERROR_LABELS.failed)
@@ -1680,6 +1703,9 @@ export function toItems(
             summary: paired[i].summary,
             status: paired[i].outcome?.status,
             note: paired[i].outcome?.note,
+            ...(c.name === ASK_USER && paired[i].outcome?.status === "ok"
+              ? givenAnswers(c.arguments, paired[i].outcome?.value)
+              : {}),
           }))
           .filter(
             (_, i) =>
