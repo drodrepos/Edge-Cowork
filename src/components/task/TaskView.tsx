@@ -45,6 +45,7 @@ import { FolderChip } from "./FolderChip";
 import { PermissionModeChip } from "./PermissionModeChip";
 import { SearchChip } from "./SearchChip";
 import { RightRail, useNarrowWindow } from "./RightRail";
+import "@/design/prose.css";
 import "./TaskView.css";
 
 const NO_FOLDERS: readonly string[] = [];

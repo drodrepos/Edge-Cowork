@@ -7,13 +7,17 @@
 use edge_core::storage::settings::Appearance;
 use tauri::{AppHandle, Manager, Runtime, Theme};
 
-pub fn apply<R: Runtime>(app: &AppHandle<R>, appearance: Appearance) {
-    let theme = match appearance {
+/// The window theme for an appearance; `None` follows the system.
+pub fn theme(appearance: Appearance) -> Option<Theme> {
+    match appearance {
         Appearance::Light => Some(Theme::Light),
         Appearance::Dark => Some(Theme::Dark),
-        // None hands control back to the system setting.
         Appearance::System => None,
-    };
+    }
+}
+
+pub fn apply<R: Runtime>(app: &AppHandle<R>, appearance: Appearance) {
+    let theme = theme(appearance);
     for (_, window) in app.webview_windows() {
         let _ = window.set_theme(theme);
     }
@@ -22,9 +26,8 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, appearance: Appearance) {
     set_dock_icon(app, appearance);
 }
 
-/// Resolve which icon to show, following the system when set to System.
-#[cfg(target_os = "macos")]
-fn wants_dark<R: Runtime>(app: &AppHandle<R>, appearance: Appearance) -> bool {
+/// Whether the app shows dark, following the system when set to System.
+pub fn wants_dark<R: Runtime>(app: &AppHandle<R>, appearance: Appearance) -> bool {
     match appearance {
         Appearance::Dark => true,
         Appearance::Light => false,

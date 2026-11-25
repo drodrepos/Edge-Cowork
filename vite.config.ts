@@ -29,6 +29,7 @@ export default defineConfig({
       input: {
         main: fileURLToPath(new URL("./index.html", import.meta.url)),
         docengine: fileURLToPath(new URL("./docengine.html", import.meta.url)),
+        help: fileURLToPath(new URL("./help.html", import.meta.url)),
       },
     },
   },

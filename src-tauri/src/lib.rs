@@ -5,6 +5,7 @@
 mod appearance;
 mod commands;
 mod docengine;
+mod help;
 mod menu;
 mod navigation;
 mod notify;

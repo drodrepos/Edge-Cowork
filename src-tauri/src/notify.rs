@@ -311,7 +311,9 @@ fn remove_delivered(session_id: &str) {
         .removeDeliveredNotificationsWithIdentifiers(&ids);
 }
 
-/// Main thread only: the app is frontmost and its window can be seen.
+/// Main thread only: the app is frontmost, its main window can be seen,
+/// and the Help window is not the one in front of it. A dialog open on the
+/// main window still counts as the main window in view.
 fn in_view(app: &AppHandle) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return true;
@@ -321,7 +323,11 @@ fn in_view(app: &AppHandle) -> bool {
         .get_webview_window(MAIN_WINDOW)
         .map(|w| w.is_visible().unwrap_or(true) && !w.is_minimized().unwrap_or(false))
         .unwrap_or(false);
-    active && shown
+    let reading_help = app
+        .get_webview_window(crate::help::LABEL)
+        .and_then(|w| w.is_focused().ok())
+        .unwrap_or(false);
+    active && shown && !reading_help
 }
 
 /// A task's row changed on disk — its status, and with it its order and

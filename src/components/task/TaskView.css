@@ -316,68 +316,6 @@ button.ec-task__branched:hover {
   text-decoration: underline;
 }
 
-.ec-prose > :first-child {
-  margin-top: 0;
-}
-.ec-prose > :last-child {
-  margin-bottom: 0;
-}
-.ec-prose p {
-  margin: 0 0 var(--s3);
-}
-.ec-prose h1,
-.ec-prose h2,
-.ec-prose h3 {
-  margin: var(--s5) 0 var(--s2);
-  font-size: var(--type-lg);
-  font-weight: 600;
-}
-.ec-prose ul,
-.ec-prose ol {
-  margin: 0 0 var(--s3);
-  padding-left: var(--s5);
-}
-.ec-prose li {
-  margin-bottom: var(--s1);
-}
-.ec-prose code {
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--bg-raised);
-  font-family: var(--font-mono);
-  font-size: var(--type-md);
-}
-.ec-prose pre {
-  margin: 0 0 var(--s3);
-  padding: var(--s3);
-  overflow-x: auto;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--r-chip);
-  background: var(--bg-raised);
-}
-.ec-prose pre code {
-  padding: 0;
-  background: none;
-}
-.ec-prose table {
-  /* Sized to content: a two-column table should not stretch across the
-     whole measure. Wide tables still cap at the column. */
-  width: fit-content;
-  max-width: 100%;
-  margin-bottom: var(--s3);
-  border-collapse: collapse;
-  font-size: var(--type-md);
-}
-.ec-prose th,
-.ec-prose td {
-  padding: 6px 8px;
-  border: 1px solid var(--border-hairline);
-  text-align: left;
-}
-.ec-prose a {
-  color: var(--text-primary);
-}
-
 .ec-actions {
   margin: 0 0 var(--s3);
   padding: 0;
