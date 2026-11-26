@@ -90,12 +90,16 @@ struct Inner<U = Update> {
 }
 
 impl<U> Inner<U> {
-    fn take_check(&mut self, found: Option<(String, U)>) {
+    fn take_check(&mut self, found: Option<(String, U)>, same_build: impl Fn(&U, &U) -> bool) {
         self.error = None;
         match found {
             Some((version, update)) => {
-                let downloaded =
-                    self.bytes.is_some() && self.status.version() == Some(version.as_str());
+                let downloaded = self.bytes.is_some()
+                    && self.status.version() == Some(version.as_str())
+                    && self
+                        .update
+                        .as_ref()
+                        .is_some_and(|held| same_build(held, &update));
                 if !downloaded {
                     self.status = Status::Available { version };
                     self.bytes = None;
@@ -347,9 +351,10 @@ fn record(app: &AppHandle, found: Option<Update>) {
     {
         tracing::warn!(error = %e, "update check result not saved");
     }
-    app.state::<Updates>()
-        .guard()
-        .take_check(found.map(|update| (update.version.clone(), update)));
+    app.state::<Updates>().guard().take_check(
+        found.map(|update| (update.version.clone(), update)),
+        |held, found| held.signature == found.signature,
+    );
 }
 
 /// Runs one check with the busy lock held. A failure leaves the record of
@@ -669,10 +674,14 @@ mod tests {
         }
     }
 
+    fn same(held: &&'static str, found: &&'static str) -> bool {
+        held == found
+    }
+
     #[test]
-    fn a_check_finding_the_downloaded_version_keeps_the_update_that_came_with_it() {
+    fn a_check_finding_the_downloaded_build_again_keeps_the_download() {
         let mut inner = waiting("1.0.1", "first signature");
-        inner.take_check(Some(("1.0.1".into(), "republished signature")));
+        inner.take_check(Some(("1.0.1".into(), "first signature")), same);
         assert_eq!(inner.update, Some("first signature"));
         assert_eq!(inner.bytes, Some(vec![1, 2, 3]));
         assert_eq!(
@@ -684,9 +693,44 @@ mod tests {
     }
 
     #[test]
+    fn a_version_republished_after_the_download_drops_it_for_the_replacement() {
+        let mut inner = waiting("1.0.1", "first signature");
+        inner.take_check(Some(("1.0.1".into(), "republished signature")), same);
+        assert_eq!(inner.update, Some("republished signature"));
+        assert_eq!(inner.bytes, None);
+        assert_eq!(
+            inner.status,
+            Status::Available {
+                version: "1.0.1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_found_update_not_yet_downloaded_takes_the_latest_build() {
+        let mut inner = Inner {
+            status: Status::Available {
+                version: "1.0.1".into(),
+            },
+            checking: false,
+            error: None,
+            update: Some("first signature"),
+            bytes: None,
+        };
+        inner.take_check(Some(("1.0.1".into(), "republished signature")), same);
+        assert_eq!(inner.update, Some("republished signature"));
+        assert_eq!(
+            inner.status,
+            Status::Available {
+                version: "1.0.1".into()
+            }
+        );
+    }
+
+    #[test]
     fn a_check_finding_a_newer_version_drops_the_waiting_download() {
         let mut inner = waiting("1.0.1", "1.0.1 signature");
-        inner.take_check(Some(("1.0.2".into(), "1.0.2 signature")));
+        inner.take_check(Some(("1.0.2".into(), "1.0.2 signature")), same);
         assert_eq!(inner.update, Some("1.0.2 signature"));
         assert_eq!(inner.bytes, None);
         assert_eq!(
@@ -701,7 +745,7 @@ mod tests {
     #[test]
     fn a_check_finding_nothing_newer_drops_the_waiting_download() {
         let mut inner = waiting("1.0.1", "1.0.1 signature");
-        inner.take_check(None);
+        inner.take_check(None, same);
         assert_eq!(inner.update, None);
         assert_eq!(inner.bytes, None);
         assert_eq!(inner.status, Status::UpToDate);
