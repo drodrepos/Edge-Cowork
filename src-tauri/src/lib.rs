@@ -47,6 +47,7 @@ pub fn run() {
             appearance::apply(app.handle(), state.appearance()?);
             let settings = state.settings()?;
             notify::install(app.handle(), settings.notifications && settings.agreed());
+            updates::set_running(app.package_info().version.clone());
             app.manage(updates::Updates::new(&settings));
             app.manage(state);
             tauri::async_runtime::spawn(updates::schedule(app.handle().clone()));

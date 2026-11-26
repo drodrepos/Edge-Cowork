@@ -158,7 +158,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
         sessions,
         grants: mru_grants(&state)?,
         active_profile_id: state.active_profile_id()?,
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: app.package_info().version.to_string(),
         open_task,
         disclaimer,
         updates: crate::updates::snapshot(&app),

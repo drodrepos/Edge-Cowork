@@ -2,7 +2,7 @@
 //! restart, and the safe version floor. The engine holds every fact the
 //! screens show and hands them over whole on each change.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use edge_core::storage::settings::AppSettings;
@@ -116,8 +116,18 @@ impl Updates {
     }
 }
 
+static RUNNING: OnceLock<Version> = OnceLock::new();
+
+/// Records the version the updater compares against, from the app's
+/// configuration, so the screens and the floor use the same one.
+pub fn set_running(version: Version) {
+    let _ = RUNNING.set(version);
+}
+
 fn running() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("the app's own version is semver")
+    RUNNING.get().cloned().unwrap_or_else(|| {
+        Version::parse(env!("CARGO_PKG_VERSION")).expect("the app's own version is semver")
+    })
 }
 
 fn now_ms() -> u64 {
