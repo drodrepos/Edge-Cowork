@@ -1,6 +1,7 @@
 //! The menu bar: the standard menu plus Check for Updates…, Settings…,
 //! Edge Cowork Help and Show Tips, which do nothing until the disclaimer is
-//! agreed to, nor while the app is below its safe version floor.
+//! agreed to and the update question answered, nor while the app is below
+//! its safe version floor.
 
 use tauri::menu::{HELP_SUBMENU_ID, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter as _, Manager as _};
@@ -47,7 +48,11 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
     let open = app
         .try_state::<AppState>()
         .and_then(|state| state.settings().ok())
-        .is_some_and(|settings| settings.agreed() && !crate::updates::blocked(&settings));
+        .is_some_and(|settings| {
+            settings.agreed()
+                && settings.update_checks.is_some()
+                && !crate::updates::blocked(&settings)
+        });
     if !open {
         return;
     }

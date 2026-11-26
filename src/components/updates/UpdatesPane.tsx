@@ -93,14 +93,18 @@ export function UpdatesPane() {
         ) : null}
         {status.kind === "unknown" || status.kind === "upToDate" ? checkButton : null}
         {status.kind === "available" ? (
-          <Button variant="filled" onClick={() => void run(api.downloadUpdate)}>
-            Download
+          <Button
+            variant="filled"
+            disabled={checking}
+            onClick={() => void run(api.downloadUpdate)}
+          >
+            {checking ? "Checking…" : "Download"}
           </Button>
         ) : null}
         {status.kind === "ready" || status.kind === "installing" ? (
           <Button
             variant="filled"
-            disabled={status.kind === "installing"}
+            disabled={checking || status.kind === "installing"}
             onClick={() => void restart(false)}
           >
             {status.kind === "installing" ? "Restarting…" : "Restart to Update"}

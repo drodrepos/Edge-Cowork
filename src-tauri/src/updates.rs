@@ -24,6 +24,7 @@ const MANIFEST_SUFFIX: &str = "/latest/download/latest.json";
 const ENDPOINT_ENV: &str = "EDGE_UPDATE_ENDPOINT";
 
 pub const OFFLINE: &str = "Couldn't reach GitHub. Check your internet connection and try again.";
+pub const NO_INFO: &str = "Couldn't get update information from GitHub. Try again later.";
 pub const BLOCKED: &str = "Edge Cowork needs to update before it can continue.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -147,6 +148,22 @@ pub fn due(last: Option<u64>, now: u64) -> bool {
     }
 }
 
+/// The automatic check waits a day after the last good check, and also a
+/// day after one that reached GitHub but got no usable answer.
+fn auto_due(last_good: Option<u64>, answered_badly: Option<u64>, now: u64) -> bool {
+    due(last_good.max(answered_badly), now)
+}
+
+/// The automatic check runs in any state except mid-download or
+/// mid-install, so a downloaded update waiting for a restart still hears
+/// about newer versions and floors.
+fn may_check_in(status: &Status) -> bool {
+    !matches!(
+        status,
+        Status::Downloading { .. } | Status::Installing { .. }
+    )
+}
+
 /// The floor the running copy is below, if any.
 fn floor_above(settings: &AppSettings, running: &Version) -> Option<String> {
     settings
@@ -167,21 +184,14 @@ pub fn blocked(settings: &AppSettings) -> bool {
     floor_above(settings, &running()).is_some()
 }
 
-/// The floor kept after a check: the higher of the one held and the one
-/// reported, where a reported floor above the version on offer is ignored,
-/// since no update could clear it.
-fn raised_floor(held: Option<&str>, reported: Option<&str>, offered: &str) -> Option<String> {
-    let held_version = held.and_then(|h| Version::parse(h).ok());
-    let reported = reported.and_then(|r| {
-        let version = Version::parse(r).ok()?;
-        let offered = Version::parse(offered).ok()?;
-        (version <= offered).then_some((r, version))
-    });
-    match (held_version, reported) {
-        (Some(h), Some((r, v))) if v > h => Some(r.to_string()),
-        (None, Some((r, _))) => Some(r.to_string()),
-        _ => held.map(str::to_string),
-    }
+/// The floor kept after a good check: the one the latest update file
+/// reports, as long as the version it offers clears it. A check that
+/// offers nothing newer, or a floor no offered version clears, leaves no
+/// floor, so a withdrawn release or a bad file cannot lock the app for good.
+fn floor_from(reported: Option<&str>, offered: Option<&str>) -> Option<String> {
+    let floor = Version::parse(reported?).ok()?;
+    let offered = Version::parse(offered?).ok()?;
+    (floor <= offered).then(|| floor.to_string())
 }
 
 fn resting_status(settings: &AppSettings, running: &Version) -> Status {
@@ -253,12 +263,24 @@ fn set(app: &AppHandle, change: impl FnOnce(&mut Inner)) {
     emit(app);
 }
 
+/// Whether a failed check never got an answer from GitHub.
+fn unanswered(error: &UpdaterError) -> bool {
+    match error {
+        UpdaterError::Reqwest(e) => !e.is_decode(),
+        UpdaterError::Network(_) | UpdaterError::EmptyEndpoints => true,
+        _ => false,
+    }
+}
+
 fn check_message(error: &UpdaterError) -> String {
     match error {
+        e if unanswered(e) => OFFLINE.into(),
         UpdaterError::Reqwest(_)
-        | UpdaterError::Network(_)
         | UpdaterError::ReleaseNotFound
-        | UpdaterError::EmptyEndpoints => OFFLINE.into(),
+        | UpdaterError::Serialization(_)
+        | UpdaterError::Semver(_)
+        | UpdaterError::TargetNotFound(_)
+        | UpdaterError::TargetsNotFound(_) => NO_INFO.into(),
         other => format!("Couldn't check for updates: {other}."),
     }
 }
@@ -283,6 +305,12 @@ fn install_message(error: &impl std::fmt::Display) -> String {
     )
 }
 
+fn save_check(s: &mut AppSettings, now: u64, offered: Option<&str>, reported: Option<&str>) {
+    s.last_update_check = Some(now);
+    s.update_found = offered.map(str::to_string);
+    s.update_floor = floor_from(reported, offered);
+}
+
 fn record(app: &AppHandle, found: Option<Update>) {
     let version = found.as_ref().map(|u| u.version.clone());
     let reported = found
@@ -291,17 +319,15 @@ fn record(app: &AppHandle, found: Option<Update>) {
         .and_then(|v| v.as_str())
         .map(str::to_string);
     let now = now_ms();
-    if let Err(e) = app.state::<AppState>().update_settings(|s| {
-        s.last_update_check = Some(now);
-        s.update_found = version.clone();
-        if let Some(offered) = &version {
-            s.update_floor = raised_floor(s.update_floor.as_deref(), reported.as_deref(), offered);
-        }
-    }) {
+    if let Err(e) = app
+        .state::<AppState>()
+        .update_settings(|s| save_check(s, now, version.as_deref(), reported.as_deref()))
+    {
         tracing::warn!(error = %e, "update check result not saved");
     }
     let updates = app.state::<Updates>();
     let mut inner = updates.guard();
+    inner.error = None;
     match found {
         Some(update) => {
             let same = inner.status.version() == Some(update.version.as_str())
@@ -324,7 +350,7 @@ fn record(app: &AppHandle, found: Option<Update>) {
 
 /// Runs one check with the busy lock held. A failure leaves the record of
 /// the last good check as it was.
-async fn check_locked(app: &AppHandle) -> Result<(), String> {
+async fn check_locked(app: &AppHandle) -> Result<(), UpdaterError> {
     let result = match updater(app) {
         Ok(updater) => updater.check().await,
         Err(e) => Err(e),
@@ -336,17 +362,25 @@ async fn check_locked(app: &AppHandle) -> Result<(), String> {
         }
         Err(e) => {
             tracing::info!(error = %e, "update check failed");
-            Err(check_message(&e))
+            Err(e)
         }
     }
 }
 
 async fn download_locked(app: &AppHandle) -> Result<(), String> {
-    let held = app.state::<Updates>().guard().update.clone();
+    let (held, downloaded) = {
+        let updates = app.state::<Updates>();
+        let inner = updates.guard();
+        (inner.update.clone(), inner.bytes.is_some())
+    };
+    if downloaded {
+        return Ok(());
+    }
     let update = match held {
         Some(update) => update,
         None => {
-            check_locked(app).await?;
+            set(app, |inner| inner.checking = true);
+            check_locked(app).await.map_err(|e| check_message(&e))?;
             app.state::<Updates>()
                 .guard()
                 .update
@@ -401,11 +435,18 @@ async fn download_locked(app: &AppHandle) -> Result<(), String> {
 /// Installs the downloaded update and restarts into it. Returns only on
 /// failure; the update stays ready to try again.
 async fn install_locked(app: &AppHandle) -> Result<(), String> {
-    let (update, bytes) = {
+    let (update, bytes, installing) = {
         let updates = app.state::<Updates>();
         let inner = updates.guard();
-        (inner.update.clone(), inner.bytes.clone())
+        (
+            inner.update.clone(),
+            inner.bytes.clone(),
+            matches!(inner.status, Status::Installing { .. }),
+        )
     };
+    if installing {
+        return Ok(());
+    }
     let (Some(update), Some(bytes)) = (update, bytes) else {
         return Err("The update has not been downloaded.".into());
     };
@@ -441,26 +482,34 @@ fn finish(app: &AppHandle, outcome: Result<(), String>) -> UpdateState {
     snapshot(app)
 }
 
-fn checks_wanted(app: &AppHandle) -> bool {
+fn checks_wanted(app: &AppHandle, answered_badly: Option<u64>) -> bool {
     app.state::<AppState>().settings().is_ok_and(|s| {
-        s.agreed() && s.update_checks == Some(true) && due(s.last_update_check, now_ms())
+        s.agreed()
+            && s.update_checks == Some(true)
+            && auto_due(s.last_update_check, answered_badly, now_ms())
     })
 }
 
 /// Looks at launch and every hour; checks when checks are on and a day
-/// has passed since the last good one, so a failed check is tried again
-/// within the hour.
+/// has passed since the last good one. A check that never reached GitHub
+/// is tried again within the hour; one that GitHub answered without usable
+/// update information waits a day.
 pub async fn schedule(app: AppHandle) {
+    let mut answered_badly: Option<u64> = None;
     loop {
-        if checks_wanted(&app) {
+        if checks_wanted(&app, answered_badly) {
             let updates = app.state::<Updates>();
             if let Ok(_busy) = updates.busy.try_lock() {
-                let quiet = matches!(
-                    updates.guard().status,
-                    Status::Unknown | Status::UpToDate | Status::Available { .. }
-                );
-                if quiet && checks_wanted(&app) && check_locked(&app).await.is_ok() {
-                    emit(&app);
+                let free = may_check_in(&updates.guard().status);
+                if free && checks_wanted(&app, answered_badly) {
+                    match check_locked(&app).await {
+                        Ok(()) => {
+                            answered_badly = None;
+                            emit(&app);
+                        }
+                        Err(e) if !unanswered(&e) => answered_badly = Some(now_ms()),
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -496,7 +545,7 @@ pub async fn check_for_updates(app: AppHandle) -> AppResult<UpdateState> {
         inner.checking = true;
         inner.error = None;
     });
-    let outcome = check_locked(&app).await;
+    let outcome = check_locked(&app).await.map_err(|e| check_message(&e));
     Ok(finish(&app, outcome))
 }
 
@@ -534,11 +583,8 @@ pub async fn update_now(app: AppHandle) -> AppResult<UpdateState> {
     let updates = app.state::<Updates>();
     let _busy = updates.busy.lock().await;
     set(&app, |inner| inner.error = None);
-    let ready = matches!(updates.guard().status, Status::Ready { .. });
     let outcome = async {
-        if !ready {
-            download_locked(&app).await?;
-        }
+        download_locked(&app).await?;
         install_locked(&app).await
     }
     .await;
@@ -562,26 +608,92 @@ mod tests {
     }
 
     #[test]
-    fn the_floor_only_rises_and_never_past_the_offered_version() {
+    fn the_floor_is_the_latest_files_when_the_offered_version_clears_it() {
         assert_eq!(
-            raised_floor(None, Some("1.0.1"), "1.0.2"),
+            floor_from(Some("1.0.1"), Some("1.0.2")),
             Some("1.0.1".into())
         );
         assert_eq!(
-            raised_floor(Some("1.0.1"), Some("1.0.0"), "1.0.2"),
-            Some("1.0.1".into())
-        );
-        assert_eq!(
-            raised_floor(Some("1.0.1"), Some("1.0.2"), "1.0.2"),
+            floor_from(Some("1.0.2"), Some("1.0.2")),
             Some("1.0.2".into())
         );
+        assert_eq!(floor_from(Some("1.0.3"), Some("1.0.2")), None);
+        assert_eq!(floor_from(None, Some("1.0.2")), None);
+        assert_eq!(floor_from(Some("not a version"), Some("1.0.2")), None);
+    }
+
+    #[test]
+    fn a_withdrawn_release_lowers_the_held_floor_to_what_is_still_offered() {
+        let mut settings = AppSettings::default();
+        save_check(&mut settings, 1, Some("1.0.2"), Some("1.0.2"));
+        assert!(floor_above(&settings, &v("1.0.0")).is_some());
+        save_check(&mut settings, 2, Some("1.0.1"), Some("1.0.1"));
+        assert_eq!(settings.update_floor, Some("1.0.1".into()));
+        save_check(&mut settings, 3, Some("1.0.1"), Some("1.0.0"));
+        assert_eq!(settings.update_floor, Some("1.0.0".into()));
+        assert_eq!(floor_above(&settings, &v("1.0.0")), None);
+    }
+
+    #[test]
+    fn a_check_that_offers_nothing_newer_clears_the_held_floor() {
+        let mut settings = AppSettings::default();
+        save_check(&mut settings, 1, Some("1.0.2"), Some("1.0.2"));
+        save_check(&mut settings, 2, None, None);
+        assert_eq!(settings.update_floor, None);
+        assert_eq!(settings.update_found, None);
+        assert_eq!(settings.last_update_check, Some(2));
+    }
+
+    #[test]
+    fn a_bad_file_cannot_lock_the_app_once_a_good_one_follows() {
+        let mut settings = AppSettings::default();
+        save_check(&mut settings, 1, Some("9.0.0"), Some("9.0.0"));
+        assert!(floor_above(&settings, &v("1.0.0")).is_some());
+        save_check(&mut settings, 2, Some("1.0.1"), Some("1.0.0"));
+        assert_eq!(floor_above(&settings, &v("1.0.0")), None);
+    }
+
+    #[test]
+    fn a_waiting_download_does_not_stop_the_daily_check() {
+        let ready = Status::Ready {
+            version: "1.0.1".into(),
+        };
+        assert!(may_check_in(&ready));
+        assert!(may_check_in(&Status::Available {
+            version: "1.0.1".into()
+        }));
+        assert!(may_check_in(&Status::UpToDate));
+        assert!(!may_check_in(&Status::Downloading {
+            version: "1.0.1".into(),
+            done: 0,
+            total: None
+        }));
+        assert!(!may_check_in(&Status::Installing {
+            version: "1.0.1".into()
+        }));
+    }
+
+    #[test]
+    fn an_answered_failure_waits_a_day_and_an_unanswered_one_does_not() {
+        let good = Some(0);
+        let hour = 60 * 60 * 1000;
+        let now = 2 * DAY_MS;
+        assert!(auto_due(good, None, now));
+        assert!(!auto_due(good, Some(now - hour), now));
+        assert!(auto_due(good, Some(now - DAY_MS), now));
+    }
+
+    #[test]
+    fn a_missing_or_broken_update_file_is_not_called_a_connection_problem() {
+        assert_eq!(check_message(&UpdaterError::ReleaseNotFound), NO_INFO);
+        let broken = serde_json::from_str::<u8>("{").unwrap_err();
+        assert_eq!(check_message(&UpdaterError::Serialization(broken)), NO_INFO);
         assert_eq!(
-            raised_floor(Some("1.0.1"), Some("1.0.3"), "1.0.2"),
-            Some("1.0.1".into())
+            check_message(&UpdaterError::Network("reset".into())),
+            OFFLINE
         );
-        assert_eq!(raised_floor(None, Some("1.0.3"), "1.0.2"), None);
-        assert_eq!(raised_floor(None, None, "1.0.2"), None);
-        assert_eq!(raised_floor(None, Some("not a version"), "1.0.2"), None);
+        assert!(!unanswered(&UpdaterError::ReleaseNotFound));
+        assert!(unanswered(&UpdaterError::Network("reset".into())));
     }
 
     #[test]
