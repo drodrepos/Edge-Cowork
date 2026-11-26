@@ -17,6 +17,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The safe version floor written into latest.json; a repository variable,
+  # raised only for a release that fixes something dangerous.
+  MINIMUM_SAFE_VERSION: ${{ vars.MINIMUM_SAFE_VERSION }}
 
 jobs:
   macos:
@@ -41,10 +44,11 @@ jobs:
       - run: npm ci
 
       # Cheap consistency guards, run before the ~30-minute build spends
-      # anything: the tag must match the app version, and the updater
-      # endpoint compiled into every shipped binary must point at the
-      # repository this release publishes to.
-      - name: Check tag and updater endpoint match this release
+      # anything: the tag must match the app version, the updater endpoint
+      # compiled into every shipped binary must point at the repository this
+      # release publishes to, and the safe version floor may not be above
+      # the version being released.
+      - name: Check tag, updater endpoint and floor match this release
         run: |
           VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
           if [[ "$GITHUB_REF" == refs/tags/v* && "$GITHUB_REF_NAME" != "v$VERSION" ]]; then
@@ -60,6 +64,7 @@ jobs:
               exit 1
               ;;
           esac
+          node scripts/make-latest-json.mjs --check-floor "$VERSION"
 
       # The updater key is ours (no Apple involvement) and exists from day
       # one, so unlike the Apple secrets below it is required: without it the
@@ -105,16 +110,27 @@ jobs:
           rm certificate.p12
           security find-identity -v -p codesigning
 
+      # Notarization signs in with an App Store Connect API key, whose private
+      # key Tauri reads from a file.
+      - name: Stage the notarization key
+        if: env.APPLE_API_PRIVATE_KEY != ''
+        env:
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        run: |
+          KEY="$RUNNER_TEMP/notarization-key.p8"
+          printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$KEY"
+          chmod 600 "$KEY"
+          echo "APPLE_API_KEY_PATH=$KEY" >> "$GITHUB_ENV"
+
       - name: Build, sign, notarize
         env:
           # Signing (empty until enrollment is complete).
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          # Notarization.
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Notarization, with the key file staged above.
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
           # Updater manifest signing (independent of Apple).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
@@ -126,6 +142,10 @@ jobs:
         run: |
           rm -rf target/aarch64-apple-darwin/release/bundle
           npm run tauri build -- --target aarch64-apple-darwin --config src-tauri/tauri.release.conf.json
+
+      - name: Remove the notarization key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/notarization-key.p8"
 
       # Fails loudly if a signed build did not actually end up signed and
       # stapled — the whole point of running this early.
@@ -171,7 +191,7 @@ jobs:
             > dist-release/latest.json
           cat dist-release/latest.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: macos-bundle
           path: dist-release/*
@@ -181,7 +201,7 @@ jobs:
       # every installed copy's update check) stays a deliberate human act.
       - name: Publish release (draft)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           generate_release_notes: true
