@@ -65,6 +65,12 @@
     "allow-set-search-api-key",
     "allow-delete-search-provider",
     "allow-set-search-provider",
-    "allow-detect-local-servers"
+    "allow-detect-local-servers",
+    "allow-get-update-state",
+    "allow-set-update-checks",
+    "allow-check-for-updates",
+    "allow-download-update",
+    "allow-restart-to-update",
+    "allow-update-now"
   ]
 }

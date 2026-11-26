@@ -293,6 +293,7 @@ mod tests {
         let registered: BTreeSet<String> = names(handler, "commands::")
             .into_iter()
             .chain(names(handler, "docengine::"))
+            .chain(names(handler, "updates::"))
             .collect();
         let build = include_str!("../build.rs");
         let declared = names(build, "\n    \"");

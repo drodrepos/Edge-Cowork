@@ -77,7 +77,34 @@ export interface Bootstrap {
   openTask: string | null;
   /** The disclaimer still to be agreed to. */
   disclaimer: Disclaimer | null;
+  updates: UpdateState;
 }
+
+/** Where updating stands, as the engine sees it; sent whole on each change. */
+export type UpdateStatus =
+  | { kind: "unknown" }
+  | { kind: "upToDate" }
+  | { kind: "available"; version: string }
+  | { kind: "downloading"; version: string; done: number; total: number | null }
+  | { kind: "ready"; version: string }
+  | { kind: "installing"; version: string };
+
+export interface UpdateState {
+  status: UpdateStatus;
+  /** A check the user started is in flight. */
+  checking: boolean;
+  /** Why the last action the user started failed. */
+  error: string | null;
+  /** The answer to the first-run question; null until it is asked. */
+  checks: boolean | null;
+  lastChecked: number | null;
+  /** The safe version floor this copy is below, if any. */
+  floor: string | null;
+  notesUrl: string | null;
+  releasesUrl: string | null;
+}
+
+export type RestartOutcome = "restarting" | "taskRunning" | "failed";
 
 /** The disclaimer's text, from `DISCLAIMER.md`, and the version it is. */
 export interface Disclaimer {

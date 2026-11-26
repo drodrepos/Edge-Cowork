@@ -26,4 +26,20 @@ rail_open: boolean,
 /**
  * True once the first-run tips are finished or skipped.
  */
-onboarded: boolean, agreement: Agreement | null, };
+onboarded: boolean, agreement: Agreement | null, 
+/**
+ * The answer to the first-run question; None until it is asked.
+ */
+update_checks: boolean | null, 
+/**
+ * When an update check last succeeded, in milliseconds.
+ */
+last_update_check: number | null, 
+/**
+ * The newest version the last successful check found, if newer.
+ */
+update_found: string | null, 
+/**
+ * The highest safe version floor any check has reported.
+ */
+update_floor: string | null, };

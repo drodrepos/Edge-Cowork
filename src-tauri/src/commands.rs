@@ -118,6 +118,7 @@ pub struct Bootstrap {
     pub open_task: Option<String>,
     /// The disclaimer still to be agreed to.
     pub disclaimer: Option<Disclaimer>,
+    pub updates: crate::updates::UpdateState,
 }
 
 #[derive(Debug, Serialize)]
@@ -160,6 +161,7 @@ pub fn get_bootstrap(app: AppHandle, state: State<'_, AppState>) -> AppResult<Bo
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         open_task,
         disclaimer,
+        updates: crate::updates::snapshot(&app),
     })
 }
 
@@ -455,6 +457,7 @@ pub async fn send_message(
     settings
         .check_agreed()
         .map_err(|refused| AppError::Message(refused.into()))?;
+    crate::updates::check_floor(&settings)?;
     settings
         .sendable_model(meta.model_id.as_deref())
         .map_err(|reason| AppError::Message(reason.into()))?;
@@ -745,6 +748,7 @@ fn build_runtime(
     settings
         .check_agreed()
         .map_err(|refused| AppError::Message(refused.into()))?;
+    crate::updates::check_floor(&settings)?;
     let meta = state.sessions.load_meta(session_id)?;
 
     let model = settings

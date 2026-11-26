@@ -628,6 +628,15 @@ impl AppState {
         }
     }
 
+    /// Whether any task has a run in flight. A table that cannot be read
+    /// answers yes, so a restart asks first.
+    pub fn any_running(&self) -> bool {
+        self.running
+            .lock()
+            .map(|table| !table.is_empty())
+            .unwrap_or(true)
+    }
+
     /// Cancel an in-flight run. Returns false when nothing was running.
     pub fn cancel_run(&self, session_id: &str) -> bool {
         let Ok(guard) = self.running.lock() else {

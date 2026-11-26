@@ -17,6 +17,7 @@ import {
 } from "@/stores/appStore";
 import { ConfirmDialog, Icon, IconButton } from "@/components/ui/primitives";
 import { ProjectsSection } from "@/components/projects/ProjectsSection";
+import { UpdateLine } from "@/components/updates/UpdateLine";
 import { deleteTaskBody } from "@/lib/deleteTaskBody";
 import { profilePill } from "@/lib/profilePill";
 import { ROW_MARK_LABELS, rowMark } from "./rowMark";
@@ -32,6 +33,7 @@ export function Sidebar({
   onHome,
   onOpenSettings,
   onManageProfiles,
+  onOpenUpdates,
   registerClearSearch,
 }: {
   activeSessionId: string | null;
@@ -47,6 +49,7 @@ export function Sidebar({
   onOpenSettings: () => void;
   /** Opens Settings on the Profiles pane, not wherever it last was. */
   onManageProfiles: () => void;
+  onOpenUpdates: () => void;
   /** Lets the app clear the filter when it opens a task the filter hides. */
   registerClearSearch?: (clear: () => void) => void;
 }) {
@@ -374,6 +377,7 @@ export function Sidebar({
         )}
       </nav>
 
+      <UpdateLine onOpen={onOpenUpdates} />
       <footer className="ec-sidebar__footer">
         {/* The active profile is always visible; clicking it switches. */}
         <Menu.Root>

@@ -13,6 +13,7 @@ mod pdf;
 mod pdf_print;
 mod state;
 mod thumbnail;
+mod updates;
 
 use state::AppState;
 use tauri::Manager as _;
@@ -34,6 +35,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(navigation::guard())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .menu(menu::build)
         .on_menu_event(menu::on_event)
         .setup(|app| {
@@ -45,7 +47,9 @@ pub fn run() {
             appearance::apply(app.handle(), state.appearance()?);
             let settings = state.settings()?;
             notify::install(app.handle(), settings.notifications && settings.agreed());
+            app.manage(updates::Updates::new(&settings));
             app.manage(state);
+            tauri::async_runtime::spawn(updates::schedule(app.handle().clone()));
             Ok(())
         })
         // Closing the main window quits the app. Tauri quits when its last
@@ -111,6 +115,12 @@ pub fn run() {
             commands::delete_search_provider,
             commands::set_search_provider,
             commands::detect_local_servers,
+            updates::get_update_state,
+            updates::set_update_checks,
+            updates::check_for_updates,
+            updates::download_update,
+            updates::restart_to_update,
+            updates::update_now,
             docengine::docengine_ready,
             docengine::docengine_reply,
             docengine::docengine_fail,

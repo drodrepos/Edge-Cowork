@@ -50,6 +50,8 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 objc2-quick-look-thumbnailing = { version = "=0.3.2", default-features = false, features = ["QLThumbnailGenerationRequest", "QLThumbnailGenerator", "QLThumbnailRepresentation", "bitflags", "block2", "objc2-app-kit", "objc2-core-foundation", "std"] }
+tauri-plugin-updater = "2.14.1"
+semver = "1"
 
 [dev-dependencies]
 tempfile.workspace = true

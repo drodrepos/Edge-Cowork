@@ -1,5 +1,6 @@
-//! The menu bar: the standard menu plus Settings…, Edge Cowork Help and
-//! Show Tips, which do nothing until the disclaimer is agreed to.
+//! The menu bar: the standard menu plus Check for Updates…, Settings…,
+//! Edge Cowork Help and Show Tips, which do nothing until the disclaimer is
+//! agreed to, nor while the app is below its safe version floor.
 
 use tauri::menu::{HELP_SUBMENU_ID, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter as _, Manager as _};
@@ -9,16 +10,21 @@ use crate::state::AppState;
 const SETTINGS: &str = "settings";
 const HELP: &str = "help";
 const SHOW_TIPS: &str = "show-tips";
+const CHECK_UPDATES: &str = "check-updates";
 
 pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let menu = Menu::default(app)?;
     if let Some(app_menu) = menu.items()?.first().and_then(|m| m.as_submenu().cloned()) {
+        app_menu.insert(
+            &MenuItem::with_id(app, CHECK_UPDATES, "Check for Updates…", true, None::<&str>)?,
+            1,
+        )?;
         app_menu.insert_items(
             &[
                 &MenuItem::with_id(app, SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?,
                 &PredefinedMenuItem::separator(app)?,
             ],
-            2,
+            3,
         )?;
     }
     if let Some(help) = menu
@@ -35,14 +41,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
-    if ![SETTINGS, HELP, SHOW_TIPS].contains(&id) {
+    if ![SETTINGS, HELP, SHOW_TIPS, CHECK_UPDATES].contains(&id) {
         return;
     }
-    let agreed = app
+    let open = app
         .try_state::<AppState>()
         .and_then(|state| state.settings().ok())
-        .is_some_and(|settings| settings.agreed());
-    if !agreed {
+        .is_some_and(|settings| settings.agreed() && !crate::updates::blocked(&settings));
+    if !open {
         return;
     }
     match id {
@@ -52,6 +58,7 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
             }
         }
         SETTINGS => show_main(app, "menu://settings"),
+        CHECK_UPDATES => show_main(app, "menu://check-updates"),
         _ => show_main(app, "menu://show-tips"),
     }
 }

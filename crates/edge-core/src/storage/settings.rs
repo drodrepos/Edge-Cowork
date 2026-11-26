@@ -266,6 +266,19 @@ pub struct AppSettings {
     pub onboarded: bool,
     #[serde(default)]
     pub agreement: Option<Agreement>,
+    /// The answer to the first-run question; None until it is asked.
+    #[serde(default)]
+    pub update_checks: Option<bool>,
+    /// When an update check last succeeded, in milliseconds.
+    #[serde(default)]
+    #[ts(type = "number | null")]
+    pub last_update_check: Option<u64>,
+    /// The newest version the last successful check found, if newer.
+    #[serde(default)]
+    pub update_found: Option<String>,
+    /// The highest safe version floor any check has reported.
+    #[serde(default)]
+    pub update_floor: Option<String>,
 }
 
 /// The disclaimer the user agreed to, by version, and when.
@@ -299,6 +312,10 @@ impl Default for AppSettings {
             rail_open: true,
             onboarded: false,
             agreement: None,
+            update_checks: None,
+            last_update_check: None,
+            update_found: None,
+            update_floor: None,
         }
     }
 }

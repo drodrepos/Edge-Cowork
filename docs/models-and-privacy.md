@@ -16,6 +16,8 @@ When a task uses a model that runs locally on this Mac, all that information sta
 
 If you turn on web search, your searches and the addresses of pages the app reads go to the search provider you chose, even when you use a model running on this Mac.
 
+If you turn on update checks, the app asks GitHub at most once a day whether a newer version exists. GitHub sees your Mac’s IP address; nothing about your files, tasks or models is sent.
+
 What each provider keeps, and for how long, depends on its terms and your account with that provider.
 
 ## Add a model
@@ -64,3 +66,11 @@ The app works with a set list of search providers. To add one, go to **Settings 
 Each task then picks one of the providers you added, or **Search off**, from the web search menu below the message box.
 
 Some cloud models search the web on their own. For those, check **This model searches the web on its own** when you add the model. The web search menu then reads **included with model**, and the app’s own web search is not used.
+
+## Updates
+
+After you agree to the disclaimer, the app asks whether to check for updates on its own. If you choose **Yes, check automatically**, it checks at most once a day: when Edge Cowork opens, and again each day if the app remains open. If you choose **No**, it never checks on its own. You can change this in **Settings › Updates**, and **Check for Updates…** in the Edge Cowork menu checks at any time.
+
+When a check finds an update, a line at the foot of the sidebar names it. Click it to open **Settings › Updates**, where **Download** fetches the update and **Restart to Update** installs it. Nothing is downloaded or installed until you click.
+
+Rarely, an update contains fixes so important that Edge Cowork must update before it can continue. The app then shows only **Update** and **Quit** until it has updated, and **Update** downloads, installs and restarts the app on its own.

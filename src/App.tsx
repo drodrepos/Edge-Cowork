@@ -6,6 +6,8 @@ import { ProjectView } from "@/components/projects/ProjectView";
 import { SettingsPanel, type Pane } from "@/components/settings/SettingsPanel";
 import { Disclaimer } from "@/components/onboarding/Disclaimer";
 import { SKIP_NOTICE, Tips, type TipsEnd } from "@/components/onboarding/Tips";
+import { UpdateFloor } from "@/components/updates/UpdateFloor";
+import { UpdateQuestion } from "@/components/updates/UpdateQuestion";
 import { ConfirmDialog, Icon } from "@/components/ui/primitives";
 import * as api from "@/ipc/commands";
 import { refreshSessionsSoon, useAppStore } from "@/stores/appStore";
@@ -15,7 +17,7 @@ import { hasDirtyEditor } from "@/lib/editGuard";
 import "./App.css";
 
 export default function App() {
-  const { ready, settings, disclaimer } = useAppStore();
+  const { ready, settings, disclaimer, updates } = useAppStore();
   const bootstrap = useAppStore((s) => s.bootstrap);
   const createSession = useAppStore((s) => s.createSession);
   const setProfileFilter = useAppStore((s) => s.setProfileFilter);
@@ -48,12 +50,15 @@ export default function App() {
   const revealRef = useRef<(id: string) => Promise<void>>(async () => {});
   const menuSettingsRef = useRef<() => void>(() => {});
   const menuTipsRef = useRef<() => void>(() => {});
+  const menuUpdatesRef = useRef<() => void>(() => {});
   useEffect(() => {
     const subscriptions = [
       api.onTaskChanged(() => refreshSessionsSoon()),
       api.onOpenTask(({ sessionId }) => void revealRef.current(sessionId)),
       api.onMenuSettings(() => menuSettingsRef.current()),
       api.onMenuShowTips(() => menuTipsRef.current()),
+      api.onMenuCheckUpdates(() => menuUpdatesRef.current()),
+      api.onUpdateState((state) => useAppStore.getState().setUpdates(state)),
     ];
     return () => {
       for (const subscription of subscriptions) {
@@ -119,10 +124,11 @@ export default function App() {
   const tipsOffered = useRef(false);
   useEffect(() => {
     if (!ready || disclaimer || !settings || settings.onboarded) return;
+    if (!updates || updates.floor || updates.checks === null) return;
     if (tipsOffered.current) return;
     tipsOffered.current = true;
     setShowTips(true);
-  }, [ready, disclaimer, settings]);
+  }, [ready, disclaimer, settings, updates]);
 
   // Every way of opening a task lands here. A task from another profile
   // switches the active profile to match (plan, 2026-08-23), announced
@@ -252,6 +258,15 @@ export default function App() {
     setShowTips(true);
   };
 
+  menuUpdatesRef.current = () => {
+    endTips(firstRun ? "skip" : "close");
+    openSettingsAt("updates");
+    void api
+      .checkForUpdates()
+      .then((state) => useAppStore.getState().setUpdates(state))
+      .catch((e) => setError(`Could not check for updates: ${e}`));
+  };
+
   // The brand mark is the way home (user request, 2026-08-27): back to
   // the launch screen with nothing open. Only the main area changes —
   // search and the profile filter stay as set — and a working task keeps
@@ -262,7 +277,9 @@ export default function App() {
     useTaskStore.getState().clear();
   };
 
+  if (updates?.floor) return <UpdateFloor updates={updates} />;
   if (disclaimer) return <Disclaimer disclaimer={disclaimer} />;
+  if (updates && updates.checks === null) return <UpdateQuestion />;
 
   return (
     // The desk layout: the warm backdrop fills the window and the sidebar
@@ -286,6 +303,7 @@ export default function App() {
           showSettings ? closeSettings() : setShowSettings(true)
         }
         onManageProfiles={() => openSettingsAt("profiles")}
+        onOpenUpdates={() => openSettingsAt("updates")}
         registerClearSearch={registerClearSearch}
       />
       <main className="ec-app__main">

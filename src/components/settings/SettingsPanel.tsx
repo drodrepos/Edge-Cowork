@@ -52,6 +52,7 @@ import { UNKNOWN_PROFILE } from "@/lib/profilePill";
 import { SEARCH_KINDS, searchKindName } from "@/lib/searchKinds";
 import { moveTasksBody, orphanRowText } from "@/lib/moveTasksBody";
 import { modelRow } from "./modelRow";
+import { UpdatesPane } from "@/components/updates/UpdatesPane";
 
 export type Pane =
   | "models"
@@ -60,7 +61,8 @@ export type Pane =
   | "profiles"
   | "skills"
   | "notifications"
-  | "appearance";
+  | "appearance"
+  | "updates";
 
 /**
  * Claim Escape while an editor is open, so it closes just that editor and
@@ -131,6 +133,7 @@ export function SettingsPanel({
               ["skills", "Skills"],
               ["notifications", "Notifications"],
               ["appearance", "Appearance"],
+              ["updates", "Updates"],
             ] as [Pane, string][]
           ).map(([value, label]) => (
             <button
@@ -155,6 +158,7 @@ export function SettingsPanel({
           {pane === "skills" ? <SkillsPane /> : null}
           {pane === "notifications" ? <NotificationsPane /> : null}
           {pane === "appearance" ? <AppearancePane /> : null}
+          {pane === "updates" ? <UpdatesPane /> : null}
         </div>
       </div>
     </div>

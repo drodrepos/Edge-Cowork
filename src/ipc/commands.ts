@@ -27,6 +27,7 @@ import type {
   ProfileChange,
   Project,
   ProjectsListing,
+  RestartOutcome,
   SearchKind,
   SentMessage,
   SessionMeta,
@@ -34,6 +35,7 @@ import type {
   SkillSummary,
   SkillText,
   Transcript,
+  UpdateState,
 } from "./types";
 
 export const getBootstrap = () => invoke<Bootstrap>("get_bootstrap");
@@ -52,6 +54,28 @@ export const onMenuSettings = (handler: () => void) =>
 
 export const onMenuShowTips = (handler: () => void) =>
   listen("menu://show-tips", () => handler());
+
+// -- updates
+
+export const onMenuCheckUpdates = (handler: () => void) =>
+  listen("menu://check-updates", () => handler());
+
+export const onUpdateState = (handler: (state: UpdateState) => void) =>
+  listen<UpdateState>("updates://state", (event) => handler(event.payload));
+
+export const getUpdateState = () => invoke<UpdateState>("get_update_state");
+
+export const setUpdateChecks = (enabled: boolean) =>
+  invoke<UpdateState>("set_update_checks", { enabled });
+
+export const checkForUpdates = () => invoke<UpdateState>("check_for_updates");
+
+export const downloadUpdate = () => invoke<UpdateState>("download_update");
+
+export const restartToUpdate = (force: boolean) =>
+  invoke<RestartOutcome>("restart_to_update", { force });
+
+export const updateNow = () => invoke<UpdateState>("update_now");
 
 export const setAppearance = (appearance: Appearance) =>
   invoke<void>("set_appearance", { appearance });

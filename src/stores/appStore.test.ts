@@ -746,6 +746,10 @@ describe("setPermissionMode", () => {
         rail_open: true,
         onboarded: true,
         agreement: null,
+        update_checks: null,
+        last_update_check: null,
+        update_found: null,
+        update_floor: null,
       },
     });
 
@@ -773,6 +777,10 @@ describe("chooseModel", () => {
     rail_open: true,
     onboarded: true,
     agreement: null,
+    update_checks: null,
+    last_update_check: null,
+    update_found: null,
+    update_floor: null,
   });
 
   it("switches the model in the open task and makes it Active", async () => {

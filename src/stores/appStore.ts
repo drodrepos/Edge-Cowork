@@ -23,6 +23,7 @@ import type {
   Project,
   SearchKind,
   SessionMeta,
+  UpdateState,
 } from "@/ipc/types";
 
 /**
@@ -38,6 +39,8 @@ interface AppStore {
   settings: AppSettings | null;
   /** The disclaimer still to be agreed to. */
   disclaimer: Disclaimer | null;
+  /** Where updating stands; replaced whole by each engine event. */
+  updates: UpdateState | null;
   /** Models whose tool-use check is running or waiting its turn, once per
       check asked for. */
   checkingModels: string[];
@@ -67,6 +70,7 @@ interface AppStore {
       launch, if any. */
   bootstrap: () => Promise<string | null>;
   agreeToDisclaimer: () => Promise<void>;
+  setUpdates: (updates: UpdateState) => void;
   finishTips: () => Promise<void>;
   setAppearance: (appearance: Appearance) => Promise<void>;
   setNotifications: (enabled: boolean) => Promise<void>;
@@ -132,6 +136,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   appVersion: "",
   settings: null,
   disclaimer: null,
+  updates: null,
   checkingModels: [],
   checkProblems: {},
   profiles: [],
@@ -159,9 +164,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       grants: data.grants,
       activeProfileId: data.activeProfileId,
       disclaimer: data.disclaimer,
+      updates: data.updates,
     });
     return data.openTask;
   },
+
+  setUpdates: (updates) => set({ updates }),
 
   agreeToDisclaimer: async () => {
     const disclaimer = get().disclaimer;
