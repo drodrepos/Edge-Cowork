@@ -6,6 +6,8 @@
 use tauri::menu::{HELP_SUBMENU_ID, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Emitter as _, Manager as _};
 
+use edge_core::storage::settings::AppSettings;
+
 use crate::state::AppState;
 
 const SETTINGS: &str = "settings";
@@ -40,6 +42,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     Ok(menu)
 }
 
+fn items_open(settings: &AppSettings) -> bool {
+    settings.agreed() && settings.update_checks.is_some() && !crate::updates::blocked(settings)
+}
+
 pub fn on_event(app: &AppHandle, event: MenuEvent) {
     let id = event.id().as_ref();
     if ![SETTINGS, HELP, SHOW_TIPS, CHECK_UPDATES].contains(&id) {
@@ -48,11 +54,7 @@ pub fn on_event(app: &AppHandle, event: MenuEvent) {
     let open = app
         .try_state::<AppState>()
         .and_then(|state| state.settings().ok())
-        .is_some_and(|settings| {
-            settings.agreed()
-                && settings.update_checks.is_some()
-                && !crate::updates::blocked(&settings)
-        });
+        .is_some_and(|settings| items_open(&settings));
     if !open {
         return;
     }
@@ -77,4 +79,36 @@ fn show_main(app: &AppHandle, event: &str) {
         let _ = window.set_focus();
     }
     let _ = app.emit_to("main", event, ());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agreed() -> AppSettings {
+        let mut settings = AppSettings::default();
+        settings
+            .agree(edge_core::disclaimer::version(), 1)
+            .expect("the current disclaimer");
+        settings
+    }
+
+    #[test]
+    fn the_items_wait_for_the_disclaimer_and_the_update_question() {
+        assert!(!items_open(&AppSettings::default()));
+        let mut settings = agreed();
+        assert!(!items_open(&settings));
+        settings.update_checks = Some(false);
+        assert!(items_open(&settings));
+        settings.update_checks = Some(true);
+        assert!(items_open(&settings));
+    }
+
+    #[test]
+    fn the_items_stay_shut_below_the_safe_version_floor() {
+        let mut settings = agreed();
+        settings.update_checks = Some(true);
+        settings.update_floor = Some("999.0.0".into());
+        assert!(!items_open(&settings));
+    }
 }

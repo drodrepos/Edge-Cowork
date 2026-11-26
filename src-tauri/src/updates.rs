@@ -81,12 +81,34 @@ pub enum RestartOutcome {
     Failed,
 }
 
-struct Inner {
+struct Inner<U = Update> {
     status: Status,
     checking: bool,
     error: Option<String>,
-    update: Option<Update>,
+    update: Option<U>,
     bytes: Option<Vec<u8>>,
+}
+
+impl<U> Inner<U> {
+    fn take_check(&mut self, found: Option<(String, U)>) {
+        self.error = None;
+        match found {
+            Some((version, update)) => {
+                let downloaded =
+                    self.bytes.is_some() && self.status.version() == Some(version.as_str());
+                if !downloaded {
+                    self.status = Status::Available { version };
+                    self.bytes = None;
+                    self.update = Some(update);
+                }
+            }
+            None => {
+                self.status = Status::UpToDate;
+                self.update = None;
+                self.bytes = None;
+            }
+        }
+    }
 }
 
 pub struct Updates {
@@ -325,27 +347,9 @@ fn record(app: &AppHandle, found: Option<Update>) {
     {
         tracing::warn!(error = %e, "update check result not saved");
     }
-    let updates = app.state::<Updates>();
-    let mut inner = updates.guard();
-    inner.error = None;
-    match found {
-        Some(update) => {
-            let same = inner.status.version() == Some(update.version.as_str())
-                && !matches!(inner.status, Status::Available { .. });
-            if !same {
-                inner.status = Status::Available {
-                    version: update.version.clone(),
-                };
-                inner.bytes = None;
-            }
-            inner.update = Some(update);
-        }
-        None => {
-            inner.status = Status::UpToDate;
-            inner.update = None;
-            inner.bytes = None;
-        }
-    }
+    app.state::<Updates>()
+        .guard()
+        .take_check(found.map(|update| (update.version.clone(), update)));
 }
 
 /// Runs one check with the busy lock held. A failure leaves the record of
@@ -651,6 +655,56 @@ mod tests {
         assert!(floor_above(&settings, &v("1.0.0")).is_some());
         save_check(&mut settings, 2, Some("1.0.1"), Some("1.0.0"));
         assert_eq!(floor_above(&settings, &v("1.0.0")), None);
+    }
+
+    fn waiting(version: &str, signature: &'static str) -> Inner<&'static str> {
+        Inner {
+            status: Status::Ready {
+                version: version.into(),
+            },
+            checking: false,
+            error: Some("Couldn't install the update.".into()),
+            update: Some(signature),
+            bytes: Some(vec![1, 2, 3]),
+        }
+    }
+
+    #[test]
+    fn a_check_finding_the_downloaded_version_keeps_the_update_that_came_with_it() {
+        let mut inner = waiting("1.0.1", "first signature");
+        inner.take_check(Some(("1.0.1".into(), "republished signature")));
+        assert_eq!(inner.update, Some("first signature"));
+        assert_eq!(inner.bytes, Some(vec![1, 2, 3]));
+        assert_eq!(
+            inner.status,
+            Status::Ready {
+                version: "1.0.1".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_check_finding_a_newer_version_drops_the_waiting_download() {
+        let mut inner = waiting("1.0.1", "1.0.1 signature");
+        inner.take_check(Some(("1.0.2".into(), "1.0.2 signature")));
+        assert_eq!(inner.update, Some("1.0.2 signature"));
+        assert_eq!(inner.bytes, None);
+        assert_eq!(
+            inner.status,
+            Status::Available {
+                version: "1.0.2".into()
+            }
+        );
+        assert_eq!(inner.error, None);
+    }
+
+    #[test]
+    fn a_check_finding_nothing_newer_drops_the_waiting_download() {
+        let mut inner = waiting("1.0.1", "1.0.1 signature");
+        inner.take_check(None);
+        assert_eq!(inner.update, None);
+        assert_eq!(inner.bytes, None);
+        assert_eq!(inner.status, Status::UpToDate);
     }
 
     #[test]
