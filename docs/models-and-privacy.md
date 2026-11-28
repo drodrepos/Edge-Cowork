@@ -16,7 +16,7 @@ When a task uses a model that runs locally on this Mac, all that information sta
 
 If you turn on web search, your searches and the addresses of pages the app reads go to the search provider you chose, even when you use a model running on this Mac.
 
-If you turn on update checks, the app asks GitHub at most once a day whether a newer version exists. GitHub sees your Mac’s IP address; nothing about your files, tasks or models is sent.
+If you turn on update checks, Edge Cowork asks GitHub at most once a day whether a newer version exists. Like any website visit, this shows GitHub your Mac’s IP address, and nothing else about you or your Mac. Your files, tasks and models are never sent, and Edge Cowork has no analytics or tracking.
 
 What each provider keeps, and for how long, depends on its terms and your account with that provider.
 

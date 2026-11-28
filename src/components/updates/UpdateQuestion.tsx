@@ -46,9 +46,11 @@ export function UpdateQuestion() {
         </header>
         <div className="ec-upd__text">
           <p>
-            The app asks GitHub once a day whether a newer version exists.
-            GitHub sees your Mac's IP address; nothing about your files, tasks
-            or models is sent.
+            Once a day, Edge Cowork asks GitHub whether a newer version
+            exists. Like any website visit, this shows GitHub your Mac's IP
+            address, and nothing else about you or your Mac. Your files, tasks
+            and models are never sent, and Edge Cowork has no analytics or
+            tracking.
           </p>
           <p>
             If you choose No, you will not hear about bug fixes or security

@@ -122,8 +122,9 @@ export function UpdatesPane() {
           <span>Check for updates automatically</span>
           <span className="ec-field__hint">
             At most once a day: when Edge Cowork opens, and again each day if
-            the app remains open. GitHub sees your Mac's IP address; nothing
-            about your files, tasks or models is sent.
+            the app remains open. Like any website visit, GitHub sees your
+            Mac's IP address. Nothing else is sent, and Edge Cowork has no
+            analytics or tracking.
           </span>
         </span>
       </label>
