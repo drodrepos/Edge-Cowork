@@ -56,10 +56,17 @@ pub fn run() {
         // Closing the main window quits the app. Tauri quits when its last
         // window closes, and the document engine's hidden window would
         // otherwise outlive it, or be opened again by a run in flight.
-        .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Destroyed if window.label() == "main" => {
                 window.app_handle().exit(0);
             }
+            tauri::WindowEvent::ThemeChanged(theme) if window.label() == "main" => {
+                if let Some(Ok(appearance)) = window.try_state::<AppState>().map(|s| s.appearance())
+                {
+                    appearance::system_changed(window.app_handle(), appearance, *theme);
+                }
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,

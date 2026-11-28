@@ -23,11 +23,11 @@ The folders you marked **Always allow** are listed in **Settings › Folder acce
 
 **Revoke** takes a folder off that list, so the next task that wants it asks again. Tasks the folder was already added to keep it. To take it away from one of them, remove it from that task’s folder menu.
 
-## When macOS asks about a folder
+## If macOS asks about a folder
 
-> **Draft note, to be confirmed on the release build (unit 8):** when these prompts appear, and what they say.
+macOS protects some places on your Mac, such as the Desktop, Documents and Downloads folders. Choosing a folder yourself counts as your permission, so macOS normally does not ask about a folder you picked for a task, even in one of those places and even after Edge Cowork restarts. Saving an exported transcript works the same way.
 
-macOS protects some places on your Mac, such as the Desktop, Documents and Downloads folders, and may ask whether Edge Cowork can access one the first time a task uses a folder there.
+If macOS does ask whether Edge Cowork can access one of those places:
 
 - Allowing it lets the app reach that place. The app still works only in the folders you give a task.
 - If you choose **Don’t Allow**, tasks cannot use folders in that place. To change your answer later, go to **System Settings › Privacy & Security › Files and Folders** and turn Edge Cowork’s access back on.

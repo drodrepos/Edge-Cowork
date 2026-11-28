@@ -16,9 +16,10 @@ use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_se
 use objc2_app_kit::NSApplication;
 use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSObject, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
-    UNNotificationRequest, UNNotificationResponse, UNNotificationSettings, UNNotificationSound,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification,
+    UNNotificationPresentationOptions, UNNotificationRequest, UNNotificationResponse,
+    UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -139,6 +140,12 @@ fn bundled() -> bool {
         .ends_with(".app")
 }
 
+const SHOWN_IN_FRONT: UNNotificationPresentationOptions = UNNotificationPresentationOptions(
+    UNNotificationPresentationOptions::Banner.0
+        | UNNotificationPresentationOptions::Sound.0
+        | UNNotificationPresentationOptions::List.0,
+);
+
 struct Ivars {
     app: AppHandle,
 }
@@ -152,6 +159,16 @@ define_class!(
     unsafe impl NSObjectProtocol for Delegate {}
 
     unsafe impl UNUserNotificationCenterDelegate for Delegate {
+        #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+        fn will_present(
+            &self,
+            _center: &UNUserNotificationCenter,
+            _notification: &UNNotification,
+            completion: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+        ) {
+            completion.call((SHOWN_IN_FRONT,));
+        }
+
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn did_receive(
             &self,
