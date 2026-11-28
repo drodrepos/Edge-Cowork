@@ -165,7 +165,17 @@ jobs:
           hdiutil attach "$RW" -nobrowse -noautoopen -mountpoint "$MNT"
           rm -f "$MNT/.VolumeIcon.icns"
           SetFile -a c "$MNT"
-          hdiutil detach "$MNT"
+          rm -rf "$MNT/.fseventsd" || true
+          # A busy volume (Spotlight, fseventsd) is retried, as the
+          # bundler's own script does, before forcing the unmount.
+          for attempt in 1 2 3; do
+            hdiutil detach "$MNT" && break
+            if [ "$attempt" = 3 ]; then
+              hdiutil detach -force "$MNT"
+            else
+              sleep $((attempt * 4))
+            fi
+          done
           rm "$DMG"
           hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG"
           rm "$RW"
