@@ -134,6 +134,9 @@ jobs:
           # Updater manifest signing (independent of Apple).
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The bundler skips arranging the disk image window on CI unless
+          # this is set; without it the icons show in name order, no arrow.
+          TAURI_BUNDLER_DMG_IGNORE_CI: "true"
         # The release overlay adds what dev builds must not carry: updater
         # artifact generation (which demands the signing key) and the updater
         # plugin's pubkey + endpoint. The rm guards against rust-cache
@@ -146,6 +149,29 @@ jobs:
       - name: Remove the notarization key
         if: always()
         run: rm -f "$RUNNER_TEMP/notarization-key.p8"
+
+      # The bundler gives the mounted disk the app's own icon, which reads as
+      # the app itself. Remove it so Finder shows the standard disk icon,
+      # then sign the disk image again.
+      - name: Give the disk image the standard disk icon
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          DMG=$(ls target/aarch64-apple-darwin/release/bundle/dmg/*.dmg)
+          RW="$RUNNER_TEMP/writable.dmg"
+          MNT="$RUNNER_TEMP/dmg-mount"
+          hdiutil convert "$DMG" -format UDRW -o "$RW"
+          mkdir -p "$MNT"
+          hdiutil attach "$RW" -nobrowse -noautoopen -mountpoint "$MNT"
+          rm -f "$MNT/.VolumeIcon.icns"
+          SetFile -a c "$MNT"
+          hdiutil detach "$MNT"
+          rm "$DMG"
+          hdiutil convert "$RW" -format UDZO -imagekey zlib-level=9 -o "$DMG"
+          rm "$RW"
+          if [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            codesign --force --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
+          fi
 
       # Fails loudly if a signed build did not actually end up signed and
       # stapled — the whole point of running this early.
@@ -163,6 +189,8 @@ jobs:
           spctl --assess --type execute --verbose=4 "$APP"
           echo "--- stapled ticket ---"
           xcrun stapler validate "$APP"
+          echo "--- disk image ---"
+          codesign --verify --verbose=2 target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
       # Space-free asset names, chosen by us: GitHub rewrites release asset
       # filenames it dislikes (spaces become dots), and latest.json must
