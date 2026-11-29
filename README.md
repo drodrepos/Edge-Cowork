@@ -28,7 +28,7 @@ See [Models and what leaves this Mac](docs/models-and-privacy.md) for the detail
 ## Requirements
 
 - A Mac with Apple silicon, running macOS 26 or later.
-- A model that supports tool use: either a local model running on your Mac through a model server, with a context window of at least 32K tokens, or a cloud model using your own API key.
+- A model that supports tool use: either a local model running on your Mac through a model server, with a context window of at least 32K tokens, or a cloud model from a provider that offers an OpenAI-compatible API, using your own API key.
 
 ## Install
 

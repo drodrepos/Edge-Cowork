@@ -235,11 +235,11 @@ describe("toItems", () => {
       { t: "user", id: "u1", ts: 1, content: "hi", queued: false },
       reply("a1", "qwen3.5:9b-mlx"),
       { t: "user", id: "u2", ts: 3, content: "again", queued: false },
-      reply("a2", "openai/gpt-6-luna"),
+      reply("a2", "example/cloud-large-2"),
     ]);
     expect(
       items.filter((i) => i.kind === "assistant").map((i) => i.model),
-    ).toEqual(["qwen3.5:9b-mlx", "openai/gpt-6-luna"]);
+    ).toEqual(["qwen3.5:9b-mlx", "example/cloud-large-2"]);
   });
 
   it("carries each action's real outcome, not just that it finished", () => {

@@ -26,7 +26,7 @@ In **Settings › Models**:
 
 - **Scan for local models** finds model servers running on this Mac and lists the models they offer. Click one to add it.
 - **Add a local model by address** is for a server on this Mac that the scan does not find. The address must be this Mac’s own, such as http://127.0.0.1:8080/v1.
-- **Add a cloud model** asks for a name, the address your provider gives for its API (such as https://api.example.com/v1), the model name and your API key.
+- **Add a cloud model** asks for a name, the address your provider gives for its OpenAI-compatible API (such as https://api.example.com/v1), the model name and your API key. Edge Cowork works with cloud providers that offer this kind of API.
 
 A model on this Mac needs a context window of at least 32,768 tokens (often written as 32K). The context window is how much text the model can take in at once, and you set it in your model server, not in Edge Cowork. The app’s own instructions and its tool descriptions take up about 7,000 to 13,000 tokens before any of your work, so a larger window leaves more room for long files and conversations.
 
