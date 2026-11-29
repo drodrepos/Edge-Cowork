@@ -13,7 +13,7 @@ Edge Cowork is a Mac app for doing knowledge work with the help of AI. It has bu
 - **Asks before it changes anything.** A card shows each change before it happens, and you choose Allow, Always allow or Don’t allow. Deleting files and running Terminal commands for you always asks for permission first.
 - **Lets you undo.** Deleted files go to the Trash, and before the app first changes a file or runs a command, it creates a backup copy and keeps it for up to 30 days.
 - **Makes and edits files.** Built-in skills cover Word documents, spreadsheets, slide decks and PDFs. You can write your own skills, or ask the model to create one for you in any task, either from scratch or from the work just completed.
-- **Keeps your work organized.** Each task is one conversation with its own folders and model. Projects group related tasks. Profiles allow you to set different preferences, such as Personal and Work custom instructions, and keep those tasks apart.
+- **Keeps your work organized.** Each task is one conversation with its own folders and model. Projects group related tasks. Profiles allow you to set different preferences, such as Personal and Work custom instructions, and to keep those tasks apart.
 - **Searches the web when you want it to,** through one of the supported search providers in the app. You need an API key for your chosen provider(s), and choose when to turn search on or off for each task.
 
 ## Privacy
