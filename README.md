@@ -12,14 +12,14 @@ Edge Cowork is a Mac app for doing knowledge work with the help of AI. It has bu
 - **Works on your files, in the folders you choose.** A task can read and change files only in the working folders you allow it to access.
 - **Asks before it changes anything.** A card shows each change before it happens, and you choose Allow, Always allow or Don’t allow. Deleting files and running Terminal commands for you always asks for permission first.
 - **Lets you undo.** Deleted files go to the Trash, and before the app first changes a file or runs a command, it creates a backup copy and keeps it for up to 30 days.
-- **Makes and edits files.** Built-in skills cover Word documents, spreadsheets, slide decks and PDFs. You can write your own skills, or ask for one in any task, either from scratch or from the work just completed.
-- **Keeps your work organized.** Each task is one conversation with its own folders and model. Projects group related tasks, and profiles keep your preferences and tasks apart, such as Personal and Work.
+- **Makes and edits files.** Built-in skills cover Word documents, spreadsheets, slide decks and PDFs. You can write your own skills, or ask the model to create one for you in any task, either from scratch or from the work just completed.
+- **Keeps your work organized.** Each task is one conversation with its own folders and model. Projects group related tasks, and profiles allow you to set different preferences, such as Personal and Work custom instructions, and keep those tasks apart.
 - **Searches the web when you want it to,** through one of the supported search providers in the app. You need an API key for your chosen provider(s), and choose when to turn search on or off for each task.
 
 ## Privacy
 
 - Your files and tasks are kept on your Mac.
-- A model on your Mac keeps your messages and files on your Mac. A cloud model receives only what a task sends it: your messages, your instructions, and the parts of the files the model reads for the task. Cloud model data privacy and retention are governed under your account with that provider.
+- A model on your Mac keeps your messages and files on your Mac. A cloud model receives only what a task sends it: your messages, your instructions, and the parts of the files the model reads for the task. Cloud model data privacy and retention policies are governed under your account with that provider.
 - API keys are kept in your Mac’s keychain, and each key is sent only to its own provider.
 - Edge Cowork has no analytics or tracking. If you allow the app to check for updates automatically, it asks GitHub at most once a day whether a newer version exists, and nothing else is sent.
 
