@@ -1,6 +1,6 @@
 # Edge Cowork
 
-Edge Cowork is a Mac app for doing knowledge work with the help of AI. It has built-in skills for creating and editing documents, spreadsheets, slide decks and PDFs, and it can help you analyze data and research topics. You can also create custom skills to guide the AI agent’s work in a manner consistent with preferred workflows. Files, task sessions and skills are kept on your computer, and you choose whether to use local models, cloud models (using your own API key) or both.
+Edge Cowork is a Mac app that provides an open-source, agentic harness for doing your knowledge work with AI. You can use local models running on your Mac, cloud models with your own API keys, or both. It has built-in skills for creating and editing documents, spreadsheets, slide decks and PDFs, and it can help you analyze data and research topics. You can also create custom skills to guide the AI agent’s work in a manner consistent with preferred workflows. Files, task sessions and skills are kept on your computer.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/images/edge-cowork-dark.png">
@@ -28,7 +28,9 @@ See [Models and what leaves this Mac](docs/models-and-privacy.md) for the detail
 ## Requirements
 
 - A Mac with Apple silicon, running macOS 26 or later.
-- A model that supports tool use: either a local model running on your Mac through a model server, with a context window of at least 32K tokens, or a cloud model from a provider that offers an OpenAI-compatible API, using your own API key.
+- Models that support tool use, from one or both of these:
+  - **Local models:** a model server running on your Mac, and a local model with a context window of at least 32K tokens.
+  - **Cloud models:** your own API key from a provider that offers an OpenAI-compatible API.
 
 ## Install
 
