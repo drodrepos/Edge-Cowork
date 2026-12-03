@@ -123,8 +123,8 @@ export function UpdatesPane() {
           <span className="ec-field__hint">
             At most once a day: when Edge Cowork opens, and again each day if
             the app remains open. Like any website visit, GitHub sees your
-            Mac's IP address. Nothing else is sent, and Edge Cowork has no
-            analytics or tracking.
+            Mac's IP address. Nothing else is sent, and Edge Cowork performs
+            no user analytics or tracking.
           </span>
         </span>
       </label>

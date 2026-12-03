@@ -21,7 +21,7 @@ Edge Cowork is a Mac app that provides an open-source, agentic harness for doing
 - Your files and tasks are kept on your Mac.
 - A model on your Mac keeps your messages and files on your Mac. A cloud model receives only what a task sends it: your messages, your instructions, and the parts of the files the model reads for the task. Cloud model data privacy and retention policies are governed under your account with that provider.
 - API keys are kept in your Mac’s keychain, and each key is sent only to its own provider.
-- Edge Cowork has no analytics or tracking. If you allow the app to check for updates automatically, it asks GitHub at most once a day whether a newer version exists, and nothing else is sent.
+- Edge Cowork performs no user analytics or tracking. If you allow the app to check for updates automatically, it asks GitHub at most once a day whether a newer version exists, and nothing else is sent.
 
 See [Models and what leaves this Mac](docs/models-and-privacy.md) for the details.
 

@@ -49,8 +49,8 @@ export function UpdateQuestion() {
             Once a day, Edge Cowork asks GitHub whether a newer version
             exists. Like any website visit, this shows GitHub your Mac's IP
             address, and nothing else about you or your Mac. Your files, tasks
-            and models are never sent, and Edge Cowork has no analytics or
-            tracking.
+            and models are never sent, and Edge Cowork performs no user
+            analytics or tracking.
           </p>
           <p>
             If you choose No, you will not hear about bug fixes or security
