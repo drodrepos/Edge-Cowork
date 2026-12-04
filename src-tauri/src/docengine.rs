@@ -259,18 +259,7 @@ mod tests {
         format!("allow-{}", command.replace('_', "-"))
     }
 
-    /// The engine hands its file back over Tauri's `ipc:` channel as raw
-    /// bytes. A page policy that blocks the channel makes Tauri fall back to
-    /// a message path that sends everything as JSON, and every create then
-    /// fails (first live run, 2026-09-24).
-    #[test]
-    fn the_engine_page_may_reach_the_ipc_channel() {
-        let page = include_str!("../../docengine.html");
-        let policy = page
-            .split("content=\"")
-            .nth(1)
-            .and_then(|rest| rest.split('"').next())
-            .unwrap();
+    fn assert_reaches_ipc(policy: &str) {
         let connect = policy
             .split(';')
             .map(str::trim)
@@ -283,6 +272,37 @@ mod tests {
                 .any(|s| s == "http://ipc.localhost"),
             "{connect}"
         );
+    }
+
+    /// Packaged builds enforce the app's policy on top of the page's, and a blocked `ipc:` turns the reply's raw bytes into JSON.
+    #[test]
+    fn the_engine_page_may_reach_the_ipc_channel() {
+        let page = include_str!("../../docengine.html");
+        let page_policy = page
+            .split("content=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap();
+        assert_reaches_ipc(page_policy);
+
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let app_policy = config["app"]["security"]["csp"].as_str().unwrap();
+        assert_reaches_ipc(app_policy);
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if name.starts_with("tauri.") && name.ends_with(".json") && name != "tauri.conf.json" {
+                let overlay: serde_json::Value =
+                    serde_json::from_str(&std::fs::read_to_string(dir.join(&name)).unwrap())
+                        .unwrap();
+                assert!(
+                    overlay["app"]["security"]["csp"].is_null(),
+                    "{name} sets its own csp; the check above reads only tauri.conf.json"
+                );
+            }
+        }
     }
 
     #[test]
