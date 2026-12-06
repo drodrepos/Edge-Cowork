@@ -32,6 +32,8 @@ See [Models and what leaves this Mac](docs/models-and-privacy.md) for the detail
   - **Local models:** a model server running on your Mac, and a local model with a context window of at least 32K tokens.
   - **Cloud models:** your own API key from a provider that offers an OpenAI-compatible API.
 
+Results vary by model. A model may be capable of tool use and still struggle with longer tasks of many steps, especially a smaller local model (around 8 to 14 billion parameters). If a model struggles, try a different local model of similar size, a larger local model, or a cloud model.
+
 ## Install
 
 1. Download the latest `.dmg` from the [Releases page](https://github.com/drodrepos/Edge-Cowork/releases/latest).
