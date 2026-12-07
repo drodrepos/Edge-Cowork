@@ -17,7 +17,12 @@ const TOO_SLOW: &str = "The model didn't answer within 3 minutes. Check again la
 
 const DROPPED: &str = "The connection dropped during the check. Check again.";
 
-fn request(model: &str, temperature: f64, thinking: Thinking, with_tool: bool) -> ChatRequest {
+fn request(
+    model: &str,
+    temperature: Option<f64>,
+    thinking: Thinking,
+    with_tool: bool,
+) -> ChatRequest {
     let tools = if with_tool {
         vec![ToolDef {
             name: CHECK_TOOL.into(),
@@ -37,7 +42,7 @@ fn request(model: &str, temperature: f64, thinking: Thinking, with_tool: bool) -
             "This is a short test from the app. Use the {CHECK_TOOL} tool to say the word ready."
         ))],
         tools,
-        temperature: Some(temperature),
+        temperature,
         reasoning_effort: thinking.effort().map(String::from),
         text_only: false,
     }
@@ -53,7 +58,7 @@ fn request(model: &str, temperature: f64, thinking: Thinking, with_tool: bool) -
 pub async fn check_tool_use(
     provider: &dyn Provider,
     model: &str,
-    temperature: f64,
+    temperature: Option<f64>,
     thinking: Thinking,
     limit: Duration,
 ) -> Result<ToolUse, ProviderError> {
@@ -200,7 +205,7 @@ mod tests {
         check_tool_use(
             provider,
             "m",
-            0.7,
+            Some(0.7),
             Thinking::High,
             Duration::from_millis(200),
         )

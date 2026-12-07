@@ -507,8 +507,7 @@ pub(crate) fn numbered_nodes<'a, 'i>(body: Node<'a, 'i>) -> Vec<Node<'a, 'i>> {
 /// One side part's text, within the bytes `left` for all of them. A
 /// part declaring more than `max_declared` is not opened; a part that
 /// cannot be read or parsed is passed over, and only the deadline stops
-/// the read. A part that inflates past the part cap has spent the
-/// whole budget: it lied about its size, and the scan is over.
+/// the read.
 fn side_part(
     pkg: &mut Package,
     name: &str,
@@ -800,9 +799,8 @@ mod tests {
         );
 
         // A side part that declares a hundred bytes and inflates past
-        // the part cap spends the whole budget: the part after it,
-        // which holds text, is never opened (fourth review's guard,
-        // restored after the fifth round dropped it).
+        // the part cap is refused at its declared size, so it costs no
+        // more than it claimed; the part after it is still read.
         let liar = " ".repeat((crate::office::MAX_PART_BYTES + 1024) as usize);
         let mut bytes = testkit::docx(
             "<w:p><w:r><w:t>body</w:t></w:r></w:p>",
@@ -811,10 +809,23 @@ mod tests {
         lie_about_size(&mut bytes, "word/header1.xml", 100);
         let path = testkit::write(dir.path(), "liar.docx", &bytes);
         let mut pkg = Package::open(&path, Deadline::none()).unwrap();
+        assert!(
+            matches!(
+                pkg.part("word/header1.xml"),
+                Err(OfficeError::Unreadable(_))
+            ),
+            "a part longer than it declares must not be read"
+        );
         let (_, main) = pkg.office_kind().unwrap().unwrap();
+        let started = std::time::Instant::now();
         let d = read(&mut pkg, &main).unwrap();
         assert_eq!(d.blocks.len(), 1);
-        assert!(d.warnings.as_slice().is_empty(), "{:?}", d.warnings);
+        assert_eq!(d.warnings.as_slice(), &[HEADERS]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
 
         // A footnotes part of a few hundred notes is over a megabyte;
         // it is read, and the note is made (sixth review: the header

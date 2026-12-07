@@ -91,7 +91,7 @@ fn entries(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
             let mut e = archive.by_index(i).unwrap();
             let mut text = Vec::new();
             e.read_to_end(&mut text).unwrap();
-            (e.name().to_string(), text)
+            (e.name().unwrap().to_string(), text)
         })
         .collect()
 }
@@ -101,7 +101,11 @@ fn raw_entries(bytes: &[u8]) -> Vec<(String, u32, u64)> {
     (0..archive.len())
         .map(|i| {
             let e = archive.by_index(i).unwrap();
-            (e.name().to_string(), e.crc32(), e.compressed_size())
+            (
+                e.name().unwrap().to_string(),
+                e.crc32(),
+                e.compressed_size(),
+            )
         })
         .collect()
 }

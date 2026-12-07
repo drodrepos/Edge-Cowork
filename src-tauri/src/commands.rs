@@ -846,7 +846,7 @@ fn build_runtime(
         PermissionGate::new(meta.permission_mode),
         RuntimeConfig {
             model: model.model.clone(),
-            temperature: Some(model.temperature),
+            temperature: model.temperature,
             // The session's own profile, not whichever is active now: a
             // task keeps the instructions it was started under.
             profile_instructions: state

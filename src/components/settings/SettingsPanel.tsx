@@ -212,7 +212,6 @@ function ModelsPane({
         base_url: endpoint.base_url,
         model: modelId,
         has_api_key: false,
-        temperature: 0.7,
         searches_web: false,
         thinking: "default",
         tool_use: "not_checked",
@@ -251,7 +250,6 @@ function ModelsPane({
       base_url: "",
       model: "",
       has_api_key: false,
-      temperature: 0.7,
       searches_web: false,
       thinking: "default",
       tool_use: "not_checked",
@@ -645,21 +643,46 @@ function ModelEditor({
         </div>
       ) : null}
 
-      <Field
-        label={`Temperature — ${draft.temperature.toFixed(1)}`}
-        hint="Lower is more predictable and precise; higher is more varied and creative. 0.7 suits most work."
-      >
-        <input
-          type="range"
-          min={0}
-          max={2}
-          step={0.1}
-          value={draft.temperature}
-          onChange={(e) =>
-            setDraft({ ...draft, temperature: Number(e.target.value) })
-          }
-        />
-      </Field>
+      <div className="ec-field">
+        <span className="ec-field__label">
+          {draft.temperature === undefined
+            ? "Temperature"
+            : `Temperature — ${draft.temperature.toFixed(1)}`}
+        </span>
+        <label className="ec-check">
+          <input
+            type="checkbox"
+            checked={draft.temperature === undefined}
+            onChange={(e) =>
+              setDraft({
+                ...draft,
+                temperature: e.target.checked ? undefined : 0.7,
+              })
+            }
+          />
+          <span className="ec-check__text">
+            <span>Use the model's default</span>
+          </span>
+        </label>
+        {draft.temperature === undefined ? null : (
+          <input
+            type="range"
+            aria-label="Temperature"
+            min={0}
+            max={2}
+            step={0.1}
+            value={draft.temperature}
+            onChange={(e) =>
+              setDraft({ ...draft, temperature: Number(e.target.value) })
+            }
+          />
+        )}
+        <span className="ec-field__hint">
+          Lower is more predictable and precise; higher is more varied and
+          creative. The model's default is whatever its server or provider
+          sets.
+        </span>
+      </div>
 
       <Field
         label="Thinking"

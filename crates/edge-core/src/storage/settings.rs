@@ -94,9 +94,11 @@ pub struct ModelConfig {
     /// key itself never appears in this file.
     #[serde(default)]
     pub has_api_key: bool,
-    /// 0.0 = most predictable, 2.0 = most varied.
-    #[serde(default = "default_temperature")]
-    pub temperature: f64,
+    /// 0.0 = most predictable, 2.0 = most varied; `None` sends none, and
+    /// the model server's own default applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub temperature: Option<f64>,
     /// True for an endpoint that retrieves web content server-side; the
     /// app then offers no search of its own for this model.
     #[serde(default)]
@@ -106,10 +108,6 @@ pub struct ModelConfig {
     /// Written only by the tool-use check; a save keeps the stored value.
     #[serde(default)]
     pub tool_use: ToolUse,
-}
-
-fn default_temperature() -> f64 {
-    0.7
 }
 
 /// Said when a task runs with no model: none set up, none that can be
@@ -218,7 +216,7 @@ impl ModelConfig {
             base_url: base_url.to_string(),
             model: model.to_string(),
             has_api_key: false,
-            temperature: default_temperature(),
+            temperature: None,
             searches_web: false,
             thinking: Thinking::Default,
             tool_use: ToolUse::NotChecked,
@@ -721,7 +719,7 @@ mod tests {
 
         let mut renamed = form.clone();
         renamed.label = "Renamed".into();
-        renamed.temperature = 0.2;
+        renamed.temperature = Some(0.2);
         renamed.thinking = Thinking::High;
         s.upsert_model(renamed);
         assert_eq!(s.model_configs[0].tool_use, ToolUse::Works);
@@ -1078,6 +1076,24 @@ mod tests {
         assert!(!s.model_configs[0].searches_web, "saved");
     }
 
+    /// v1.0.0 reads a missing temperature as 0.7 and fails on a null one,
+    /// so the model default is written as no field at all.
+    #[test]
+    fn a_model_on_its_default_temperature_writes_no_field_and_a_saved_one_reads_back() {
+        let fresh = ModelConfig::new_local("A", "http://127.0.0.1:1/v1", "a");
+        assert_eq!(fresh.temperature, None);
+        let written = serde_json::to_value(&fresh).unwrap();
+        assert!(written.get("temperature").is_none(), "{written}");
+        let back: ModelConfig = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(back.temperature, None);
+
+        let mut from_v1_0_0 = written;
+        from_v1_0_0["temperature"] = serde_json::json!(0.7);
+        let saved: ModelConfig = serde_json::from_value(from_v1_0_0).unwrap();
+        assert_eq!(saved.temperature, Some(0.7));
+        assert_eq!(serde_json::to_value(&saved).unwrap()["temperature"], 0.7);
+    }
+
     #[test]
     fn settings_written_before_this_design_still_load() {
         let raw = serde_json::json!({
@@ -1096,6 +1112,7 @@ mod tests {
         });
         let s: AppSettings = serde_json::from_value(raw).unwrap();
         assert_eq!(s.model_configs[0].label, "L");
+        assert_eq!(s.model_configs[0].temperature, Some(0.5));
         assert!(!s.model_configs[0].searches_web);
         assert!(s.search_providers.is_empty());
         assert_eq!(s.last_search_provider_id, None);

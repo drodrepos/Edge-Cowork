@@ -24,6 +24,7 @@ pub(crate) mod testkit;
 pub mod xlsx;
 pub mod xlsx_edit;
 
+use std::borrow::Cow;
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -220,8 +221,9 @@ impl Package {
         }
         self.archive
             .file_names()
+            .filter_map(Result::ok)
             .find(|n| n.eq_ignore_ascii_case(name))
-            .map(str::to_string)
+            .map(Cow::into_owned)
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -239,12 +241,13 @@ impl Package {
     pub fn names_under(&self, prefix: &str) -> Vec<String> {
         self.archive
             .file_names()
+            .filter_map(Result::ok)
             .filter(|n| {
                 n.get(..prefix.len())
                     .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
                     && n.len() > prefix.len()
             })
-            .map(str::to_string)
+            .map(Cow::into_owned)
             .collect()
     }
 
@@ -303,7 +306,7 @@ impl Package {
         for i in 0..self.archive.len() {
             self.deadline.check()?;
             let entry = self.archive.by_index(i)?;
-            let name = entry.name().to_string();
+            let name = entry.name()?.into_owned();
             match changes
                 .iter()
                 .position(|(n, _)| n.eq_ignore_ascii_case(&name))

@@ -42,6 +42,8 @@ When you add a model, or change its address, model name or API key, the app send
 
 For a model that has not been checked yet, or did not pass, a button beside it runs the test: **Check**, or **Check again** once it has been checked.
 
+Results vary by model. A model may be capable of tool use and still struggle with longer tasks of many steps, especially a smaller local model (around 8 to 14 billion parameters). If a model struggles, try a different local model of similar size, a larger local model, or a cloud model.
+
 ## Choose a model
 
 A task starts with the Active model, and you can switch its model at any point in the conversation, for example to a more capable model for a harder part of the work. Choosing a model, in the model menu or with **Select** in **Settings › Models**, switches the open task to it and makes it the Active model, which new tasks start with. Each reply shows the name of the model that wrote it.

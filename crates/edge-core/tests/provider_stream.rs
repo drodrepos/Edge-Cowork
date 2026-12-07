@@ -497,7 +497,7 @@ async fn check(server: &MockServer) -> edge_core::storage::settings::ToolUse {
     check_tool_use(
         &provider,
         "mock-model",
-        0.7,
+        Some(0.7),
         edge_core::storage::settings::Thinking::Default,
         CHECK_LIMIT,
     )

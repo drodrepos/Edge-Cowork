@@ -8529,7 +8529,7 @@ async fn the_thinking_span_excludes_the_tool_call_arguments_that_follow() {
 }
 
 #[tokio::test]
-async fn the_thinking_setting_shapes_the_request() {
+async fn the_thinking_and_temperature_settings_shape_the_request() {
     let mut h = Harness::start(
         vec![MockTurn::text("ok"), MockTurn::text("ok")],
         PermissionMode::AskToMakeChanges,
@@ -8559,6 +8559,11 @@ async fn the_thinking_setting_shapes_the_request() {
     assert!(
         requests[0].get("reasoning_effort").is_none(),
         "model default sends nothing: {}",
+        requests[0]
+    );
+    assert!(
+        requests[0].get("temperature").is_none(),
+        "no temperature set sends none: {}",
         requests[0]
     );
     assert_eq!(requests[1]["reasoning_effort"], "high");

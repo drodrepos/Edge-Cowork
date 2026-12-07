@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/edge-core", "crates/edge-mockoai", "src-tauri"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -41,7 +41,7 @@ walkdir = "2"
 # before it is taken. zip carries only the deflate codec — an Office
 # package uses nothing else, and the other codecs are more code in the
 # way of an untrusted file.
-zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "=9.8.2", default-features = false, features = ["deflate-flate2"] }
 # The inflater under zip, on its pure-Rust backend (miniz_oxide, which the
 # standard library itself uses); named here because zip leaves the choice open.
 flate2 = { version = "=1.1.9", default-features = false, features = ["rust_backend"] }

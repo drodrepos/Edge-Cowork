@@ -22,9 +22,10 @@ model: string,
  */
 has_api_key: boolean, 
 /**
- * 0.0 = most predictable, 2.0 = most varied.
+ * 0.0 = most predictable, 2.0 = most varied; `None` sends none, and
+ * the model server's own default applies.
  */
-temperature: number, 
+temperature?: number, 
 /**
  * True for an endpoint that retrieves web content server-side; the
  * app then offers no search of its own for this model.
